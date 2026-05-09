@@ -1,0 +1,146 @@
+{% extends "layout.html" %}
+{% block title %}Jobs - Clendarbot{% endblock %}
+{% block head %}
+<style>
+.jobs-scale { display: flex; align-items: center; gap: 0.75rem; margin-bottom: 1rem; flex-wrap: wrap; }
+.jobs-scale label { font-size: 0.9em; color: #aaa; }
+.jobs-scale select { background: #0f3460; color: #eee; border: 1px solid #7fdbff; padding: 0.35rem 0.5rem; border-radius: 4px; }
+.jobs-legend { display: flex; gap: 1.5rem; flex-wrap: wrap; font-size: 0.85em; color: #aaa; margin-bottom: 0.75rem; }
+.jobs-legend span { display: inline-flex; align-items: center; gap: 0.35rem; }
+.jobs-legend .swatch { width: 12px; height: 12px; border-radius: 2px; display: inline-block; }
+.jobs-table { width: 100%; min-width: 800px; border-collapse: collapse; }
+.jobs-table th { text-align: left; padding: 0.5rem 0.25rem; }
+.jobs-table td { padding: 6px 4px; vertical-align: middle; }
+.job-label { font-size: 0.9em; max-width: 220px; }
+.timeline-bar { height: 38px; position: relative; background: #0f3460; border-radius: 4px; overflow: hidden; }
+.timeline-seg { position: absolute; height: 100%; display: inline-block; border-radius: 2px; border: 1px solid rgba(0,0,0,0.2); box-sizing: border-box; }
+.timeline-axis { position: relative; height: 26px; padding-top: 6px; font-size: 0.8em; color: #888; }
+.timeline-axis span { position: absolute; transform: translateX(-50%); }
+</style>
+{% endblock %}
+{% block content %}
+<h1>Jobs</h1>
+<div class="card">
+    <div class="jobs-scale">
+        <label for="scale">Time scale:</label>
+        <select id="scale">
+            <option value="1h">1 hour</option>
+            <option value="6h">6 hours</option>
+            <option value="24h">24 hours</option>
+            <option value="all" selected>Week (all)</option>
+        </select>
+    </div>
+    <div class="jobs-legend" id="legend">
+        <span><span class="swatch" style="background: #e74c3c;"></span> Pending</span>
+        <span><span class="swatch" style="background: #2ecc71;"></span> Sent</span>
+        <span><span class="swatch" style="background: #555;"></span> Stopped</span>
+        <span style="color: #888;">-5m, 0, +5m, +10m = stages</span>
+    </div>
+    <div id="timeline-container">Loading...</div>
+</div>
+{% endblock %}
+{% block script %}
+<script>
+(function() {
+    var stageOrder = ['5min_before', 'at_time', '5min_after', '10min_after'];
+    var stageLabels = { '5min_before': '-5m', 'at_time': '0', '5min_after': '+5m', '10min_after': '+10m' };
+    var scaleMs = { '1h': 60 * 60 * 1000, '6h': 6 * 60 * 60 * 1000, '24h': 24 * 60 * 60 * 1000 };
+
+    function escapeHtml(s) {
+        var div = document.createElement('div');
+        div.textContent = s;
+        return div.innerHTML;
+    }
+
+    function getAxisStep(viewRange, scaleKey) {
+        if (scaleKey === 'all') return Math.ceil(viewRange / 6);
+        if (scaleKey === '1h') return 10 * 60 * 1000;
+        if (scaleKey === '6h') return 60 * 60 * 1000;
+        if (scaleKey === '24h') return 2 * 60 * 60 * 1000;
+        return viewRange / 6;
+    }
+
+    function formatAxisLabel(ts) {
+        var d = new Date(ts);
+        return d.toLocaleDateString('ru', { day: '2-digit', month: '2-digit' }) + ' ' + d.toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' });
+    }
+
+    function render(jobs, scaleKey) {
+        if (!jobs.length) {
+            document.getElementById('timeline-container').innerHTML = '<p>No jobs.</p>';
+            return;
+        }
+        var dataMinT = Infinity, dataMaxT = -Infinity;
+        jobs.forEach(function(j) {
+            var created = new Date(j.created_at).getTime();
+            var t = new Date(j.trigger_at).getTime();
+            var endT = t + 10 * 60 * 1000;
+            if (created < dataMinT) dataMinT = created;
+            if (endT > dataMaxT) dataMaxT = endT;
+        });
+        var dataRange = dataMaxT - dataMinT || 1;
+        var viewMin, viewMax;
+        if (scaleKey === 'all' || !scaleMs[scaleKey]) {
+            viewMin = dataMinT;
+            viewMax = dataMaxT;
+        } else {
+            viewMax = dataMaxT;
+            viewMin = viewMax - scaleMs[scaleKey];
+            if (viewMin < dataMinT) viewMin = dataMinT;
+        }
+        var range = viewMax - viewMin || 1;
+
+        var html = '<div style="overflow-x: auto;"><table class="jobs-table"><thead><tr><th style="width: 220px;">Job</th><th>Timeline</th></tr></thead><tbody>';
+        jobs.forEach(function(j) {
+            var label = (j.message || '').slice(0, 45) + (j.user_name ? ' (' + j.user_name + ')' : '');
+            if (j.stopped) label += ' [stopped]';
+            html += '<tr><td class="job-label">' + escapeHtml(label) + '</td><td><div class="timeline-bar">';
+            stageOrder.forEach(function(stageKey) {
+                var bounds = j.stages[stageKey];
+                if (!bounds) return;
+                var startT = new Date(bounds.start).getTime();
+                var endT = new Date(bounds.end).getTime();
+                if (endT <= viewMin || startT >= viewMax) return;
+                var left = ((Math.max(startT, viewMin) - viewMin) / range) * 100;
+                var right = ((Math.min(endT, viewMax) - viewMin) / range) * 100;
+                var w = right - left;
+                if (w < 0.3) w = 0.3;
+                var sent = (j.sent_stages || []).indexOf(stageKey) >= 0;
+                var color = j.stopped ? '#555' : (sent ? '#2ecc71' : '#e74c3c');
+                html += '<span class="timeline-seg" title="' + stageLabels[stageKey] + (sent ? ' sent' : '') + '" style="left: ' + left + '%; width: ' + w + '%; background: ' + color + ';"></span>';
+            });
+            html += '</div></td></tr>';
+        });
+        var axisStep = getAxisStep(range, scaleKey);
+        var axisHtml = '';
+        var t0 = Math.floor(viewMin / axisStep) * axisStep;
+        for (var ts = t0; ts <= viewMax; ts += axisStep) {
+            if (ts < viewMin) continue;
+            var pct = ((ts - viewMin) / range) * 100;
+            if (pct > 99) pct = 99;
+            axisHtml += '<span style="left: ' + pct + '%;">' + escapeHtml(formatAxisLabel(ts)) + '</span>';
+        }
+        html += '</tbody><tfoot><tr><td></td><td><div class="timeline-axis">' + axisHtml + '</div></td></tr></tfoot></table></div>';
+        document.getElementById('timeline-container').innerHTML = html;
+    }
+
+    function load() {
+        fetch('/api/jobs')
+            .then(function(r) { return r.json(); })
+            .then(function(jobs) {
+                var scaleKey = document.getElementById('scale').value;
+                render(jobs, scaleKey);
+            })
+            .catch(function() { document.getElementById('timeline-container').textContent = 'Failed to load jobs.'; });
+    }
+
+    document.getElementById('scale').onchange = function() {
+        fetch('/api/jobs')
+            .then(function(r) { return r.json(); })
+            .then(function(jobs) { render(jobs, document.getElementById('scale').value); })
+            .catch(function() {});
+    };
+    load();
+})();
+</script>
+{% endblock %}

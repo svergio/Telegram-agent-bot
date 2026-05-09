@@ -1,0 +1,127 @@
+{% extends "layout.html" %}
+{% block title %}Main - Clendarbot{% endblock %}
+{% block head %}
+<style>
+.log-box { font-family: ui-monospace, monospace; font-size: 0.85em; background: #0f3460; padding: 0.75rem; border-radius: 4px; max-height: 280px; overflow: auto; white-space: pre-wrap; word-break: break-all; }
+.services-list { list-style: none; padding: 0; margin: 0; }
+.services-list li { padding: 0.25rem 0; }
+.services-list .ok { color: #69db7c; }
+.services-list .error { color: #ff6b6b; }
+.services-list .skipped { color: #888; }
+</style>
+{% endblock %}
+{% block content %}
+<h1>Main</h1>
+<section class="card">
+    <h2>Statistics</h2>
+    <div id="stats">Loading...</div>
+</section>
+<section class="card">
+    <h2>Services</h2>
+    <ul id="health" class="services-list">Loading...</ul>
+    <button id="health-refresh">Refresh</button>
+</section>
+<section class="card">
+    <h2>Bot control</h2>
+    <button id="restart-btn">Restart bot</button>
+    <span id="restart-msg"></span>
+</section>
+<section class="card">
+    <h2>Bot log</h2>
+    <pre id="bot-log" class="log-box"></pre>
+</section>
+<section class="card">
+    <h2>Activity log</h2>
+    <pre id="activity-log" class="log-box"></pre>
+</section>
+{% endblock %}
+{% block script %}
+<script>
+(function() {
+    var LOG_POLL_MS = 4000;
+
+    function escapeHtml(s) {
+        var div = document.createElement('div');
+        div.textContent = s;
+        return div.innerHTML;
+    }
+
+    function renderHealth(d) {
+        var groq = d.groq || 'skipped';
+        var tg = d.telegram || 'skipped';
+        var parts = [
+            'Groq: <span class="' + groq + '">' + (groq === 'ok' ? 'OK' : (groq === 'error' ? 'Error' + (d.groq_detail ? ' (' + escapeHtml(d.groq_detail) + ')' : '') : 'skipped')) + '</span>',
+            'Telegram: <span class="' + tg + '">' + (tg === 'ok' ? 'OK' : (tg === 'error' ? 'Error' + (d.telegram_detail ? ' (' + escapeHtml(d.telegram_detail) + ')' : '') : 'skipped')) + '</span>'
+        ];
+        document.getElementById('health').innerHTML = '<li>' + parts.join('</li><li>') + '</li>';
+    }
+
+    function fetchHealth() {
+        fetch('/api/health')
+            .then(r => r.json())
+            .then(renderHealth)
+            .catch(function() { document.getElementById('health').innerHTML = '<li class="error">Failed to load</li>'; });
+    }
+
+    function fetchLogs() {
+        fetch('/api/logs?lines=500')
+            .then(r => r.json())
+            .then(function(d) {
+                var botPre = document.getElementById('bot-log');
+                var actPre = document.getElementById('activity-log');
+                botPre.textContent = (d.bot && d.bot.lines && d.bot.lines.length) ? d.bot.lines.join('\n') : '(no log file)';
+                actPre.textContent = (d.activity && d.activity.lines && d.activity.lines.length) ? d.activity.lines.join('\n') : '(no activity log)';
+                botPre.scrollTop = botPre.scrollHeight;
+                actPre.scrollTop = actPre.scrollHeight;
+            })
+            .catch(function() {
+                document.getElementById('bot-log').textContent = 'Failed to load logs';
+                document.getElementById('activity-log').textContent = 'Failed to load logs';
+            });
+    }
+
+    fetch('/api/stats')
+        .then(r => r.json())
+        .then(function(d) {
+            document.getElementById('stats').innerHTML = [
+                'Total reminders: ' + d.reminders_total,
+                'Active: ' + d.reminders_active,
+                'Stopped: ' + d.reminders_stopped,
+                'Completed (all 4 stages): ' + d.reminders_completed,
+                (d.bot_activity_lines != null ? 'Bot activity lines in log: ' + d.bot_activity_lines : '')
+            ].filter(Boolean).join('<br>');
+        })
+        .catch(function() { document.getElementById('stats').textContent = 'Failed to load stats'; });
+
+    fetchHealth();
+    fetchLogs();
+    document.getElementById('health-refresh').onclick = fetchHealth;
+    setInterval(fetchLogs, LOG_POLL_MS);
+    setInterval(fetchHealth, LOG_POLL_MS);
+
+    document.getElementById('restart-btn').onclick = function() {
+        var btn = this;
+        var msg = document.getElementById('restart-msg');
+        btn.disabled = true;
+        msg.textContent = '';
+        msg.className = '';
+        fetch('/api/bot/restart', { method: 'POST' })
+            .then(r => r.json().then(d => ({ ok: r.ok, status: r.status, body: d })))
+            .then(function(o) {
+                if (o.ok) {
+                    msg.textContent = o.body.message || 'OK';
+                    msg.className = 'ok';
+                } else {
+                    msg.textContent = o.body.detail || 'Error ' + o.status;
+                    msg.className = 'error';
+                }
+            })
+            .catch(function(e) {
+                msg.textContent = e.message || 'Request failed';
+                msg.className = 'error';
+            })
+            .finally(function() { btn.disabled = false; });
+    };
+})();
+</script>
+{% endblock %}

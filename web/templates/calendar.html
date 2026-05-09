@@ -1,0 +1,249 @@
+{% extends "layout.html" %}
+{% block title %}Calendar - Clendarbot{% endblock %}
+{% block head %}
+<style>
+.cal-nav { display: flex; align-items: center; gap: 1rem; margin-bottom: 1rem; flex-wrap: wrap; }
+.cal-nav .label { min-width: 180px; font-size: 1.1em; }
+.cal-view-tabs { display: flex; gap: 0.25rem; margin-bottom: 1rem; }
+.cal-view-tabs button { padding: 0.4rem 0.75rem; border-radius: 4px; }
+.cal-view-tabs button.active { background: #7fdbff; color: #1a1a2e; border-color: #7fdbff; }
+.cal-table { width: 100%; border-collapse: collapse; }
+.cal-table th, .cal-table td { padding: 6px 8px; vertical-align: top; border: 1px solid #0f3460; }
+.cal-table th { text-align: left; color: #aaa; font-weight: 600; }
+.cal-cell { min-height: 82px; background: #0f3460; }
+.cal-cell-null { background: #1a1a2e; }
+.cal-day-num { font-weight: 600; margin-bottom: 4px; }
+.cal-event { font-size: 0.8em; margin-top: 4px; padding: 6px 8px; background: #1a1a2e; border-radius: 6px; border: 1px solid #16213e; }
+.cal-event:hover { border-color: #7fdbff; }
+.cal-day-view .event-item { padding: 8px 10px; margin-bottom: 6px; background: #0f3460; border-radius: 6px; border: 1px solid #16213e; }
+.cal-day-view .event-time { font-size: 0.85em; color: #7fdbff; margin-right: 8px; }
+.cal-week-col { width: 14.28%; }
+</style>
+{% endblock %}
+{% block content %}
+<h1>Calendar</h1>
+<div class="card">
+    <div class="cal-view-tabs">
+        <button id="view-day">Day</button>
+        <button id="view-week">Week</button>
+        <button id="view-month" class="active">Month</button>
+    </div>
+    <div class="cal-nav">
+        <button id="prev-btn">Prev</button>
+        <span id="nav-label" class="label"></span>
+        <button id="next-btn">Next</button>
+    </div>
+    <div id="calendar-grid">Loading...</div>
+</div>
+{% endblock %}
+{% block script %}
+<script>
+(function() {
+    var current = new Date();
+    var view = 'month';
+
+    function escapeHtml(s) {
+        var div = document.createElement('div');
+        div.textContent = s;
+        return div.innerHTML;
+    }
+
+    function getWeekRange(d) {
+        var day = d.getDay();
+        var diff = d.getDate() - day + (day === 0 ? -6 : 1);
+        var mon = new Date(d.getFullYear(), d.getMonth(), diff);
+        var sun = new Date(mon);
+        sun.setDate(mon.getDate() + 6);
+        return { start: mon, end: sun };
+    }
+
+    function toYMD(d) {
+        var y = d.getFullYear();
+        var m = String(d.getMonth() + 1).padStart(2, '0');
+        var day = String(d.getDate()).padStart(2, '0');
+        return y + '-' + m + '-' + day;
+    }
+
+    function toYM(d) {
+        return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
+    }
+
+    function parseTime(triggerAt) {
+        if (!triggerAt) return '';
+        var s = triggerAt.replace('Z', '').trim();
+        var idx = s.indexOf('T');
+        if (idx === -1) return '';
+        return s.slice(idx + 1, idx + 6);
+    }
+
+    function setNavLabel() {
+        var el = document.getElementById('nav-label');
+        if (view === 'day') {
+            el.textContent = current.toLocaleDateString('ru', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+        } else if (view === 'week') {
+            var r = getWeekRange(current);
+            el.textContent = r.start.toLocaleDateString('ru', { day: 'numeric', month: 'short' }) + ' - ' + r.end.toLocaleDateString('ru', { day: 'numeric', month: 'short', year: 'numeric' });
+        } else {
+            el.textContent = current.toLocaleDateString('ru', { month: 'long', year: 'numeric' });
+        }
+    }
+
+    function renderDay(reminders) {
+        reminders.sort(function(a, b) { return (a.trigger_at || '').localeCompare(b.trigger_at || ''); });
+        var html = '<div class="cal-day-view"><h3>' + escapeHtml(current.toLocaleDateString('ru', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })) + '</h3>';
+        if (!reminders.length) {
+            html += '<p>No reminders this day.</p>';
+        } else {
+            reminders.forEach(function(ev) {
+                var time = parseTime(ev.trigger_at);
+                html += '<div class="event-item"><span class="event-time">' + escapeHtml(time) + '</span>' + escapeHtml((ev.message || '').slice(0, 120)) + '</div>';
+            });
+        }
+        html += '</div>';
+        document.getElementById('calendar-grid').innerHTML = html;
+    }
+
+    function renderWeek(reminders) {
+        var r = getWeekRange(current);
+        var remindersByDay = {};
+        for (var i = 0; i < 7; i++) {
+            var d = new Date(r.start);
+            d.setDate(r.start.getDate() + i);
+            remindersByDay[toYMD(d)] = [];
+        }
+        reminders.forEach(function(ev) {
+            var dt = ev.trigger_at ? ev.trigger_at.slice(0, 10) : '';
+            if (remindersByDay[dt]) remindersByDay[dt].push(ev);
+        });
+        var weekDays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+        var html = '<table class="cal-table"><thead><tr>';
+        for (var i = 0; i < 7; i++) {
+            var d = new Date(r.start);
+            d.setDate(r.start.getDate() + i);
+            html += '<th class="cal-week-col">' + weekDays[i] + ' ' + d.getDate() + '</th>';
+        }
+        html += '</tr></thead><tbody><tr>';
+        for (var i = 0; i < 7; i++) {
+            var d = new Date(r.start);
+            d.setDate(r.start.getDate() + i);
+            var dateStr = toYMD(d);
+            var events = remindersByDay[dateStr] || [];
+            var content = '';
+            events.forEach(function(ev) {
+                content += '<div class="cal-event" title="' + escapeHtml(ev.message || '') + '">' + escapeHtml((ev.message || '').slice(0, 35)) + '</div>';
+            });
+            html += '<td class="cal-cell">' + content + '</td>';
+        }
+        html += '</tr></tbody></table>';
+        document.getElementById('calendar-grid').innerHTML = html;
+    }
+
+    function renderMonth(reminders) {
+        var remindersByDay = {};
+        reminders.forEach(function(r) {
+            var dt = r.trigger_at ? r.trigger_at.slice(0, 10) : '';
+            if (dt) {
+                if (!remindersByDay[dt]) remindersByDay[dt] = [];
+                remindersByDay[dt].push(r);
+            }
+        });
+        var y = current.getFullYear();
+        var m = current.getMonth();
+        var first = new Date(y, m, 1);
+        var last = new Date(y, m + 1, 0);
+        var startDay = first.getDay();
+        if (startDay === 0) startDay = 7;
+        var daysInMonth = last.getDate();
+        var weekDays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+        var rows = ['<tr>' + weekDays.map(function(d) { return '<th>' + d + '</th>'; }).join('') + '</tr>'];
+        var cell = 0;
+        var row = [];
+        for (var i = 0; i < startDay - 1; i++) {
+            row.push('<td class="cal-cell cal-cell-null"></td>');
+            cell++;
+        }
+        for (var d = 1; d <= daysInMonth; d++) {
+            var dateStr = y + '-' + String(m + 1).padStart(2, '0') + '-' + String(d).padStart(2, '0');
+            var events = remindersByDay[dateStr] || [];
+            var content = '<div class="cal-day-num">' + d + '</div>';
+            events.forEach(function(ev) {
+                content += '<div class="cal-event" title="' + escapeHtml(ev.message || '') + '">' + escapeHtml((ev.message || '').slice(0, 28)) + '</div>';
+            });
+            row.push('<td class="cal-cell">' + content + '</td>');
+            cell++;
+            if (cell === 7) {
+                rows.push('<tr>' + row.join('') + '</tr>');
+                row = [];
+                cell = 0;
+            }
+        }
+        if (row.length) {
+            while (row.length < 7) row.push('<td class="cal-cell cal-cell-null"></td>');
+            rows.push('<tr>' + row.join('') + '</tr>');
+        }
+        document.getElementById('calendar-grid').innerHTML = '<table class="cal-table">' + rows.join('') + '</table>';
+    }
+
+    function fetchAndRender() {
+        var url;
+        if (view === 'day') {
+            url = '/api/calendar?day=' + toYMD(current);
+        } else if (view === 'week') {
+            var r = getWeekRange(current);
+            url = '/api/calendar?start=' + toYMD(r.start) + '&end=' + toYMD(r.end);
+        } else {
+            url = '/api/calendar?month=' + toYM(current);
+        }
+        document.getElementById('calendar-grid').textContent = 'Loading...';
+        fetch(url)
+            .then(function(r) { return r.json(); })
+            .then(function(reminders) {
+                if (view === 'day') renderDay(reminders);
+                else if (view === 'week') renderWeek(reminders);
+                else renderMonth(reminders);
+            })
+            .catch(function() { document.getElementById('calendar-grid').textContent = 'Failed to load.'; });
+        setNavLabel();
+    }
+
+    function setView(v) {
+        view = v;
+        document.querySelectorAll('.cal-view-tabs button').forEach(function(btn) { btn.classList.remove('active'); });
+        document.getElementById('view-day').classList.toggle('active', v === 'day');
+        document.getElementById('view-week').classList.toggle('active', v === 'week');
+        document.getElementById('view-month').classList.toggle('active', v === 'month');
+        fetchAndRender();
+    }
+
+    function prev() {
+        if (view === 'day') {
+            current.setDate(current.getDate() - 1);
+        } else if (view === 'week') {
+            current.setDate(current.getDate() - 7);
+        } else {
+            current.setMonth(current.getMonth() - 1);
+        }
+        fetchAndRender();
+    }
+
+    function next() {
+        if (view === 'day') {
+            current.setDate(current.getDate() + 1);
+        } else if (view === 'week') {
+            current.setDate(current.getDate() + 7);
+        } else {
+            current.setMonth(current.getMonth() + 1);
+        }
+        fetchAndRender();
+    }
+
+    document.getElementById('view-day').onclick = function() { setView('day'); };
+    document.getElementById('view-week').onclick = function() { setView('week'); };
+    document.getElementById('view-month').onclick = function() { setView('month'); };
+    document.getElementById('prev-btn').onclick = prev;
+    document.getElementById('next-btn').onclick = next;
+    setNavLabel();
+    fetchAndRender();
+})();
+</script>
+{% endblock %}

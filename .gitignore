@@ -1,0 +1,8 @@
+.env
+*.log
+voice_prompt.json
+test_audio/
+__pycache__/
+*.pyc
+.venv/
+venv/
