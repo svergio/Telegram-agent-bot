@@ -1,26 +1,460 @@
+from __future__ import annotations
+
+import json
 import os
+import ssl
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
+from typing import Any
 
 from dotenv import load_dotenv
 
-_env_path = Path(__file__).resolve().parent.parent / ".env"
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_env_path = PROJECT_ROOT / ".env"
 load_dotenv(_env_path)
 
+
+def _configure_ssl_certs() -> None:
+    try:
+        import certifi
+
+        ca = certifi.where()
+    except Exception:
+        return
+    os.environ.setdefault("SSL_CERT_FILE", ca)
+    os.environ.setdefault("REQUESTS_CA_BUNDLE", ca)
+
+    def _default_https_context() -> ssl.SSLContext:
+        return ssl.create_default_context(cafile=ca)
+
+    ssl._create_default_https_context = _default_https_context  # type: ignore[assignment]
+
+
+_configure_ssl_certs()
+
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-PASSWORD = os.getenv("PASSWORD")
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-LOG_FILE = Path(__file__).resolve().parent.parent / ".log"
-VOICE_PROMPT_FILE = Path(__file__).resolve().parent.parent / "voice_prompt.json"
-REMINDERS_DIR = Path(__file__).resolve().parent.parent / "reminders"
+PASSWORD = os.getenv("PASSWORD") or os.getenv("REGISTRATION_CODE")
+GROQ_API_KEY = (os.getenv("GROQ_API_KEY") or "").strip() or None
+LOG_FILE = PROJECT_ROOT / ".log"
+VOICE_PROMPT_FILE = PROJECT_ROOT / "voice_prompt.json"
+REMINDERS_DIR = PROJECT_ROOT / "reminders"
 REDIS_URL = (os.getenv("REDIS_URL") or "").strip() or None
-PROMPT_MAX_CHARS = 800
+DATABASE_URL = (
+    os.getenv("DATABASE_URL")
+    or "postgresql://adamat_app:adamat@127.0.0.1:5433/adamat_bot"
+).strip()
+PROMPT_MAX_CHARS = int(os.getenv("PROMPT_MAX_CHARS", "800") or 800)
+
+DEFAULT_DECISION_MODEL = "qwen4-35b-iq2"
+DEFAULT_CHAT_MODEL_MAX = "qwen4-35b-uncensored"
+DEFAULT_IMAGE_QWEN = "qwen-image-turbo"
+DEFAULT_IMAGE_ANIME = "sdxl-anime"
+DEFAULT_VISION_MODEL = "qwen25-vl-7b"
+# Installed gigaam package supports v1/v2 ids (not v4_*). Prefer v2_rnnt.
+DEFAULT_STT_MODEL = "v2_rnnt"
+VLM_MAX_EDGE = int(os.getenv("VLM_MAX_EDGE", "1280") or 1280)
+VLM_JPEG_QUALITY = int(os.getenv("VLM_JPEG_QUALITY", "70") or 70)
+VIDEO_NOTE_MAX_FRAMES = int(os.getenv("VIDEO_NOTE_MAX_FRAMES", "8") or 8)
+
+_API_CACHE: dict[str, object] = {"base": "", "source": "", "ts": 0.0}
 
 if not BOT_TOKEN or not PASSWORD:
-    raise SystemExit("Set BOT_TOKEN and PASSWORD in .env")
+    raise SystemExit("Set BOT_TOKEN and PASSWORD (or REGISTRATION_CODE) in .env")
+
+
+def env(name: str, default: str = "") -> str:
+    return os.environ.get(name, default).strip()
+
+
+def env_first(*names: str, default: str = "") -> str:
+    for name in names:
+        if not name:
+            continue
+        val = env(name)
+        if val:
+            return val
+    return default
+
+
+def normalize_api_base(raw: str) -> str:
+    base = raw.replace("host.docker.internal", "127.0.0.1").strip().rstrip("/")
+    if not base:
+        return ""
+    if not base.endswith("/v1"):
+        base = f"{base}/v1"
+    return base
+
+
+def api_base_primary() -> str:
+    return normalize_api_base(
+        env_first(
+            "OMLX_BASE_URL",
+            "LLM_BASE_URL",
+            default="https://uncrushed-hardcopy-habitable.ngrok-free.dev/v1",
+        )
+    )
+
+
+def api_base_fallback() -> str:
+    return normalize_api_base(
+        env_first(
+            "OMLX_BASE_URL_FALLBACK",
+            "LLM_BASE_URL_FALLBACK",
+            default="http://10.172.184.24:9292/v1",
+        )
+    )
+
+
+def api_base_probe_ttl_sec() -> int:
+    raw = env_first("OMLX_API_PROBE_TTL_SEC", "LLM_API_PROBE_TTL_SEC", default="300")
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 300
+
+
+def invalidate_api_base_cache() -> None:
+    _API_CACHE["ts"] = 0.0
+
+
+def omlx_request_headers(base: str, *, api_key_override: str = "") -> dict[str, str]:
+    headers = {"Accept": "application/json"}
+    key = (api_key_override or api_key() or "").strip()
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    if "ngrok" in base.lower():
+        headers["ngrok-skip-browser-warning"] = "true"
+    return headers
+
+
+def _body_looks_like_ngrok_offline(body: bytes | str) -> bool:
+    text = body.decode("utf-8", errors="ignore") if isinstance(body, (bytes, bytearray)) else str(body or "")
+    low = text.lower()
+    return "err_ngrok_3200" in low or ("ngrok" in low and "offline" in low) or "ngrok-error-code" in low
+
+
+def probe_api_base(base: str, timeout: float | None = None) -> bool:
+    norm = normalize_api_base(base)
+    if not norm:
+        return False
+    to = float(
+        timeout
+        if timeout is not None
+        else env_first("OMLX_API_PROBE_TIMEOUT_SEC", default="8") or 8
+    )
+    url = f"{norm.rstrip('/')}/models"
+    req = urllib.request.Request(url, headers=omlx_request_headers(norm), method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=to) as resp:
+            raw = resp.read(4096)
+            if _body_looks_like_ngrok_offline(raw):
+                return False
+            return 200 <= int(getattr(resp, "status", resp.getcode())) < 500
+    except urllib.error.HTTPError as exc:
+        try:
+            raw = exc.read(4096)
+        except Exception:
+            raw = b""
+        if _body_looks_like_ngrok_offline(raw):
+            return False
+        return exc.code in (401, 403) or (200 <= exc.code < 500 and exc.code != 404)
+    except Exception:
+        return False
+
+
+def _resolve_api_base_unlocked() -> tuple[str, str]:
+    force = env_first("OMLX_API_BASE_FORCE", "LLM_API_BASE_FORCE", default="").lower()
+    primary = api_base_primary()
+    fallback = api_base_fallback()
+    if force in ("primary", "fallback"):
+        chosen = fallback if force == "fallback" and fallback else primary
+        return chosen, f"forced-{force or 'primary'}"
+    if probe_api_base(primary):
+        return primary, "primary"
+    if fallback and probe_api_base(fallback):
+        return fallback, "fallback"
+    return primary, "primary-unreachable"
+
+
+def api_base_meta() -> dict[str, str]:
+    ttl = api_base_probe_ttl_sec()
+    now = time.monotonic()
+    cached_ts = float(_API_CACHE.get("ts") or 0.0)
+    if ttl > 0 and cached_ts and (now - cached_ts) < ttl:
+        base = str(_API_CACHE.get("base") or "")
+        source = str(_API_CACHE.get("source") or "cached")
+        if base:
+            return {
+                "active": base,
+                "source": source,
+                "primary": api_base_primary(),
+                "fallback": api_base_fallback(),
+            }
+    base, source = _resolve_api_base_unlocked()
+    _API_CACHE["base"] = base
+    _API_CACHE["source"] = source
+    _API_CACHE["ts"] = now
+    return {
+        "active": base,
+        "source": source,
+        "primary": api_base_primary(),
+        "fallback": api_base_fallback(),
+    }
+
+
+def api_base() -> str:
+    return api_base_meta()["active"]
+
+
+def api_key() -> str:
+    return env_first("OMLX_API_KEY", "LLM_API_KEY", default="mainw")
+
+
+def provider_timeout_sec() -> int:
+    raw = env("OMLX_TIMEOUT_SEC", env("LLM_TIMEOUT_SEC", "300"))
+    try:
+        return max(30, int(raw))
+    except ValueError:
+        return 300
+
+
+def swap_manage_vram() -> bool:
+    raw = env("BOT_SWAP_MANAGE_VRAM", env("SECOND_BRAIN_SWAP_MANAGE_VRAM", "1"))
+    return raw.lower() in {"1", "true", "yes", "on"}
+
+
+def prompt_cache_enabled() -> bool:
+    """OpenAI-compatible prefix cache + local llama.cpp cache_prompt (default on)."""
+    raw = env("PROMPT_CACHE_ENABLED", "1")
+    return raw.lower() in {"1", "true", "yes", "on"}
+
+
+def prompt_cache_key_prefix() -> str:
+    return env("PROMPT_CACHE_KEY_PREFIX", "adamat") or "adamat"
+
+
+def decision_model() -> str:
+    return env_first("LOCAL_DECISION_MODEL", default=DEFAULT_DECISION_MODEL)
+
+
+def agent_model() -> str:
+    return env_first("LOCAL_AGENT_MODEL", "LOCAL_TOOLS_MODEL", default=decision_model())
+
+
+def chat_model(*, chat_max: bool = False) -> str:
+    if chat_max:
+        return env_first(
+            "BOT_CHAT_MODEL_MAX",
+            "LOCAL_CHAT_MODEL_MAX",
+            default=DEFAULT_CHAT_MODEL_MAX,
+        )
+    return env_first(
+        "BOT_CHAT_MODEL",
+        "LOCAL_AGENT_MODEL",
+        "LOCAL_DECISION_MODEL",
+        default=DEFAULT_DECISION_MODEL,
+    )
+
+
+def image_model_qwen() -> str:
+    return env_first("BOT_IMAGE_QWEN", default=DEFAULT_IMAGE_QWEN)
+
+
+def image_model_anime() -> str:
+    return env_first("BOT_IMAGE_ANIME", default=DEFAULT_IMAGE_ANIME)
+
+
+def image_timeout_sec() -> int:
+    raw = env("BOT_IMAGE_TIMEOUT_SEC", "240")
+    try:
+        return max(60, int(raw))
+    except ValueError:
+        return 240
+
+
+def vision_model() -> str:
+    return env_first(
+        "LOCAL_VLM_MODEL",
+        "OMLX_VISION_MODEL",
+        "MLX_VISION_MODEL",
+        default=DEFAULT_VISION_MODEL,
+    )
+
+
+def video_note_max_frames() -> int:
+    return max(1, min(VIDEO_NOTE_MAX_FRAMES, 12))
+
+
+def stt_model() -> str:
+    return env_first("LOCAL_STT_MODEL", default=DEFAULT_STT_MODEL)
+
+
+def audio_backend() -> str:
+    raw = env("LOCAL_AUDIO_BACKEND", "auto").strip().lower()
+    if raw in {"openai", "http", "api"}:
+        return "openai"
+    if raw in {"gigaam", "local", "native"}:
+        return "gigaam"
+    return "auto"
+
+
+def stt_language() -> str:
+    return env_first("LOCAL_STT_LANG", default="ru")
+
+
+def stt_prompt_default() -> str:
+    return env("LOCAL_STT_PROMPT", "")
+
+
+def audio_api_base() -> str:
+    raw = (
+        env("LOCAL_AUDIO_BASE_URL")
+        or env("LOCAL_VLM_BASE_URL")
+        or api_base()
+        or "http://127.0.0.1:8000/v1"
+    )
+    return normalize_api_base(raw) or "http://127.0.0.1:8000/v1"
+
+
+def audio_api_key() -> str:
+    return env_first("LOCAL_AUDIO_API_KEY", "LOCAL_VLM_API_KEY", default=api_key() or "mainw")
+
+
+def vision_api_base() -> str:
+    raw = env_first("LOCAL_VLM_BASE_URL", "OMLX_VISION_BASE_URL", default=api_base())
+    return normalize_api_base(raw)
+
+
+def vision_api_key() -> str:
+    return env_first("LOCAL_VLM_API_KEY", "OMLX_VISION_API_KEY", default=api_key() or "mainw")
+
+
+def searxng_images_url() -> str:
+    return (
+        env("SEARXNG_IMAGES_URL", "http://127.0.0.1:4002") or "http://127.0.0.1:4002"
+    ).rstrip("/")
+
+
+def research_scout_model(*, chat_max: bool = False) -> str:
+    if chat_max:
+        return env_first(
+            "BOT_RESEARCH_SCOUT_MODEL_MAX",
+            "LOCAL_CHAT_MODEL_MAX_SCOUT",
+            default="inkling-uncensored",
+        )
+    return env_first(
+        "BOT_RESEARCH_SCOUT_MODEL",
+        "LOCAL_TOOLS_MODEL",
+        "LOCAL_AGENT_MODEL",
+        default="inkling-2-mini",
+    )
+
+
+def jev_enabled() -> bool:
+    raw = env("JEV_ENABLED", "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def jev_model() -> str:
+    return env_first(
+        "JEV_MODEL",
+        "LOCAL_JEV_MODEL",
+        "LOCAL_OPENJEV_MODEL",
+        default="openjev-2",
+    )
+
+
+def jev_max_tokens() -> int:
+    raw = env("JEV_MAX_TOKENS", "4")
+    try:
+        return max(1, min(16, int(raw)))
+    except ValueError:
+        return 4
+
+
+def database_url() -> str:
+    return (env("DATABASE_URL") or DATABASE_URL or "").strip()
 
 
 def get_reminder_backend():
+    if database_url():
+        from infrastructure.reminder_repo import PostgresReminderBackend
+
+        return PostgresReminderBackend()
     if REDIS_URL:
         from infrastructure.reminder_repo import RedisReminderBackend
+
         return RedisReminderBackend(REDIS_URL)
     return REMINDERS_DIR
+
+
+def _env_bool(name: str, default: str = "1") -> bool:
+    raw = env(name, default).lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def paywall_enabled() -> bool:
+    return _env_bool("PAYWALL_ENABLED", "1")
+
+
+def paywall_admin_code() -> str:
+    explicit = env("PAYWALL_ADMIN_CODE")
+    if explicit:
+        return explicit
+    if PASSWORD:
+        return f"{PASSWORD}_vip"
+    return "VIP_UNLIMITED"
+
+
+def obsidian_admin_code() -> str:
+    return env_first("OBSIDIAN_ADMIN_CODE", "REGISTRATION_CODE", "PASSWORD")
+
+
+def _paywall_int(name: str, default: int) -> int:
+    raw = env(name, str(default))
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return default
+
+
+def paywall_limit_smart() -> int:
+    return _paywall_int("PAYWALL_LIMIT_SMART", 5)
+
+
+def paywall_limit_max() -> int:
+    return _paywall_int("PAYWALL_LIMIT_MAX", 3)
+
+
+def paywall_limit_images() -> int:
+    return _paywall_int("PAYWALL_LIMIT_IMAGES", 5)
+
+
+def paywall_limit_reminders() -> int:
+    return _paywall_int("PAYWALL_LIMIT_REMINDERS", 10)
+
+
+def paywall_ref_bonus_smart() -> int:
+    return _paywall_int("PAYWALL_REF_BONUS_SMART", 2)
+
+
+def paywall_ref_bonus_max() -> int:
+    return _paywall_int("PAYWALL_REF_BONUS_MAX", 1)
+
+
+def paywall_ref_bonus_images() -> int:
+    return _paywall_int("PAYWALL_REF_BONUS_IMAGES", 2)
+
+
+def product_name() -> str:
+    return env("PRODUCT_NAME", "Adamat Agent").strip() or "Adamat Agent"
+
+
+def payment_url() -> str:
+    return env("PAYMENT_URL", "").strip()
+
+
+def profile_banner_path() -> str:
+    return env("PROFILE_BANNER_PATH", "").strip()

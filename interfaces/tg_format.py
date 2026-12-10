@@ -1,0 +1,176 @@
+from __future__ import annotations
+
+import html
+import logging
+import re
+from typing import Any
+
+from telegram.constants import ParseMode
+from telegram.error import BadRequest
+
+logger = logging.getLogger("bot.tg_format")
+
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
+_CODE_FENCE_RE = re.compile(r"```(?:\w+)?\n?(.*?)```", re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"`([^`]+)`")
+_BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
+_ITALIC_RE = re.compile(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)")
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$", re.MULTILINE)
+_TABLE_BLOCK_RE = re.compile(
+    r"(?:^|\n)((?:\|.+\|(?:\n|$))+)",
+    re.MULTILINE,
+)
+
+
+def _extract_pipe_tables(text: str) -> tuple[str, list[str]]:
+    tables: list[str] = []
+
+    def _store(m: re.Match[str]) -> str:
+        block = m.group(1).strip("\n")
+        lines = [ln for ln in block.splitlines() if ln.strip()]
+        if len(lines) < 2:
+            return m.group(0)
+        if not all("|" in ln for ln in lines):
+            return m.group(0)
+        tables.append(block)
+        return f"\n\x00TABLE{len(tables) - 1}\x00\n"
+
+    return _TABLE_BLOCK_RE.sub(_store, text), tables
+
+
+def markdown_to_tg_html(text: str) -> str:
+    raw = text or ""
+    if not raw.strip():
+        return ""
+
+    fences: list[str] = []
+
+    def _store_fence(m: re.Match[str]) -> str:
+        fences.append(m.group(1).rstrip("\n"))
+        return f"\x00FENCE{len(fences) - 1}\x00"
+
+    work = _CODE_FENCE_RE.sub(_store_fence, raw)
+    work, tables = _extract_pipe_tables(work)
+
+    inlines: list[str] = []
+
+    def _store_inline(m: re.Match[str]) -> str:
+        inlines.append(m.group(1))
+        return f"\x00INLINE{len(inlines) - 1}\x00"
+
+    work = _INLINE_CODE_RE.sub(_store_inline, work)
+
+    links: list[tuple[str, str]] = []
+
+    def _store_link(m: re.Match[str]) -> str:
+        links.append((m.group(1), m.group(2)))
+        return f"\x00LINK{len(links) - 1}\x00"
+
+    work = _MD_LINK_RE.sub(_store_link, work)
+
+    def _heading(m: re.Match[str]) -> str:
+        return f"**{m.group(2).strip()}**"
+
+    work = _HEADING_RE.sub(_heading, work)
+    work = html.escape(work)
+    work = _BOLD_RE.sub(r"<b>\1</b>", work)
+    work = _ITALIC_RE.sub(r"<i>\1</i>", work)
+
+    for i, (label, url) in enumerate(links):
+        safe_url = html.escape(url, quote=True)
+        safe_label = html.escape(label)
+        work = work.replace(f"\x00LINK{i}\x00", f'<a href="{safe_url}">{safe_label}</a>')
+
+    for i, code in enumerate(inlines):
+        work = work.replace(f"\x00INLINE{i}\x00", f"<code>{html.escape(code)}</code>")
+
+    for i, block in enumerate(fences):
+        work = work.replace(f"\x00FENCE{i}\x00", f"<pre>{html.escape(block)}</pre>")
+
+    for i, table in enumerate(tables):
+        work = work.replace(f"\x00TABLE{i}\x00", f"<pre>{html.escape(table)}</pre>")
+
+    return work
+
+
+def split_answer_chunks(text: str, max_len: int = 1800) -> list[str]:
+    body = (text or "").strip()
+    if not body:
+        return []
+    if len(body) <= max_len:
+        return [body]
+
+    parts = re.split(r"\n{2,}", body)
+    chunks: list[str] = []
+    buf = ""
+    for part in parts:
+        piece = part.strip()
+        if not piece:
+            continue
+        candidate = piece if not buf else f"{buf}\n\n{piece}"
+        if len(candidate) <= max_len:
+            buf = candidate
+            continue
+        if buf:
+            chunks.append(buf)
+        if len(piece) <= max_len:
+            buf = piece
+            continue
+        start = 0
+        while start < len(piece):
+            end = min(start + max_len, len(piece))
+            if end < len(piece):
+                cut = piece.rfind("\n", start, end)
+                if cut <= start:
+                    cut = piece.rfind(" ", start, end)
+                if cut > start:
+                    end = cut
+            chunks.append(piece[start:end].strip())
+            start = end
+        buf = ""
+    if buf:
+        chunks.append(buf)
+    return [c for c in chunks if c]
+
+
+async def send_formatted_chunks(
+    bot: Any,
+    chat_id: int,
+    text: str,
+    *,
+    reply_to_message_id: int | None = None,
+    reply_markup: Any = None,
+    max_len: int = 1800,
+) -> list[Any]:
+    chunks = split_answer_chunks(text, max_len=max_len)
+    if not chunks:
+        chunks = ["Готово."]
+    sent: list[Any] = []
+    for i, chunk in enumerate(chunks):
+        is_last = i == len(chunks) - 1
+        markup = reply_markup if is_last else None
+        reply_id = reply_to_message_id if i == 0 else None
+        html_text = markdown_to_tg_html(chunk)
+        try:
+            msg = await bot.send_message(
+                chat_id=chat_id,
+                text=html_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=markup,
+                reply_to_message_id=reply_id,
+                disable_web_page_preview=True,
+            )
+        except BadRequest:
+            logger.debug("HTML parse failed, falling back to plain text", exc_info=True)
+            msg = await bot.send_message(
+                chat_id=chat_id,
+                text=chunk[:4000],
+                reply_markup=markup,
+                reply_to_message_id=reply_id,
+                disable_web_page_preview=True,
+            )
+        except Exception:
+            logger.exception("send_formatted_chunks failed")
+            raise
+        sent.append(msg)
+    return sent

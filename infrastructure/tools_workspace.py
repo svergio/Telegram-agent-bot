@@ -1,0 +1,967 @@
+from __future__ import annotations
+
+import fnmatch
+import json
+import logging
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from config import PROJECT_ROOT, env
+from infrastructure.tools_external import _pack_tool_result
+
+try:
+    from langchain_core.tools import tool
+except ImportError:
+
+    def tool(func):  # type: ignore[misc]
+        func.name = func.__name__
+        func.description = (func.__doc__ or "").strip()
+
+        def invoke(args: dict | None = None, config=None):
+            args = args or {}
+            return func(**args)
+
+        func.invoke = invoke
+        return func
+
+log = logging.getLogger(__name__)
+
+_WRITE_EXTS = {
+    ".py",
+    ".js",
+    ".mjs",
+    ".ts",
+    ".sh",
+    ".json",
+    ".csv",
+    ".txt",
+    ".md",
+    ".html",
+    ".c",
+    ".cc",
+    ".cpp",
+    ".cxx",
+    ".h",
+    ".hpp",
+}
+_RUN_EXTS = {".py", ".js", ".mjs", ".ts"}
+_CXX_EXTS = {".c", ".cc", ".cpp", ".cxx"}
+_GC_MAX_AGE_SEC = 7 * 24 * 3600
+_READ_MAX = 50_000
+_OUT_MAX = 12_000
+_DOWNLOAD_MAX = 20 * 1024 * 1024
+_GREP_MAX_HITS = 40
+_GREP_MAX_FILE = 2_000_000
+_RUN_TIMEOUT_DEFAULT = 30
+_RUN_TIMEOUT_MAX_NORMAL = 60
+_RUN_TIMEOUT_MAX_CHAT_MAX = 120
+_BASH_TIMEOUT_DEFAULT = 60
+_BASH_TIMEOUT_MAX_NORMAL = 60
+_BASH_TIMEOUT_MAX_CHAT_MAX = 120
+
+
+def workspace_root(user_id: str | int, *, data_dir: Path | None = None) -> Path:
+    base = Path(
+        env("TELEGRAM_BOT_WORKSPACE_DIR")
+        or str((data_dir or PROJECT_ROOT / "data") / "tmp" / "workspace")
+    )
+    uid = _workspace_uid(user_id)
+    return (base / uid).resolve()
+
+
+def _workspace_uid(user_id: str | int) -> str:
+    return re.sub(r"[^0-9A-Za-z_-]", "_", str(user_id).strip()) or "anon"
+
+
+def _sandbox_container_name() -> str:
+    return (env("CODE_SANDBOX_CONTAINER") or "bot-code-sandbox").strip() or "bot-code-sandbox"
+
+
+def _sandbox_compose_file() -> Path:
+    return PROJECT_ROOT / "docker" / "sandbox" / "docker-compose.yml"
+
+
+def _docker_bin() -> str | None:
+    return shutil.which("docker")
+
+
+def _sandbox_container_running() -> bool:
+    docker = _docker_bin()
+    if not docker:
+        return False
+    name = _sandbox_container_name()
+    try:
+        proc = subprocess.run(
+            [docker, "inspect", "-f", "{{.State.Running}}", name],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0 and (proc.stdout or "").strip().lower() == "true"
+
+
+def _ensure_sandbox_container() -> bool:
+    if _sandbox_container_running():
+        return True
+    if not _docker_bin():
+        return False
+    auto = (env("CODE_SANDBOX_AUTO_START") or "1").strip().lower()
+    if auto in ("0", "false", "no", "off"):
+        return False
+    compose = _sandbox_compose_file()
+    if not compose.is_file():
+        log.debug("sandbox compose missing: %s", compose)
+        return False
+    docker = _docker_bin()
+    try:
+        subprocess.run(
+            [docker, "compose", "-f", str(compose), "up", "-d"],
+            cwd=str(compose.parent),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log.warning("sandbox auto-start failed: %s", exc)
+        return False
+    return _sandbox_container_running()
+
+
+def _sandbox_ready() -> bool:
+    if _sandbox_container_running():
+        return True
+    return _ensure_sandbox_container()
+
+
+def _container_workdir(user_id: str | int) -> str:
+    return f"/workspace/{_workspace_uid(user_id)}"
+
+
+def _sandbox_env_shell_prefix(user_id: str | int) -> str:
+    wd = _container_workdir(user_id)
+    return (
+        f'export NODE_PATH="{wd}/node_modules${{NODE_PATH:+:$NODE_PATH}}"; '
+        f'export PYTHONPATH="{wd}/.pylibs${{PYTHONPATH:+:$PYTHONPATH}}"; '
+    )
+
+
+def _local_env(user_id: str | int, *, data_dir: Path | None = None) -> dict[str, str]:
+    root = ensure_workspace(user_id, data_dir=data_dir)
+    merged = dict(os.environ)
+    pylibs = root / ".pylibs"
+    node_modules = root / "node_modules"
+    if pylibs.is_dir():
+        merged["PYTHONPATH"] = str(pylibs) + (
+            f":{merged['PYTHONPATH']}" if merged.get("PYTHONPATH") else ""
+        )
+    if node_modules.is_dir():
+        merged["NODE_PATH"] = str(node_modules) + (
+            f":{merged['NODE_PATH']}" if merged.get("NODE_PATH") else ""
+        )
+    venv_bin = root / ".venv" / "bin"
+    if venv_bin.is_dir():
+        merged["PATH"] = f"{venv_bin}{os.pathsep}{merged.get('PATH', '')}"
+    return merged
+
+
+def _docker_exec_bash(
+    user_id: str | int,
+    bash_body: str,
+    *,
+    timeout: int,
+) -> subprocess.CompletedProcess[str] | None:
+    docker = _docker_bin()
+    if not docker:
+        return None
+    name = _sandbox_container_name()
+    wd = _container_workdir(user_id)
+    script = _sandbox_env_shell_prefix(user_id) + bash_body
+    try:
+        return subprocess.run(
+            [docker, "exec", "-w", wd, name, "bash", "-lc", script],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise
+    except OSError:
+        return None
+
+
+def _format_exec_result(
+    proc: subprocess.CompletedProcess[str] | None,
+    *,
+    path: str = "",
+    timeout: int | None = None,
+    backend: str = "local",
+) -> str:
+    if proc is None:
+        return json.dumps(
+            {"ok": False, "error": "execution failed", "path": path, "backend": backend},
+            ensure_ascii=False,
+        )
+    stdout = (proc.stdout or "")[:_OUT_MAX]
+    stderr = (proc.stderr or "")[:_OUT_MAX]
+    payload: dict = {
+        "ok": proc.returncode == 0,
+        "exit_code": proc.returncode,
+        "path": path,
+        "stdout": stdout,
+        "stderr": stderr,
+        "backend": backend,
+        **({"timeout_sec": timeout} if timeout is not None else {}),
+    }
+    try:
+        from infrastructure.jev_gates import jev_triage_exec_output
+
+        triage = jev_triage_exec_output(stdout, stderr, int(proc.returncode or 0))
+        if isinstance(triage, dict) and not triage.get("disabled"):
+            payload["jev_triage"] = triage
+            if triage.get("clean") is False:
+                payload["ok"] = False
+                payload["jev_flag"] = triage.get("failure_root_cause") or "logic_or_empty_output"
+    except Exception:
+        pass
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def ensure_workspace(user_id: str | int, *, data_dir: Path | None = None) -> Path:
+    root = workspace_root(user_id, data_dir=data_dir)
+    for sub in ("scripts", "downloads", "inbox"):
+        (root / sub).mkdir(parents=True, exist_ok=True)
+    _gc_old_files(root)
+    return root
+
+
+def _gc_old_files(root: Path) -> None:
+    cutoff = time.time() - _GC_MAX_AGE_SEC
+    for path in root.rglob("*"):
+        if not path.is_file() or path.name == "index.json":
+            continue
+        try:
+            if path.stat().st_mtime < cutoff:
+                path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _safe_name(name: str, *, allowed_exts: set[str] | None = None) -> str:
+    raw = (name or "").strip().replace("\\", "/")
+    base = Path(raw).name
+    if not base or base in {".", ".."} or base.startswith("."):
+        raise ValueError("invalid filename")
+    if "/" in base or "\\" in base:
+        raise ValueError("invalid filename")
+    if allowed_exts is not None:
+        ext = Path(base).suffix.lower()
+        if ext not in allowed_exts:
+            raise ValueError(f"extension not allowed: {ext or '(none)'}")
+    return base
+
+
+def resolve_in_workspace(
+    user_id: str | int,
+    rel: str,
+    *,
+    data_dir: Path | None = None,
+    must_exist: bool = False,
+) -> Path:
+    root = ensure_workspace(user_id, data_dir=data_dir)
+    text = (rel or "").strip().replace("\\", "/")
+    if not text or text.startswith("/") or ".." in Path(text).parts:
+        raise ValueError("path escapes workspace")
+    target = (root / text).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError as exc:
+        raise ValueError("path escapes workspace") from exc
+    if must_exist and not target.is_file():
+        raise FileNotFoundError(f"not found: {text}")
+    return target
+
+
+def _rel_to_root(root: Path, path: Path) -> str:
+    return str(path.resolve().relative_to(root)).replace("\\", "/")
+
+
+def rebuild_index(user_id: str | int, *, data_dir: Path | None = None) -> list[dict[str, Any]]:
+    root = ensure_workspace(user_id, data_dir=data_dir)
+    entries: list[dict[str, Any]] = []
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or path.name == "index.json":
+            continue
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        rel = _rel_to_root(root, path)
+        source = "scripts" if rel.startswith("scripts/") else (
+            "downloads" if rel.startswith("downloads/") else (
+                "inbox" if rel.startswith("inbox/") else "other"
+            )
+        )
+        entries.append(
+            {
+                "path": rel,
+                "size": int(st.st_size),
+                "mtime": int(st.st_mtime),
+                "source": source,
+            }
+        )
+    index_path = root / "index.json"
+    index_path.write_text(
+        json.dumps({"files": entries, "updated_at": int(time.time())}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return entries
+
+
+def save_user_document(
+    user_id: str | int,
+    filename: str,
+    data: bytes,
+    *,
+    data_dir: Path | None = None,
+) -> Path:
+    root = ensure_workspace(user_id, data_dir=data_dir)
+    name = _safe_name(filename)
+    dest = root / "inbox" / name
+    if dest.exists():
+        stem, ext = dest.stem, dest.suffix
+        dest = root / "inbox" / f"{stem}_{int(time.time())}{ext}"
+    dest.write_bytes(data)
+    rebuild_index(user_id, data_dir=data_dir)
+    return dest
+
+
+def workspace_list(user_id: str | int, *, data_dir: Path | None = None) -> str:
+    entries = rebuild_index(user_id, data_dir=data_dir)
+    if not entries:
+        return "(workspace empty — scripts/, downloads/, inbox/)"
+    lines = [f"{e['path']}\t{e['size']}B\tmtime={e['mtime']}\t{e['source']}" for e in entries]
+    return "\n".join(lines)
+
+
+def workspace_grep(
+    user_id: str | int,
+    query: str,
+    *,
+    path_glob: str = "*",
+    data_dir: Path | None = None,
+) -> str:
+    q = (query or "").strip()
+    if not q:
+        return "TOOL_ERROR empty query"
+    root = ensure_workspace(user_id, data_dir=data_dir)
+    pattern = (path_glob or "*").strip() or "*"
+    hits: list[str] = []
+    for path in root.rglob("*"):
+        if not path.is_file() or path.name == "index.json":
+            continue
+        rel = _rel_to_root(root, path)
+        if not fnmatch.fnmatch(rel, pattern) and not fnmatch.fnmatch(path.name, pattern):
+            continue
+        try:
+            if path.stat().st_size > _GREP_MAX_FILE:
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for i, line in enumerate(text.splitlines(), 1):
+            if q.lower() in line.lower():
+                hits.append(f"{rel}:{i}:{line.strip()[:200]}")
+                if len(hits) >= _GREP_MAX_HITS:
+                    return "\n".join(hits) + "\n…(truncated)"
+    return "\n".join(hits) if hits else f"(no hits for {q!r})"
+
+
+def workspace_read(
+    user_id: str | int,
+    path: str,
+    *,
+    data_dir: Path | None = None,
+) -> str:
+    target = resolve_in_workspace(user_id, path, data_dir=data_dir, must_exist=True)
+    data = target.read_bytes()
+    text = data.decode("utf-8", errors="replace")
+    if len(text) > _READ_MAX:
+        return text[:_READ_MAX] + "\n…(truncated)"
+    return text
+
+
+def workspace_write(
+    user_id: str | int,
+    filename: str,
+    content: str,
+    *,
+    data_dir: Path | None = None,
+) -> str:
+    raw = (filename or "").strip().replace("\\", "/")
+    root = ensure_workspace(user_id, data_dir=data_dir)
+    # Honor downloads/… for user-facing files; everything else → scripts/.
+    if raw.startswith("downloads/"):
+        name = _safe_name(Path(raw).name, allowed_exts=_WRITE_EXTS | {".pdf", ".docx", ".xlsx"})
+        dest = root / "downloads" / name
+        rel = f"downloads/{name}"
+        deliver = True
+    else:
+        name = _safe_name(Path(raw).name, allowed_exts=_WRITE_EXTS)
+        dest = root / "scripts" / name
+        rel = f"scripts/{name}"
+        deliver = False
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(content or "", encoding="utf-8")
+    rebuild_index(user_id, data_dir=data_dir)
+    payload: dict[str, Any] = {"ok": True, "path": rel, "bytes": dest.stat().st_size}
+    if deliver:
+        # Auto-attach so Telegram gets the file even if model skips workspace_send.
+        payload["media_attachments"] = [str(dest.resolve())]
+        payload["hint"] = "file will be sent to the user; optional workspace_send for explicit resend"
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def workspace_edit(
+    user_id: str | int,
+    path: str,
+    old_string: str,
+    new_string: str,
+    *,
+    data_dir: Path | None = None,
+) -> str:
+    if old_string == "":
+        raise ValueError("old_string must be non-empty")
+    target = resolve_in_workspace(user_id, path, data_dir=data_dir, must_exist=True)
+    text = target.read_text(encoding="utf-8")
+    count = text.count(old_string)
+    if count == 0:
+        raise ValueError("old_string not found in file")
+    if count > 1:
+        raise ValueError(f"old_string matches {count} times; must be unique")
+    updated = text.replace(old_string, new_string, 1)
+    target.write_text(updated, encoding="utf-8")
+    rebuild_index(user_id, data_dir=data_dir)
+    return json.dumps(
+        {
+            "ok": True,
+            "path": _rel_to_root(ensure_workspace(user_id, data_dir=data_dir), target),
+            "bytes": target.stat().st_size,
+        },
+        ensure_ascii=False,
+    )
+
+
+def _python_bin(user_id: str | int, *, data_dir: Path | None = None) -> str:
+    root = ensure_workspace(user_id, data_dir=data_dir)
+    venv_py = root / ".venv" / "bin" / "python"
+    if venv_py.is_file():
+        return str(venv_py)
+    cand = PROJECT_ROOT / ".venv" / "bin" / "python"
+    if cand.is_file():
+        return str(cand)
+    return os.environ.get("PYTHON", "python3")
+
+
+def _node_bin() -> str:
+    return shutil.which("node") or "node"
+
+
+def _clip_run_timeout(timeout_sec: int, *, chat_max: bool = False) -> int:
+    cap = _RUN_TIMEOUT_MAX_CHAT_MAX if chat_max else _RUN_TIMEOUT_MAX_NORMAL
+    return max(5, min(int(timeout_sec or _RUN_TIMEOUT_DEFAULT), cap))
+
+
+def _clip_bash_timeout(timeout_sec: int, *, chat_max: bool = False) -> int:
+    cap = _BASH_TIMEOUT_MAX_CHAT_MAX if chat_max else _BASH_TIMEOUT_MAX_NORMAL
+    return max(5, min(int(timeout_sec or _BASH_TIMEOUT_DEFAULT), cap))
+
+
+def _cxx_compiler(ext: str) -> str:
+    return "gcc" if ext == ".c" else "g++"
+
+
+def _cxx_compile_and_run_cmd(src: str, out_bin: str, *, ext: str) -> str:
+    cc = _cxx_compiler(ext)
+    std = "-std=c11" if ext == ".c" else "-std=c++17"
+    return (
+        f"{cc} -O2 {std} -o {shlex.quote(out_bin)} {shlex.quote(src)} "
+        f"&& {shlex.quote(out_bin)}"
+    )
+
+
+def _run_script_local(
+    user_id: str | int,
+    target: Path,
+    root: Path,
+    *,
+    timeout: int,
+    data_dir: Path | None = None,
+) -> str:
+    ext = target.suffix.lower()
+    rel = _rel_to_root(root, target)
+    env_local = _local_env(user_id, data_dir=data_dir)
+    if ext == ".py":
+        cmd = [_python_bin(user_id, data_dir=data_dir), str(target)]
+    elif ext == ".sh":
+        cmd = ["bash", str(target)]
+    elif ext in _CXX_EXTS:
+        cc = _cxx_compiler(ext)
+        if not shutil.which(cc):
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": f"{cc} not found on PATH (install g++/gcc or use Docker sandbox)",
+                    "path": rel,
+                    "backend": "local",
+                },
+                ensure_ascii=False,
+            )
+        build_dir = root / ".build"
+        build_dir.mkdir(parents=True, exist_ok=True)
+        out_bin = build_dir / f"{target.stem}_{os.getpid()}"
+        shell = _cxx_compile_and_run_cmd(str(target), str(out_bin), ext=ext)
+        try:
+            proc = subprocess.run(
+                ["bash", "-lc", shell],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+                env=env_local,
+            )
+        except subprocess.TimeoutExpired:
+            return json.dumps(
+                {"ok": False, "error": f"timeout after {timeout}s", "path": rel, "backend": "local"},
+                ensure_ascii=False,
+            )
+        finally:
+            try:
+                out_bin.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return _format_exec_result(proc, path=rel, timeout=timeout, backend="local")
+    else:
+        node = _node_bin()
+        if not shutil.which(node) and node == "node":
+            return "TOOL_ERROR node not found on PATH"
+        cmd = [node, str(target)]
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            env=env_local,
+        )
+    except subprocess.TimeoutExpired:
+        return json.dumps(
+            {"ok": False, "error": f"timeout after {timeout}s", "path": rel, "backend": "local"},
+            ensure_ascii=False,
+        )
+    return _format_exec_result(proc, path=rel, timeout=timeout, backend="local")
+
+
+def _run_script_sandbox(
+    user_id: str | int,
+    rel_path: str,
+    *,
+    timeout: int,
+    ext: str,
+) -> str:
+    wd = _container_workdir(user_id)
+    container_script = f"{wd}/{rel_path}"
+    if ext == ".py":
+        runner = (
+            f'if [ -x "{wd}/.venv/bin/python" ]; then '
+            f'"{wd}/.venv/bin/python" {shlex.quote(container_script)}; '
+            f"else python3 {shlex.quote(container_script)}; fi"
+        )
+    elif ext == ".sh":
+        runner = f'bash {shlex.quote(container_script)}'
+    elif ext in _CXX_EXTS:
+        out_bin = f"{wd}/.build/{Path(rel_path).stem}_$$"
+        runner = (
+            f'mkdir -p "{wd}/.build" && '
+            f"{_cxx_compile_and_run_cmd(container_script, out_bin, ext=ext)}; "
+            f"ec=$?; rm -f {shlex.quote(out_bin)}; exit $ec"
+        )
+    else:
+        runner = f"node {shlex.quote(container_script)}"
+    try:
+        proc = _docker_exec_bash(user_id, runner, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return json.dumps(
+            {
+                "ok": False,
+                "error": f"timeout after {timeout}s",
+                "path": rel_path,
+                "backend": "docker",
+            },
+            ensure_ascii=False,
+        )
+    if proc is None:
+        return json.dumps(
+            {"ok": False, "error": "docker exec failed", "path": rel_path, "backend": "docker"},
+            ensure_ascii=False,
+        )
+    return _format_exec_result(proc, path=rel_path, timeout=timeout, backend="docker")
+
+
+def workspace_run(
+    user_id: str | int,
+    path: str,
+    *,
+    timeout_sec: int = _RUN_TIMEOUT_DEFAULT,
+    data_dir: Path | None = None,
+    chat_max: bool = False,
+    args: str = "",
+) -> str:
+    target = resolve_in_workspace(user_id, path, data_dir=data_dir, must_exist=True)
+    root = ensure_workspace(user_id, data_dir=data_dir)
+    try:
+        target.relative_to(root / "scripts")
+    except ValueError as exc:
+        raise ValueError("run only allowed for scripts/*") from exc
+    ext = target.suffix.lower()
+    if ext not in _RUN_EXTS and ext != ".sh" and ext not in _CXX_EXTS:
+        raise ValueError("only .py / .js / .mjs / .ts / .sh / .c / .cc / .cpp / .cxx")
+    timeout = _clip_run_timeout(timeout_sec, chat_max=chat_max)
+    rel = _rel_to_root(root, target)
+    extra = (args or "").strip()
+    if extra:
+        raise ValueError("args not supported yet; bake arguments into the script")
+
+    if _sandbox_ready():
+        return _run_script_sandbox(user_id, rel, timeout=timeout, ext=ext)
+    return _run_script_local(user_id, target, root, timeout=timeout, data_dir=data_dir)
+
+
+def workspace_bash(
+    user_id: str | int,
+    command: str,
+    *,
+    timeout_sec: int = _BASH_TIMEOUT_DEFAULT,
+    data_dir: Path | None = None,
+    chat_max: bool = False,
+) -> str:
+    cmd = (command or "").strip()
+    if not cmd:
+        return "TOOL_ERROR empty command"
+    timeout = _clip_bash_timeout(timeout_sec, chat_max=chat_max)
+
+    if _sandbox_ready():
+        body = cmd
+        try:
+            proc = _docker_exec_bash(user_id, body, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return json.dumps(
+                {"ok": False, "error": f"timeout after {timeout}s", "backend": "docker"},
+                ensure_ascii=False,
+            )
+        if proc is None:
+            return json.dumps(
+                {"ok": False, "error": "docker exec failed", "backend": "docker"},
+                ensure_ascii=False,
+            )
+        return _format_exec_result(proc, path="", timeout=timeout, backend="docker")
+
+    root = ensure_workspace(user_id, data_dir=data_dir)
+    env_local = _local_env(user_id, data_dir=data_dir)
+    try:
+        proc = subprocess.run(
+            ["bash", "-lc", cmd],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            env=env_local,
+        )
+    except subprocess.TimeoutExpired:
+        return json.dumps(
+            {"ok": False, "error": f"timeout after {timeout}s", "backend": "local"},
+            ensure_ascii=False,
+        )
+    return _format_exec_result(proc, path="", timeout=timeout, backend="local")
+
+
+def _parse_packages(packages: str) -> list[str]:
+    raw = (packages or "").strip()
+    if not raw:
+        return []
+    parts = re.split(r"[\s,]+", raw)
+    return [p for p in parts if p]
+
+
+def workspace_install(
+    user_id: str | int,
+    packages: str,
+    *,
+    manager: str = "pip",
+    data_dir: Path | None = None,
+    chat_max: bool = False,
+) -> str:
+    del chat_max
+    pkgs = _parse_packages(packages)
+    if not pkgs:
+        return "TOOL_ERROR empty packages"
+    mgr = (manager or "pip").strip().lower()
+    if mgr not in ("pip", "npm"):
+        return "TOOL_ERROR manager must be pip or npm"
+    quoted = " ".join(shlex.quote(p) for p in pkgs)
+
+    if _sandbox_ready():
+        wd = _container_workdir(user_id)
+        if mgr == "pip":
+            body = (
+                f'mkdir -p "{wd}/.pylibs" && '
+                f'if [ ! -x "{wd}/.venv/bin/pip" ]; then python3 -m venv "{wd}/.venv"; fi && '
+                f'"{wd}/.venv/bin/pip" install --no-cache-dir {quoted} && '
+                f'"{wd}/.venv/bin/pip" install --no-cache-dir --target "{wd}/.pylibs" {quoted}'
+            )
+        else:
+            body = f'mkdir -p "{wd}/node_modules" && npm install --prefix "{wd}" --no-audit --no-fund {quoted}'
+        try:
+            proc = _docker_exec_bash(user_id, body, timeout=180)
+        except subprocess.TimeoutExpired:
+            return json.dumps({"ok": False, "error": "timeout", "backend": "docker"}, ensure_ascii=False)
+        if proc is None:
+            return json.dumps({"ok": False, "error": "docker exec failed", "backend": "docker"}, ensure_ascii=False)
+        return _format_exec_result(proc, backend="docker")
+
+    root = ensure_workspace(user_id, data_dir=data_dir)
+    env_local = _local_env(user_id, data_dir=data_dir)
+    if mgr == "pip":
+        py = _python_bin(user_id, data_dir=data_dir)
+        venv_dir = root / ".venv"
+        if not (venv_dir / "bin" / "pip").is_file():
+            subprocess.run([py, "-m", "venv", str(venv_dir)], check=False, capture_output=True)
+        pip_path = venv_dir / "bin" / "pip"
+        pip_inv = shlex.quote(str(pip_path)) if pip_path.is_file() else f"{shlex.quote(py)} -m pip"
+        pylibs = shlex.quote(str(root / ".pylibs"))
+        local_cmd = (
+            f"mkdir -p {pylibs} && "
+            f"{pip_inv} install --no-cache-dir {quoted} && "
+            f"{pip_inv} install --no-cache-dir --target {pylibs} {quoted}"
+        )
+    else:
+        local_cmd = f"npm install --prefix {shlex.quote(str(root))} --no-audit --no-fund {quoted}"
+    try:
+        proc = subprocess.run(
+            ["bash", "-lc", local_cmd],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+            env=env_local,
+        )
+    except subprocess.TimeoutExpired:
+        return json.dumps({"ok": False, "error": "timeout", "backend": "local"}, ensure_ascii=False)
+    return _format_exec_result(proc, backend="local")
+
+
+def workspace_download(
+    user_id: str | int,
+    url: str,
+    filename: str = "",
+    *,
+    data_dir: Path | None = None,
+) -> str:
+    raw_url = (url or "").strip()
+    parsed = urllib.parse.urlparse(raw_url)
+    if parsed.scheme not in ("http", "https"):
+        return "TOOL_ERROR only http(s) URLs allowed"
+    root = ensure_workspace(user_id, data_dir=data_dir)
+    if filename.strip():
+        name = _safe_name(filename.strip())
+    else:
+        name = _safe_name(Path(parsed.path).name or f"download_{int(time.time())}")
+    dest = root / "downloads" / name
+    req = urllib.request.Request(
+        raw_url,
+        headers={"User-Agent": "telegram-reminders-bot-workspace/1.0"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                block = resp.read(64 * 1024)
+                if not block:
+                    break
+                total += len(block)
+                if total > _DOWNLOAD_MAX:
+                    return "TOOL_ERROR download exceeds 20MB"
+                chunks.append(block)
+    except Exception as exc:  # noqa: BLE001
+        return f"TOOL_ERROR download: {type(exc).__name__}: {exc}"
+    dest.write_bytes(b"".join(chunks))
+    rebuild_index(user_id, data_dir=data_dir)
+    return json.dumps(
+        {
+            "ok": True,
+            "path": f"downloads/{name}",
+            "bytes": dest.stat().st_size,
+            "url": raw_url,
+        },
+        ensure_ascii=False,
+    )
+
+
+def workspace_send(
+    user_id: str | int,
+    path: str,
+    *,
+    data_dir: Path | None = None,
+) -> str:
+    target = resolve_in_workspace(user_id, path, data_dir=data_dir, must_exist=True)
+    root = ensure_workspace(user_id, data_dir=data_dir)
+    rel = _rel_to_root(root, target)
+    return _pack_tool_result(
+        f"Sending {rel} ({target.stat().st_size} bytes)",
+        media_attachments=[str(target)],
+    )
+
+
+def build_workspace_tools(
+    user_id: str | int,
+    *,
+    data_dir: Path | None = None,
+    chat_max: bool = False,
+) -> list:
+    uid = user_id
+    ddir = data_dir
+    max_mode = chat_max
+
+    @tool("workspace_list")
+    def workspace_list_() -> str:
+        """List files in your scratch workspace (scripts/, downloads/, inbox/)."""
+        try:
+            return workspace_list(uid, data_dir=ddir)
+        except Exception as exc:  # noqa: BLE001
+            return f"TOOL_ERROR workspace_list: {exc}"
+
+    @tool("workspace_grep")
+    def workspace_grep_(query: str, path_glob: str = "*") -> str:
+        """Search text inside workspace files. path_glob e.g. scripts/*.py or *."""
+        try:
+            return workspace_grep(uid, query, path_glob=path_glob, data_dir=ddir)
+        except Exception as exc:  # noqa: BLE001
+            return f"TOOL_ERROR workspace_grep: {exc}"
+
+    @tool("workspace_read")
+    def workspace_read_(path: str) -> str:
+        """Read a text file from workspace (e.g. scripts/foo.py). Not for .pdf/.xlsx/.docx — use office-docs + jupyter_exec."""
+        try:
+            return workspace_read(uid, path, data_dir=ddir)
+        except Exception as exc:  # noqa: BLE001
+            return f"TOOL_ERROR workspace_read: {exc}"
+
+    @tool("workspace_write")
+    def workspace_write_(filename: str, content: str) -> str:
+        """Write file. Use downloads/name.ext for user deliverables (auto-sent to Telegram).
+        scripts/name.ext for code. Follow sandbox-coding / office-docs. Not for binary pdf/xlsx/docx bytes."""
+        try:
+            return workspace_write(uid, filename, content, data_dir=ddir)
+        except Exception as exc:  # noqa: BLE001
+            return f"TOOL_ERROR workspace_write: {exc}"
+
+    @tool("workspace_edit")
+    def workspace_edit_(path: str, old_string: str, new_string: str) -> str:
+        """Patch a workspace file (unique old_string→new_string). Follow sandbox-coding / office-docs as relevant."""
+        try:
+            return workspace_edit(uid, path, old_string, new_string, data_dir=ddir)
+        except Exception as exc:  # noqa: BLE001
+            return f"TOOL_ERROR workspace_edit: {exc}"
+
+    @tool("workspace_run")
+    def workspace_run_(
+        path: str,
+        argv: str = "",
+        timeout_sec: int = _RUN_TIMEOUT_DEFAULT,
+    ) -> str:
+        """Run scripts/*.py|.js|.ts|.mjs|.sh|.c|.cpp in Docker sandbox (C/C++ via g++/gcc).
+        Follow skill sandbox-coding: exit_code 0 + FAIL in stdout = still failure; iterate until PASS.
+        argv unused — bake CLI args into the script."""
+        try:
+            return workspace_run(
+                uid,
+                path,
+                timeout_sec=timeout_sec,
+                data_dir=ddir,
+                chat_max=max_mode,
+                args=argv,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return f"TOOL_ERROR workspace_run: {exc}"
+
+    @tool("workspace_bash")
+    def workspace_bash_(command: str, timeout_sec: int = _BASH_TIMEOUT_DEFAULT) -> str:
+        """Run a shell command in the per-user workspace (Docker sandbox preferred)."""
+        try:
+            return workspace_bash(
+                uid,
+                command,
+                timeout_sec=timeout_sec,
+                data_dir=ddir,
+                chat_max=max_mode,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return f"TOOL_ERROR workspace_bash: {exc}"
+
+    @tool("workspace_install")
+    def workspace_install_(packages: str, manager: str = "pip") -> str:
+        """Install pip/npm into workspace. Office: openpyxl python-docx pypdf (skill office-docs)."""
+        try:
+            return workspace_install(uid, packages, manager=manager, data_dir=ddir, chat_max=max_mode)
+        except Exception as exc:  # noqa: BLE001
+            return f"TOOL_ERROR workspace_install: {exc}"
+
+    @tool("workspace_download")
+    def workspace_download_(url: str, filename: str = "") -> str:
+        """Download http(s) URL into downloads/. Optional filename."""
+        try:
+            return workspace_download(uid, url, filename=filename, data_dir=ddir)
+        except Exception as exc:  # noqa: BLE001
+            return f"TOOL_ERROR workspace_download: {exc}"
+
+    @tool("workspace_send")
+    def workspace_send_(path: str) -> str:
+        """Send a workspace file to the user in Telegram (downloads/ after office-docs / scripts)."""
+        try:
+            return workspace_send(uid, path, data_dir=ddir)
+        except Exception as exc:  # noqa: BLE001
+            return f"TOOL_ERROR workspace_send: {exc}"
+
+    tools = [
+        workspace_list_,
+        workspace_grep_,
+        workspace_read_,
+        workspace_write_,
+        workspace_edit_,
+        workspace_run_,
+        workspace_download_,
+        workspace_send_,
+    ]
+    if max_mode:
+        tools.extend([workspace_bash_, workspace_install_])
+    return tools

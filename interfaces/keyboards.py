@@ -1,0 +1,647 @@
+from __future__ import annotations
+
+from typing import Any
+from urllib.parse import quote
+
+from telegram import (
+    CopyTextButton,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
+)
+from telegram.constants import KeyboardButtonStyle
+
+CB_UI_MODE = "ui_mode:"
+CB_REM_ACCEPT = "rem_accept:"
+CB_REM_CANCEL = "rem_cancel:"
+CB_REM_LIST_CANCEL = "rem_list_cancel:"
+CB_REM_LIST_REFRESH = "rem_list_refresh"
+CB_NOTE_CONFIRM = "note_confirm:"
+CB_NOTE_CANCEL = "note_cancel:"
+CB_DIALOG_STOP = "dialog_stop"
+CB_DIALOG_CLEAR = "dialog_clear"
+CB_VOICE_OK = "ok"
+CB_VOICE_REWRITE = "rewrite"
+CB_CLARIFY_OPT = "cl:"
+CB_CLARIFY_CUSTOM = "clx:"
+CB_CLARIFY_GO = "clgo"
+CB_CLARIFY_SKIP = "clskip"
+CB_COT_CONTINUE = "cotgo"
+CB_COT_ABORT = "cotabort"
+CB_PROFILE_KEY = "profile:key"
+CB_PROFILE_DEBUG = "profile:debug"
+CB_PROFILE_REMS = "profile:rems"
+CB_PROFILE_RESET = "profile:reset:"
+CB_PROFILE_REFRESH = "profile:refresh"
+CB_PROFILE_PAY = "profile:pay"
+CB_PROFILE_REF = "profile:ref"
+CB_PROFILE_REF_GEN = "profile:ref_gen"
+CB_PROFILE_CTX = "profile:ctx"
+CB_PROFILE_BACK = "profile:back"
+
+BTN_MODE_1 = "1. Напоминания"
+BTN_MODE_2 = "2. Obsidian"
+BTN_MODE_2_LEGACY = "2. Заметка"
+BTN_MODE_3_LEGACY = "3. Obsidian"
+BTN_MODE_3 = BTN_MODE_3_LEGACY
+BTN_OBS_LOCKED = "Obsidian [PRO]"
+BTN_MODE_4 = "4. Умный чат"
+BTN_PROFILE = "Профиль"
+BTN_DIALOG_STOP = "Меню"
+BTN_DIALOG_CLEAR = "Сбросить"
+BTN_DIALOG_STATS = "Память"
+BTN_REM_LIST = "Мои напоминания"
+BTN_CHAT_MAX = "MAX"
+BTN_CHAT_NORMAL = "Обычный чат"
+BTN_DEEP_RESEARCH = "Глубокий поиск"
+BTN_DEEP_RESEARCH_ON = "Глубокий поиск · ON"
+
+_MODE_BUTTONS = {
+    BTN_MODE_1: 1,
+    BTN_MODE_2: 2,
+    BTN_MODE_2_LEGACY: 2,
+    BTN_MODE_3_LEGACY: 2,
+    BTN_OBS_LOCKED: 2,
+    "Obsidian AI": 2,
+    "2. Obsidian AI": 2,
+    BTN_MODE_4: 4,
+}
+
+
+def _clip_btn(text: str, limit: int = 64) -> str:
+    t = (text or "").strip()
+    if len(t) <= limit:
+        return t
+    return t[: limit - 1] + "…"
+
+
+def _with_badge(label: str, badge: str) -> str:
+    badge = (badge or "").strip()
+    if not badge:
+        return label
+    return _clip_btn(f"{label} · {badge}")
+
+
+def parse_mode_button(text: str) -> int | None:
+    raw = (text or "").strip()
+    if raw in _MODE_BUTTONS:
+        return _MODE_BUTTONS[raw]
+    for label, mode in _MODE_BUTTONS.items():
+        if raw.startswith(label):
+            return mode
+    if raw.startswith("1. Напоминания"):
+        return 1
+    if raw.startswith("2. Obsidian") or raw.startswith("Obsidian"):
+        return 2
+    if raw.startswith("4. Умный чат") or raw.startswith("Умный чат"):
+        return 4
+    return None
+
+
+def is_profile_button(text: str) -> bool:
+    raw = (text or "").strip()
+    return raw == BTN_PROFILE or raw.startswith(f"{BTN_PROFILE} ") or raw.startswith("Профиль ·")
+
+
+def _is_badged_button(text: str, label: str) -> bool:
+    raw = (text or "").strip()
+    if raw == label:
+        return True
+    if raw.startswith(f"{label} ·"):
+        return True
+    # Badge after clip: "Label · …" still uses middle-dot separator from _with_badge
+    if raw.startswith(f"{label} "):
+        return raw[len(label) + 1 :].startswith("·")
+    return False
+
+
+def is_dialog_stop_button(text: str) -> bool:
+    return _is_badged_button(text, BTN_DIALOG_STOP)
+
+
+def is_dialog_clear_button(text: str) -> bool:
+    return _is_badged_button(text, BTN_DIALOG_CLEAR)
+
+
+def is_dialog_stats_button(text: str) -> bool:
+    raw = (text or "").strip()
+    return (
+        raw == BTN_DIALOG_STATS
+        or raw.startswith("Память")
+        or raw.startswith("Контекст")
+        or raw.startswith("📊")
+    )
+
+
+def is_rem_list_button(text: str) -> bool:
+    raw = (text or "").strip()
+    return raw == BTN_REM_LIST or raw.startswith(f"{BTN_REM_LIST} ")
+
+
+def is_chat_max_button(text: str) -> bool:
+    raw = (text or "").strip()
+    return (
+        raw == BTN_CHAT_MAX
+        or raw.startswith(f"{BTN_CHAT_MAX} ")
+        or raw.startswith("MAX [")
+        or raw.startswith("MAX ·")
+    )
+
+
+def is_chat_normal_button(text: str) -> bool:
+    raw = (text or "").strip()
+    return raw == BTN_CHAT_NORMAL or raw.startswith(f"{BTN_CHAT_NORMAL} ") or raw.startswith("Обычный чат [")
+
+
+def is_deep_research_button(text: str) -> bool:
+    raw = (text or "").strip()
+    return (
+        raw == BTN_DEEP_RESEARCH
+        or raw == BTN_DEEP_RESEARCH_ON
+        or raw.startswith("Глубокий поиск")
+        or raw.startswith("Deep Research")
+        or raw.startswith("🔬 Deep Research")
+        or raw.startswith("🔬 Глубокий поиск")
+    )
+
+
+def mode_menu_keyboard(
+    *,
+    badges: dict[int, str] | None = None,
+    quota_badges: dict[str, str] | None = None,
+    tariff_short: str = "FREE",
+    obsidian_unlocked: bool = False,
+) -> ReplyKeyboardMarkup:
+    b = badges or {}
+    q = quota_badges or {}
+    rem_q = q.get("reminders", "")
+    smart_q = q.get("smart_chat", "")
+    max_q = q.get("max_chat", "")
+    rem_label = _with_badge("1. Напоминания", rem_q or b.get(1, ""))
+    if obsidian_unlocked:
+        obs = KeyboardButton(_with_badge("2. Obsidian AI", b.get(2, "")), style=KeyboardButtonStyle.PRIMARY)
+    else:
+        obs = KeyboardButton(BTN_OBS_LOCKED)
+    chat_parts = []
+    if smart_q:
+        chat_parts.append(f"чат {smart_q}")
+    if max_q:
+        chat_parts.append(f"MAX {max_q}")
+    chat_badge = " · ".join(chat_parts) if chat_parts else b.get(4, "")
+    chat_label = _with_badge("4. Умный чат", chat_badge)
+    profile_label = _clip_btn(f"Профиль · {tariff_short}")
+    profile_style = KeyboardButtonStyle.SUCCESS if tariff_short in {"VIP", "OPEN"} else KeyboardButtonStyle.PRIMARY
+    return ReplyKeyboardMarkup(
+        [
+            [KeyboardButton(rem_label), obs],
+            [
+                KeyboardButton(chat_label, style=KeyboardButtonStyle.PRIMARY),
+                KeyboardButton(profile_label, style=profile_style),
+            ],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+        input_field_placeholder="Выберите режим Adamat Agent…",
+    )
+
+
+def dialog_reply_keyboard(
+    *,
+    clear_badge: str = "",
+    stats_badge: str = "",
+    chat_max: bool = False,
+    show_max_toggle: bool = False,
+    deep_research: bool = False,
+    show_deep_research: bool = False,
+    smart_quota: str = "",
+    max_quota: str = "",
+    tariff_short: str = "",
+) -> ReplyKeyboardMarkup:
+    clear_label = _with_badge(BTN_DIALOG_CLEAR, clear_badge)
+    stats_label = _with_badge(BTN_DIALOG_STATS, stats_badge) if stats_badge else BTN_DIALOG_STATS
+    rows: list[list[KeyboardButton]] = [
+        [
+            KeyboardButton(BTN_DIALOG_STOP),
+            KeyboardButton(clear_label, style=KeyboardButtonStyle.DANGER),
+        ],
+        [KeyboardButton(stats_label)],
+    ]
+    if show_max_toggle:
+        if chat_max:
+            rows[1].append(
+                KeyboardButton(
+                    _with_badge("Обычный чат", smart_quota) if smart_quota else BTN_CHAT_NORMAL,
+                )
+            )
+            rows.append(
+                [
+                    KeyboardButton(
+                        _with_badge("MAX · ON", max_quota) if max_quota else "MAX · ON",
+                        style=KeyboardButtonStyle.PRIMARY,
+                    )
+                ]
+            )
+        else:
+            rows[1].append(
+                KeyboardButton(
+                    _with_badge("MAX", max_quota) if max_quota else BTN_CHAT_MAX,
+                    style=KeyboardButtonStyle.PRIMARY,
+                )
+            )
+    if show_deep_research:
+        if deep_research:
+            rows.append(
+                [
+                    KeyboardButton(
+                        BTN_DEEP_RESEARCH_ON,
+                        style=KeyboardButtonStyle.PRIMARY,
+                    )
+                ]
+            )
+        else:
+            rows.append([KeyboardButton(BTN_DEEP_RESEARCH)])
+    if tariff_short:
+        rows.append(
+            [
+                KeyboardButton(
+                    _clip_btn(f"Профиль · {tariff_short}"),
+                    style=KeyboardButtonStyle.SUCCESS if tariff_short in {"VIP", "OPEN"} else KeyboardButtonStyle.PRIMARY,
+                )
+            ]
+        )
+    return ReplyKeyboardMarkup(
+        rows,
+        resize_keyboard=True,
+        is_persistent=True,
+        input_field_placeholder="Сообщение Adamat Agent…",
+    )
+
+
+def reminders_reply_keyboard(*, clear_badge: str = "", rem_quota: str = "") -> ReplyKeyboardMarkup:
+    clear_label = _with_badge(BTN_DIALOG_CLEAR, clear_badge)
+    rem_label = _with_badge(BTN_REM_LIST, rem_quota) if rem_quota else BTN_REM_LIST
+    return ReplyKeyboardMarkup(
+        [
+            [KeyboardButton(rem_label, style=KeyboardButtonStyle.PRIMARY)],
+            [
+                KeyboardButton(BTN_DIALOG_STOP),
+                KeyboardButton(clear_label, style=KeyboardButtonStyle.DANGER),
+            ],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+        input_field_placeholder="Напоминание или кнопка…",
+    )
+
+
+def remove_reply_keyboard() -> ReplyKeyboardRemove:
+    return ReplyKeyboardRemove()
+
+
+def voice_confirm_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("Норм", callback_data=CB_VOICE_OK, style=KeyboardButtonStyle.SUCCESS),
+                InlineKeyboardButton("Перезаписать", callback_data=CB_VOICE_REWRITE, style=KeyboardButtonStyle.DANGER),
+            ],
+        ]
+    )
+
+
+def clarify_questions_keyboard(questions: list[dict[str, Any]]) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for q in questions[:3]:
+        qid = str(q.get("id") or "").strip()[:16]
+        if not qid:
+            continue
+        opts = list(q.get("options") or [])[:4]
+        for i, opt in enumerate(opts):
+            label = _clip_btn(str(opt), 40)
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        label,
+                        callback_data=f"{CB_CLARIFY_OPT}{qid}:{i}"[:64],
+                    )
+                ]
+            )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "Своё…",
+                    callback_data=f"{CB_CLARIFY_CUSTOM}{qid}"[:64],
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton("Погнали", callback_data=CB_CLARIFY_GO, style=KeyboardButtonStyle.SUCCESS),
+            InlineKeyboardButton("Пропустить", callback_data=CB_CLARIFY_SKIP),
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
+def cot_continue_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "Продолжить",
+                    callback_data=CB_COT_CONTINUE,
+                    style=KeyboardButtonStyle.SUCCESS,
+                ),
+                InlineKeyboardButton(
+                    "Сбросить",
+                    callback_data=CB_COT_ABORT,
+                    style=KeyboardButtonStyle.DANGER,
+                ),
+            ],
+        ]
+    )
+
+
+def reminder_confirm_keyboard(reminder_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "Принять",
+                    callback_data=f"{CB_REM_ACCEPT}{reminder_id}",
+                    style=KeyboardButtonStyle.SUCCESS,
+                ),
+                InlineKeyboardButton(
+                    "Отменить",
+                    callback_data=f"{CB_REM_CANCEL}{reminder_id}",
+                    style=KeyboardButtonStyle.DANGER,
+                ),
+            ],
+        ]
+    )
+
+
+def reminders_list_keyboard(items: list[dict[str, Any]]) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for item in items:
+        rid = str(item.get("id") or "").strip()
+        if not rid:
+            continue
+        label = _clip_btn(str(item.get("label") or rid), 64)
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"Отменить: {label}",
+                    callback_data=f"{CB_REM_LIST_CANCEL}{rid}",
+                    style=KeyboardButtonStyle.DANGER,
+                )
+            ]
+        )
+    rows.append([InlineKeyboardButton("Обновить", callback_data=CB_REM_LIST_REFRESH)])
+    rows.append([InlineKeyboardButton("Назад в Личный кабинет", callback_data=CB_PROFILE_BACK)])
+    return InlineKeyboardMarkup(rows)
+
+
+def note_draft_keyboard(draft_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "Подтвердить заметку",
+                    callback_data=f"{CB_NOTE_CONFIRM}{draft_id}",
+                    style=KeyboardButtonStyle.SUCCESS,
+                ),
+                InlineKeyboardButton(
+                    "Отменить",
+                    callback_data=f"{CB_NOTE_CANCEL}{draft_id}",
+                    style=KeyboardButtonStyle.DANGER,
+                ),
+            ],
+        ]
+    )
+
+
+def dialog_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("Остановить диалог", callback_data=CB_DIALOG_STOP),
+                InlineKeyboardButton(
+                    "Сбросить контекст",
+                    callback_data=CB_DIALOG_CLEAR,
+                    style=KeyboardButtonStyle.DANGER,
+                ),
+            ],
+        ]
+    )
+
+
+def profile_inline_keyboard(
+    *,
+    show_debug: bool = False,
+    debug_on: bool = False,
+    rem_count: int = 0,
+    tariff_short: str = "FREE",
+    limits_compact: str = "",
+    is_vip: bool = False,
+) -> InlineKeyboardMarkup:
+    pay_label = "Продлить подписку" if is_vip else "Оплатить подписку / PRO"
+    tariff_btn = (
+        "Тариф: VIP БЕЗЛИМИТ"
+        if is_vip or tariff_short in {"VIP", "OPEN"}
+        else _clip_btn(f"Тариф: {tariff_short} · Лимиты {limits_compact or '—'}")
+    )
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                pay_label,
+                callback_data=CB_PROFILE_PAY,
+                style=KeyboardButtonStyle.SUCCESS,
+            )
+        ],
+        [InlineKeyboardButton(tariff_btn, callback_data=CB_PROFILE_PAY)],
+        [
+            InlineKeyboardButton(
+                f"Мои напоминания ({rem_count})",
+                callback_data=CB_PROFILE_REMS,
+            ),
+            InlineKeyboardButton("Память диалогов", callback_data=CB_PROFILE_CTX),
+        ],
+        [
+            InlineKeyboardButton(
+                "Партнёрская программа",
+                callback_data=CB_PROFILE_REF,
+                style=KeyboardButtonStyle.PRIMARY,
+            )
+        ],
+    ]
+    if show_debug:
+        label = f"Подробный статус: {'ВКЛ' if debug_on else 'ВЫКЛ'}"
+        style = KeyboardButtonStyle.PRIMARY if debug_on else None
+        rows.append([InlineKeyboardButton(label, callback_data=CB_PROFILE_DEBUG, style=style)])
+    rows.append([InlineKeyboardButton("Обновить кабинет", callback_data=CB_PROFILE_REFRESH)])
+    return InlineKeyboardMarkup(rows)
+
+
+def paywall_inline_keyboard(*, payment_url: str = "") -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    if payment_url:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "Оформить Adamat PRO — 30 дней",
+                    url=payment_url,
+                    style=KeyboardButtonStyle.SUCCESS,
+                )
+            ]
+        )
+    else:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "Оформить Adamat PRO — 30 дней",
+                    callback_data=CB_PROFILE_KEY,
+                    style=KeyboardButtonStyle.SUCCESS,
+                )
+            ]
+        )
+    rows.extend(
+        [
+            [
+                InlineKeyboardButton(
+                    "Активировать промокод / лицензию",
+                    callback_data=CB_PROFILE_KEY,
+                    style=KeyboardButtonStyle.PRIMARY,
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    "Получить лимиты бесплатно (Партнёрка)",
+                    callback_data=CB_PROFILE_REF,
+                )
+            ],
+            [InlineKeyboardButton("Назад в Личный кабинет", callback_data=CB_PROFILE_BACK)],
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
+def referral_inline_keyboard(
+    *,
+    ref_link: str = "",
+    link_created: bool = False,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    if not link_created:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "Сгенерировать партнёрскую ссылку",
+                    callback_data=CB_PROFILE_REF_GEN,
+                    style=KeyboardButtonStyle.SUCCESS,
+                )
+            ]
+        )
+    else:
+        if ref_link:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        "Скопировать ссылку",
+                        copy_text=CopyTextButton(text=ref_link),
+                        style=KeyboardButtonStyle.SUCCESS,
+                    )
+                ]
+            )
+            share = (
+                "https://t.me/share/url?url="
+                + quote(ref_link, safe="")
+                + "&text="
+                + quote("Попробуй Adamat Agent — персональный ИИ, который ищет, пишет код и рисует.", safe="")
+            )
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        "Поделиться с другом",
+                        url=share,
+                        style=KeyboardButtonStyle.PRIMARY,
+                    )
+                ]
+            )
+    rows.append([InlineKeyboardButton("Назад в Личный кабинет", callback_data=CB_PROFILE_BACK)])
+    return InlineKeyboardMarkup(rows)
+
+
+def contexts_inline_keyboard(
+    reset_contexts: list[tuple[str, str]] | None = None,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for ctx_id, title in reset_contexts or []:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    _clip_btn(f"Сбросить: {title}", 64),
+                    callback_data=f"{CB_PROFILE_RESET}{ctx_id}",
+                    style=KeyboardButtonStyle.DANGER,
+                )
+            ]
+        )
+    rows.append([InlineKeyboardButton("Назад в Личный кабинет", callback_data=CB_PROFILE_BACK)])
+    return InlineKeyboardMarkup(rows)
+
+
+def mode_banner(ui_mode: int, *, chat_max: bool = False) -> str:
+    if int(ui_mode) == 4 and chat_max:
+        return "Режим MAX — без фильтров, рисует картинки, пишет и проверяет код, копает глубже"
+    labels = {
+        1: "Режим Напоминания — таймеры и список дел",
+        2: "Заметки — поиск и сборка черновиков",
+        3: "Заметки — поиск и сборка черновиков",
+        4: "Умный чат — отвечает, ищет, пишет код и рисует",
+    }
+    return labels.get(ui_mode, f"Режим {ui_mode}")
+
+
+def mode_intro(ui_mode: int, *, chat_max: bool = False) -> str:
+    """First message when entering dialog / toggling MAX — capabilities, no tech ids."""
+    banner = mode_banner(ui_mode, chat_max=chat_max)
+    if int(ui_mode) == 4 and chat_max:
+        return (
+            f"{banner}\n\n"
+            "Я Adamat Agent на полной мощности: ищу в сети, пишу и гоняю код, рисую картинки "
+            "(обычные — сразу; аниме — если попросите явно), копаю глубже, без цензуры текста.\n"
+            "Можно текстом, голосом, фото, файлом или кружком.\n"
+            "Кнопки ниже: обычный чат / глубокий поиск."
+        )
+    if int(ui_mode) == 4:
+        return (
+            f"{banner}\n\n"
+            "Я Adamat Agent — думаю, ищу, делаю, напоминаю: отвечаю, пишу код и рисую "
+            "обычные картинки.\n"
+            "Можно текстом, голосом, фото, файлом или кружком.\n"
+            "Нужнее жёстче — включи MAX; для длинного разбора — глубокий поиск."
+        )
+    if int(ui_mode) in (2, 3):
+        return (
+            f"{banner}\n\n"
+            "Я Adamat Agent в заметках: ищу по vault и собираю черновики.\n"
+            "Можно текстом, голосом, фото, файлом или кружком."
+        )
+    if int(ui_mode) == 1:
+        return (
+            f"{banner}\n\n"
+            "Я Adamat Agent на напоминаниях. Список — кнопка «Мои напоминания»."
+        )
+    return banner
+
+
+def stats_for_ui_mode(stats_by_context: dict[str, dict[str, Any]], ui_mode: int) -> dict[str, Any] | None:
+    from infrastructure.session_repo import ui_mode_to_context
+
+    try:
+        ctx = ui_mode_to_context(ui_mode)
+    except ValueError:
+        return None
+    return stats_by_context.get(ctx)

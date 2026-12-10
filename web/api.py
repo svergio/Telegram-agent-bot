@@ -8,6 +8,13 @@ import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 
 from infrastructure import reminder_repo
+from infrastructure.admin_inspector import (
+    build_users_overview,
+    modes_catalog,
+    recent_turns_merged,
+)
+from infrastructure.session_repo import VALID_CONTEXT_IDS, clear_session
+from infrastructure.usage_tracker import read_live, read_queue, read_recent, redact_activity_line
 
 from .config import (
     BOT_LOG_FILE,
@@ -16,6 +23,8 @@ from .config import (
     get_reminder_backend,
     GROQ_API_KEY,
     LOG_FILE,
+    PROJECT_ROOT,
+    REDIS_URL,
     REMINDERS_DIR,
     WEB_ADMIN_TOKEN,
 )
@@ -34,13 +43,117 @@ def _tail_lines(path: Path, n: int) -> list[str]:
         return []
 
 
+def _tail_activity_redacted(path: Path, n: int) -> list[str]:
+    return [redact_activity_line(line) for line in _tail_lines(path, n)]
+
+
 @router.get("/logs")
 def get_logs(lines: int = 500):
     n = min(max(1, lines), 2000)
     return {
         "bot": {"path": str(BOT_LOG_FILE), "lines": _tail_lines(BOT_LOG_FILE, n)},
-        "activity": {"path": str(LOG_FILE), "lines": _tail_lines(LOG_FILE, n)},
+        "activity": {
+            "path": str(LOG_FILE),
+            "redacted": True,
+            "lines": _tail_activity_redacted(LOG_FILE, n),
+        },
     }
+
+
+@router.get("/usage")
+def get_usage(limit: int = 50):
+    cap = min(max(1, limit), 200)
+    return {
+        "live": read_live(),
+        "queue": read_queue(),
+        "recent": read_recent(limit=cap),
+    }
+
+
+@router.get("/users")
+def get_users():
+    live = read_live() or {}
+    queue = read_queue()
+    users = build_users_overview(
+        reminder_backend=get_reminder_backend(),
+        activity_log=LOG_FILE,
+    )
+    return {
+        "live": live if live.get("turn_id") else None,
+        "queue": queue,
+        "users": users,
+        "count": len(users),
+    }
+
+
+@router.get("/overview")
+def get_overview(limit: int = 50):
+    cap = min(max(1, limit), 200)
+    mainw = _mainw_health()
+    ready_ids = list(mainw.get("ready_ids") or [])
+    users = build_users_overview(
+        reminder_backend=get_reminder_backend(),
+        activity_log=LOG_FILE,
+    )
+    live = read_live() or {}
+    queue = read_queue()
+    modes = modes_catalog(ready_ids=ready_ids)
+    # annotate how many users currently sit in each mode
+    for m in modes:
+        if m.get("key") == "aux_models":
+            continue
+        count = 0
+        for u in users:
+            if u.get("current_mode") != m.get("mode"):
+                continue
+            if bool(u.get("chat_max")) != bool(m.get("chat_max")):
+                continue
+            count += 1
+        m["active_users"] = count
+    return {
+        "live": live if live.get("turn_id") else None,
+        "queue": queue,
+        "users": users,
+        "modes": modes,
+        "mainw": mainw,
+        "recent_turns": recent_turns_merged(limit=cap),
+        "health": get_health(),
+    }
+
+
+def _sessions_summary(*, limit: int = 200) -> dict:
+    from infrastructure.session_repo import list_session_summaries
+
+    return list_session_summaries(limit=limit)
+
+
+def _mainw_health() -> dict:
+    try:
+        from config import api_base, api_base_meta, decision_model, vision_model
+        from infrastructure.local_llm import fetch_running_models, model_is_ready
+    except Exception as exc:
+        return {"status": "error", "detail": str(exc)[:200]}
+
+    meta = api_base_meta()
+    base = (meta.get("active") or api_base() or "").strip()
+    if not base:
+        return {"status": "skipped", "detail": "no OMLX base URL"}
+    snap = fetch_running_models(base_url=base)
+    decision = decision_model()
+    vision = vision_model()
+    out: dict = {
+        "status": "ok" if snap.get("ok") else "error",
+        "api": meta,
+        "configured": {"decision": decision, "vision": vision},
+        "running_ids": snap.get("ids") or [],
+        "ready_ids": snap.get("ready") or [],
+    }
+    if not snap.get("ok"):
+        out["detail"] = str(snap.get("error") or "running probe failed")[:200]
+        return out
+    out["decision_ready"] = model_is_ready(decision, base_url=base)
+    out["vision_ready"] = model_is_ready(vision, base_url=base)
+    return out
 
 
 @router.get("/health")
@@ -71,7 +184,108 @@ def get_health():
             result["telegram_detail"] = str(e)[:200]
     else:
         result["telegram"] = "skipped"
+
+    mainw = _mainw_health()
+    result["mainw"] = mainw.get("status", "error")
+    if mainw.get("decision_ready") is not None:
+        result["mainw_decision_ready"] = bool(mainw.get("decision_ready"))
+    if mainw.get("vision_ready") is not None:
+        result["mainw_vision_ready"] = bool(mainw.get("vision_ready"))
+    if mainw.get("detail"):
+        result["mainw_detail"] = mainw["detail"]
+    elif mainw.get("ready_ids") is not None:
+        result["mainw_ready"] = mainw.get("ready_ids") or []
+
+    try:
+        from infrastructure import user_rag
+
+        rag = user_rag.status()
+        result["user_memory_rag"] = "ok" if rag.get("exists") else "empty"
+        result["user_memory_rag_docs"] = rag.get("documents", 0)
+        result["user_memory_rag_backend"] = rag.get("backend") or "sqlite"
+    except Exception as exc:
+        result["user_memory_rag"] = "error"
+        result["user_memory_rag_detail"] = str(exc)[:200]
+
+    try:
+        from infrastructure.postgres_db import health as pg_health
+
+        pg = pg_health()
+        result["postgres"] = pg.get("status", "error")
+        if pg.get("status") == "ok":
+            result["postgres_profiles"] = pg.get("profiles", 0)
+            result["postgres_session_turns"] = pg.get("session_turns", 0)
+            result["postgres_media_blobs"] = pg.get("media_blobs", 0)
+            result["postgres_reminders"] = pg.get("reminders", 0)
+        elif pg.get("detail"):
+            result["postgres_detail"] = pg["detail"]
+    except Exception as exc:
+        result["postgres"] = "error"
+        result["postgres_detail"] = str(exc)[:200]
+
+    if REDIS_URL:
+        try:
+            import redis
+
+            client = redis.from_url(REDIS_URL, decode_responses=True)
+            client.ping()
+            result["redis"] = "ok"
+        except Exception as exc:
+            result["redis"] = "error"
+            result["redis_detail"] = str(exc)[:200]
+    else:
+        result["redis"] = "skipped"
+
+    sess = _sessions_summary(limit=50)
+    result["active_sessions"] = sess.get("count", 0)
+    try:
+        from config import jev_enabled, jev_model
+        from infrastructure.jev_client import jev_can_run_without_thrash
+        from infrastructure.local_llm import fetch_running_models, model_id_matches
+
+        mid = jev_model()
+        result["jev_enabled"] = bool(jev_enabled())
+        result["jev_model"] = mid
+        if not result["jev_enabled"]:
+            result["jev"] = "disabled"
+        else:
+            snap = fetch_running_models()
+            ready = [str(x) for x in (snap.get("ready") or [])]
+            hot = any(model_id_matches(r, mid) for r in ready)
+            result["jev"] = "ready" if hot else "idle"
+            result["jev_can_run_without_thrash"] = jev_can_run_without_thrash(allow_if_unloaded=True)
+    except Exception as exc:
+        result["jev"] = "error"
+        result["jev_detail"] = str(exc)[:200]
     return result
+
+
+@router.get("/stack")
+def get_stack():
+    try:
+        from config import audio_backend, decision_model, jev_enabled, jev_model, stt_model, vision_model
+        from infrastructure.context_compress import headroom_enabled
+        from infrastructure import user_rag
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)[:200]) from exc
+
+    return {
+        "mainw": _mainw_health(),
+        "user_memory_rag": user_rag.status(),
+        "sessions": _sessions_summary(),
+        "headroom_enabled": headroom_enabled(),
+        "redis_configured": bool(REDIS_URL),
+        "jev": {
+            "enabled": bool(jev_enabled()),
+            "model": jev_model(),
+        },
+    }
+
+
+@router.get("/sessions")
+def get_sessions(limit: int = 200):
+    cap = min(max(1, limit), 500)
+    return _sessions_summary(limit=cap)
 
 
 def _parse_trigger(trigger_at: str) -> datetime | None:
@@ -233,19 +447,54 @@ async def require_admin(request: Request, x_admin_token: str | None = Header(Non
             raise HTTPException(status_code=403, detail="Restart allowed only from localhost")
 
 
+@router.post("/sessions/{user_id}/{context_id}/clear", dependencies=[Depends(require_admin)])
+def clear_user_session(user_id: int, context_id: str, request: Request):
+    ctx = str(context_id or "").strip()
+    if ctx not in VALID_CONTEXT_IDS:
+        raise HTTPException(status_code=400, detail=f"unsupported context_id: {ctx}")
+    clear_session(user_id, ctx)
+    return {"status": "ok", "user_id": int(user_id), "context_id": ctx}
+
+
+@router.post("/db/reset", dependencies=[Depends(require_admin)])
+def db_reset():
+    try:
+        from infrastructure.postgres_db import health, postgres_enabled, truncate_all_tables
+
+        if not postgres_enabled():
+            raise HTTPException(status_code=501, detail="DATABASE_URL not configured")
+        truncate_all_tables()
+        return {"status": "ok", "health": health()}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)[:200]) from exc
+
+
+def resolve_bot_restart_script(raw: str | None = None) -> Path | None:
+    value = (raw if raw is not None else BOT_RESTART_SCRIPT) or ""
+    value = str(value).strip()
+    if not value:
+        return None
+    script = Path(value).expanduser()
+    if not script.is_absolute():
+        script = PROJECT_ROOT / script
+    return script.resolve()
+
+
 @router.post("/bot/restart", dependencies=[Depends(require_admin)])
 def bot_restart(request: Request):
-    if not BOT_RESTART_SCRIPT:
+    script = resolve_bot_restart_script()
+    if script is None:
         raise HTTPException(status_code=501, detail="Set BOT_RESTART_SCRIPT in .env")
-    script = Path(BOT_RESTART_SCRIPT).expanduser()
-    if not script.is_absolute():
-        script = REMINDERS_DIR.parent / script
     if not script.is_file():
         raise HTTPException(status_code=500, detail="Restart script not found")
+    if not os.access(script, os.X_OK):
+        raise HTTPException(status_code=500, detail="Restart script is not executable")
     try:
         subprocess.Popen(
             [os.environ.get("SHELL", "bash"), str(script)],
-            cwd=str(REMINDERS_DIR.parent),
+            cwd=str(PROJECT_ROOT),
             start_new_session=True,
         )
     except Exception as e:

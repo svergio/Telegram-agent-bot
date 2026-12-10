@@ -2,19 +2,19 @@
 {% block title %}Jobs - Clendarbot{% endblock %}
 {% block head %}
 <style>
-.jobs-scale { display: flex; align-items: center; gap: 0.75rem; margin-bottom: 1rem; flex-wrap: wrap; }
-.jobs-scale label { font-size: 0.9em; color: #aaa; }
-.jobs-scale select { background: #0f3460; color: #eee; border: 1px solid #7fdbff; padding: 0.35rem 0.5rem; border-radius: 4px; }
-.jobs-legend { display: flex; gap: 1.5rem; flex-wrap: wrap; font-size: 0.85em; color: #aaa; margin-bottom: 0.75rem; }
+.jobs-scale { display: flex; align-items: center; gap: 0.75rem; margin-bottom: 0.75rem; flex-wrap: wrap; }
+.jobs-scale label { font-size: 0.9em; color: var(--muted); }
+.jobs-scale select { background: var(--surface); color: var(--text); border: 1px solid var(--border); padding: 0.3rem 0.5rem; border-radius: 2px; }
+.jobs-legend { display: flex; gap: 1.25rem; flex-wrap: wrap; font-size: 0.85em; color: var(--muted); margin-bottom: 0.75rem; }
 .jobs-legend span { display: inline-flex; align-items: center; gap: 0.35rem; }
 .jobs-legend .swatch { width: 12px; height: 12px; border-radius: 2px; display: inline-block; }
 .jobs-table { width: 100%; min-width: 800px; border-collapse: collapse; }
-.jobs-table th { text-align: left; padding: 0.5rem 0.25rem; }
-.jobs-table td { padding: 6px 4px; vertical-align: middle; }
+.jobs-table th { text-align: left; padding: 0.45rem 0.35rem; color: var(--muted); border-bottom: 1px solid var(--border); }
+.jobs-table td { padding: 6px 4px; vertical-align: middle; border-bottom: 1px solid var(--border); }
 .job-label { font-size: 0.9em; max-width: 220px; }
-.timeline-bar { height: 38px; position: relative; background: #0f3460; border-radius: 4px; overflow: hidden; }
-.timeline-seg { position: absolute; height: 100%; display: inline-block; border-radius: 2px; border: 1px solid rgba(0,0,0,0.2); box-sizing: border-box; }
-.timeline-axis { position: relative; height: 26px; padding-top: 6px; font-size: 0.8em; color: #888; }
+.timeline-bar { height: 38px; position: relative; background: var(--track); border-radius: 2px; overflow: hidden; border: 1px solid var(--border); }
+.timeline-seg { position: absolute; height: 100%; display: inline-block; border-radius: 1px; border: 1px solid rgba(0,0,0,0.08); box-sizing: border-box; }
+.timeline-axis { position: relative; height: 26px; padding-top: 6px; font-size: 0.8em; color: var(--muted); }
 .timeline-axis span { position: absolute; transform: translateX(-50%); }
 </style>
 {% endblock %}

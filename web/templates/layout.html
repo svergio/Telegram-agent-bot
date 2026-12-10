@@ -5,30 +5,256 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{% block title %}Clendarbot{% endblock %}</title>
     <style>
+        :root {
+            --bg: #f0f0f0;
+            --surface: #ffffff;
+            --border: #d2d2d2;
+            --text: #151515;
+            --muted: #6a6e73;
+            --link: #0066cc;
+            --link-hover: #004d99;
+            --ok: #3e8635;
+            --ok-bg: #f3faf2;
+            --warn: #f0ab00;
+            --warn-bg: #fdf7e7;
+            --err: #c9190b;
+            --err-bg: #faeae8;
+            --idle-bg: #f0f0f0;
+            --row-hover: #f5f5f5;
+            --track: #e7e7e7;
+            --fill: #0066cc;
+            --fill-warn: #f0ab00;
+            --fill-err: #c9190b;
+            --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+            --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+        }
         * { box-sizing: border-box; }
-        body { font-family: system-ui, sans-serif; margin: 0; padding: 0; background: #1a1a2e; color: #eee; min-height: 100vh; }
-        nav { background: #16213e; padding: 0.75rem 1.5rem; display: flex; gap: 1rem; align-items: center; }
-        nav a { color: #7fdbff; text-decoration: none; }
-        nav a:hover { text-decoration: underline; }
-        main { padding: 1.5rem; max-width: 1200px; margin: 0 auto; }
-        .card { background: #16213e; border-radius: 8px; padding: 1rem; margin-bottom: 1rem; }
-        button { background: #0f3460; color: #eee; border: 1px solid #7fdbff; padding: 0.5rem 1rem; border-radius: 4px; cursor: pointer; }
-        button:hover { background: #1a1a2e; }
+        body {
+            margin: 0;
+            padding: 0;
+            min-height: 100vh;
+            font-family: var(--sans);
+            font-size: 14px;
+            color: var(--text);
+            background: var(--bg);
+        }
+        a { color: var(--link); text-decoration: none; }
+        a:hover { color: var(--link-hover); text-decoration: underline; }
+        .topnav {
+            background: var(--surface);
+            border-bottom: 1px solid var(--border);
+            display: flex;
+            align-items: stretch;
+            gap: 0;
+            padding: 0 1rem;
+            min-height: 48px;
+        }
+        .topnav .brand {
+            display: flex;
+            align-items: center;
+            font-weight: 600;
+            font-size: 15px;
+            color: var(--text);
+            padding-right: 1.25rem;
+            margin-right: 0.5rem;
+            border-right: 1px solid var(--border);
+            text-decoration: none;
+        }
+        .topnav .brand:hover { text-decoration: none; color: var(--text); }
+        .topnav a.nav-link {
+            display: flex;
+            align-items: center;
+            padding: 0 0.9rem;
+            color: var(--text);
+            border-bottom: 3px solid transparent;
+            font-weight: 500;
+        }
+        .topnav a.nav-link:hover { color: var(--link); text-decoration: none; background: var(--row-hover); }
+        .topnav a.nav-link.active { border-bottom-color: var(--link); color: var(--link); }
+        main { padding: 1rem 1.25rem 2rem; max-width: 1400px; margin: 0 auto; }
+        h1 { font-size: 1.35rem; font-weight: 600; margin: 0 0 0.85rem; }
+        h2 { font-size: 1rem; font-weight: 600; margin: 0; }
+        .panel {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 2px;
+            margin-bottom: 0.85rem;
+        }
+        .panel-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 0.75rem;
+            padding: 0.55rem 0.85rem;
+            border-bottom: 1px solid var(--border);
+            background: #fafafa;
+        }
+        .panel-body { padding: 0.75rem 0.85rem; }
+        .panel-toolbar { display: flex; gap: 0.4rem; align-items: center; flex-wrap: wrap; }
+        button, .btn {
+            background: var(--surface);
+            color: var(--text);
+            border: 1px solid var(--border);
+            padding: 0.3rem 0.7rem;
+            border-radius: 2px;
+            cursor: pointer;
+            font: inherit;
+        }
+        button:hover, .btn:hover { border-color: var(--link); color: var(--link); }
         button:disabled { opacity: 0.5; cursor: not-allowed; }
-        .error { color: #ff6b6b; }
-        .ok { color: #69db7c; }
+        button.primary { background: var(--link); border-color: var(--link); color: #fff; }
+        button.primary:hover { background: var(--link-hover); border-color: var(--link-hover); color: #fff; }
+        button.danger { color: var(--err); border-color: #f1b5b0; }
+        button.danger:hover { background: var(--err-bg); }
+        .badge {
+            display: inline-block;
+            font-size: 12px;
+            font-weight: 600;
+            padding: 0.1rem 0.4rem;
+            border-radius: 2px;
+            line-height: 1.4;
+            white-space: nowrap;
+        }
+        .badge-ok { color: var(--ok); background: var(--ok-bg); }
+        .badge-warn { color: #8a6d00; background: var(--warn-bg); }
+        .badge-err { color: var(--err); background: var(--err-bg); }
+        .badge-idle { color: var(--muted); background: var(--idle-bg); }
+        .badge-info { color: var(--link); background: #e7f1fa; }
+        .muted { color: var(--muted); }
+        .mono { font-family: var(--mono); font-size: 12.5px; }
+        .grid-2 {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 0.85rem;
+        }
+        @media (max-width: 960px) {
+            .grid-2 { grid-template-columns: 1fr; }
+        }
+        table.data {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 13px;
+        }
+        table.data th, table.data td {
+            text-align: left;
+            padding: 0.4rem 0.5rem;
+            border-bottom: 1px solid var(--border);
+            vertical-align: top;
+        }
+        table.data th {
+            font-weight: 600;
+            color: var(--muted);
+            background: #fafafa;
+            position: sticky;
+            top: 0;
+            z-index: 1;
+        }
+        table.data tbody tr:hover { background: var(--row-hover); }
+        .progress {
+            height: 8px;
+            background: var(--track);
+            border-radius: 2px;
+            overflow: hidden;
+            min-width: 80px;
+        }
+        .progress > span {
+            display: block;
+            height: 100%;
+            background: var(--fill);
+        }
+        .progress.warn > span { background: var(--fill-warn); }
+        .progress.err > span { background: var(--fill-err); }
+        .tool-chip {
+            display: inline-block;
+            font-size: 11px;
+            background: #f0f0f0;
+            border: 1px solid var(--border);
+            padding: 0 0.35rem;
+            border-radius: 2px;
+            margin: 0 0.2rem 0.2rem 0;
+            font-family: var(--mono);
+        }
+        .log-box {
+            font-family: var(--mono);
+            font-size: 12px;
+            background: #f8f8f8;
+            border: 1px solid var(--border);
+            padding: 0.6rem;
+            max-height: 240px;
+            overflow: auto;
+            white-space: pre-wrap;
+            word-break: break-all;
+            color: #2b2b2b;
+        }
+        details.logs > summary {
+            cursor: pointer;
+            font-weight: 600;
+            padding: 0.55rem 0.85rem;
+            background: #fafafa;
+            border-bottom: 1px solid var(--border);
+        }
+        .status-dot {
+            display: inline-block;
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            margin-right: 0.35rem;
+            background: var(--muted);
+        }
+        .status-dot.ok { background: var(--ok); }
+        .status-dot.warn { background: var(--warn); }
+        .status-dot.err { background: var(--err); }
+        .health-list { list-style: none; padding: 0; margin: 0; display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; }
+        .health-list li { font-size: 13px; }
+        .live-busy {
+            border-left: 3px solid var(--warn);
+            background: var(--warn-bg);
+            padding: 0.65rem 0.75rem;
+        }
+        .live-idle {
+            border-left: 3px solid var(--border);
+            background: #fafafa;
+            padding: 0.65rem 0.75rem;
+            color: var(--muted);
+        }
+        .user-card { border: 1px solid var(--border); border-radius: 2px; margin-bottom: 0.65rem; }
+        .user-card-head {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.4rem 0.75rem;
+            align-items: center;
+            padding: 0.5rem 0.7rem;
+            background: #fafafa;
+            border-bottom: 1px solid var(--border);
+        }
+        .ctx-row td { font-size: 12.5px; }
+        .ok { color: var(--ok); }
+        .error { color: var(--err); }
+        .skipped { color: var(--muted); }
+        /* legacy class used by jobs/calendar until fully migrated */
+        .card { background: var(--surface); border: 1px solid var(--border); border-radius: 2px; padding: 0.85rem; margin-bottom: 0.85rem; }
     </style>
     {% block head %}{% endblock %}
 </head>
 <body>
-    <nav>
-        <a href="/">Main</a>
-        <a href="/jobs">Jobs</a>
-        <a href="/calendar">Calendar</a>
+    <nav class="topnav">
+        <a class="brand" href="/">Clendarbot</a>
+        <a class="nav-link" href="/" data-nav="/">Overview</a>
+        <a class="nav-link" href="/users" data-nav="/users">Users</a>
+        <a class="nav-link" href="/jobs" data-nav="/jobs">Jobs</a>
+        <a class="nav-link" href="/calendar" data-nav="/calendar">Calendar</a>
     </nav>
     <main>
-        {% block content %}{% endblock %}
+    {% block content %}{% endblock %}
     </main>
+    <script>
+    (function() {
+        var path = location.pathname.replace(/\/$/, '') || '/';
+        document.querySelectorAll('.topnav a.nav-link').forEach(function(a) {
+            if (a.getAttribute('data-nav') === path) a.classList.add('active');
+        });
+    })();
+    </script>
     {% block script %}{% endblock %}
 </body>
 </html>

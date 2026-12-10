@@ -6,3 +6,11 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+data/
+.ai/
+.pytest_cache/
+.mypy_cache/
+reminders/
+*.png
+!web/**/*.png
+.DS_Store

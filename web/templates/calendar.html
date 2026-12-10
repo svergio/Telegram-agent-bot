@@ -2,21 +2,21 @@
 {% block title %}Calendar - Clendarbot{% endblock %}
 {% block head %}
 <style>
-.cal-nav { display: flex; align-items: center; gap: 1rem; margin-bottom: 1rem; flex-wrap: wrap; }
-.cal-nav .label { min-width: 180px; font-size: 1.1em; }
-.cal-view-tabs { display: flex; gap: 0.25rem; margin-bottom: 1rem; }
-.cal-view-tabs button { padding: 0.4rem 0.75rem; border-radius: 4px; }
-.cal-view-tabs button.active { background: #7fdbff; color: #1a1a2e; border-color: #7fdbff; }
+.cal-nav { display: flex; align-items: center; gap: 1rem; margin-bottom: 0.85rem; flex-wrap: wrap; }
+.cal-nav .label { min-width: 180px; font-size: 1.05em; font-weight: 600; }
+.cal-view-tabs { display: flex; gap: 0.25rem; margin-bottom: 0.85rem; }
+.cal-view-tabs button { padding: 0.35rem 0.7rem; border-radius: 2px; }
+.cal-view-tabs button.active { background: var(--link); color: #fff; border-color: var(--link); }
 .cal-table { width: 100%; border-collapse: collapse; }
-.cal-table th, .cal-table td { padding: 6px 8px; vertical-align: top; border: 1px solid #0f3460; }
-.cal-table th { text-align: left; color: #aaa; font-weight: 600; }
-.cal-cell { min-height: 82px; background: #0f3460; }
-.cal-cell-null { background: #1a1a2e; }
+.cal-table th, .cal-table td { padding: 6px 8px; vertical-align: top; border: 1px solid var(--border); }
+.cal-table th { text-align: left; color: var(--muted); font-weight: 600; background: #fafafa; }
+.cal-cell { min-height: 82px; background: var(--surface); }
+.cal-cell-null { background: var(--bg); }
 .cal-day-num { font-weight: 600; margin-bottom: 4px; }
-.cal-event { font-size: 0.8em; margin-top: 4px; padding: 6px 8px; background: #1a1a2e; border-radius: 6px; border: 1px solid #16213e; }
-.cal-event:hover { border-color: #7fdbff; }
-.cal-day-view .event-item { padding: 8px 10px; margin-bottom: 6px; background: #0f3460; border-radius: 6px; border: 1px solid #16213e; }
-.cal-day-view .event-time { font-size: 0.85em; color: #7fdbff; margin-right: 8px; }
+.cal-event { font-size: 0.8em; margin-top: 4px; padding: 5px 7px; background: #f5f5f5; border-radius: 2px; border: 1px solid var(--border); }
+.cal-event:hover { border-color: var(--link); }
+.cal-day-view .event-item { padding: 8px 10px; margin-bottom: 6px; background: #fafafa; border-radius: 2px; border: 1px solid var(--border); }
+.cal-day-view .event-time { font-size: 0.85em; color: var(--link); margin-right: 8px; }
 .cal-week-col { width: 14.28%; }
 </style>
 {% endblock %}

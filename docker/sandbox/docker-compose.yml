@@ -1,0 +1,14 @@
+services:
+  bot-code-sandbox:
+    build: .
+    image: telegram-reminders-bot-code-sandbox:latest
+    container_name: bot-code-sandbox
+    restart: unless-stopped
+    mem_limit: 2g
+    cpus: 2.0
+    pids_limit: 256
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ../../data/tmp/workspace:/workspace
+    command: ["sleep", "infinity"]
