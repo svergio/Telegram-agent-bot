@@ -30,8 +30,8 @@ Allowlist and preload lists live in [`infrastructure/bot_skills.py`](../infrastr
 | `sdcpp-qwen-image` | 4 / MAX | Qwen-image / sdcpp prompts | Host image backend |
 | `sandbox-coding` | 4 / MAX | Docker code sandbox | `docker/sandbox` |
 | `office-docs` | 4 / MAX | Office / document recipes | Host pack |
-| `sdcpp-anime-wai` | MAX only | Anime / NSFW image lane | Host pack; load on explicit ask |
-| `openosint` | MAX only | Passive OSINT | Adapted from [OpenOSINT/OpenOSINT skills/osint](https://github.com/OpenOSINT/OpenOSINT/blob/main/skills/osint/SKILL.md); needs `../OpenOSINT` |
+| `sdcpp-anime-wai` | MAX only | Extended image lane (load on explicit ask) | Host pack |
+| `openosint` | MAX only | Domain/IP research via local OpenOSINT | Adapted from [OpenOSINT/OpenOSINT skills/osint](https://github.com/OpenOSINT/OpenOSINT/blob/main/skills/osint/SKILL.md); needs `../OpenOSINT` |
 
 Missing packs are skipped: the bot still runs, but specialized workflows degrade.
 

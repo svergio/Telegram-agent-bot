@@ -16,4 +16,5 @@ data/
 reminders/
 *.png
 !web/**/*.png
+!docs/images/**/*.png
 .DS_Store

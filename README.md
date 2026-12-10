@@ -2,13 +2,23 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
+[![CI](https://github.com/svergio/Telegram-agent-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/svergio/Telegram-agent-bot/actions/workflows/ci.yml)
 [![Telegram Bot](https://img.shields.io/badge/Telegram-Bot_API-26A5E4.svg)](https://core.telegram.org/bots/api)
+[![pytest](https://img.shields.io/badge/pytest-205_tests-0A7EA4.svg)](./tests)
 
 Продуктовое имя в UI: **Adamat Agent**. Репозиторий: [Telegram-agent-bot](https://github.com/svergio/Telegram-agent-bot).
 
 Документы для открытия репо: [LICENSE](./LICENSE) (MIT) · [PRIVACY.md](./PRIVACY.md) · [SECURITY.md](./SECURITY.md).
 
 Telegram-бот с агентным harness: режимы (напоминания / Obsidian / умный чат / MAX), многошаговые tool-вызовы, план + clarify, картинки, deep research, sandbox-код, workspace-файлы, paywall/квоты. Работает с любым **OpenAI-совместимым** endpoint (llama-swap / oMLX, Ollama, LM Studio, vLLM, OpenRouter и т.п.).
+
+## Скриншоты
+
+| План с чекбоксами | Ответ + session menu |
+|---|---|
+| ![Plan checkboxes](./docs/images/plan-checkboxes.png) | ![Deliverables and menu](./docs/images/deliverables-and-menu.png) |
+
+Reply-клавиатура режимов / памяти / deep research: ![Session menu](./docs/images/session-menu.png)
 
 ## Архитектура
 
@@ -37,7 +47,7 @@ Telegram update
 | Prompt / prefix cache | Стабильный `prompt_cache_key` + `cache_prompt` для OpenAI-compatible / llama.cpp |
 | Headroom / session compress | Сжатие длинной истории под окно модели |
 | Clarify UI | Инлайн-вопросы с вариантами до продолжения задачи |
-| MAX lane | Отдельный контекст, расширенные tools (аниме, OSINT, uncensored) |
+| MAX lane | Расширенные инструменты и отдельная политика контента; отдельный session-контекст |
 
 ## Режимы
 
@@ -45,20 +55,23 @@ Telegram update
 |---|---|
 | 1. Напоминания | Таймеры / напоминания, голос |
 | 2. Obsidian | Поиск/черновики заметок (Local REST API) |
-| 4. Умный чат | Агент: поиск, код, картинки, deep research, память |
-| 4 + MAX | Шире tools и политика; отдельная session-lane |
+| 3. Умный чат | Агент: поиск, код, картинки, deep research, память |
+| 4. MAX | Расширенный tool-набор и отдельная политика контента (session-lane) |
+
+> В коде умный чат исторически имеет `mode=4`, а MAX — флаг lane поверх него; в UI/доках режимы нумеруются 1–4 как продуктовые слоты.
 
 ## Быстрый старт
 
 ```bash
-git clone git@github.com:svergio/Telegram-agent-bot.git
+git clone https://github.com/svergio/Telegram-agent-bot.git
 cd Telegram-agent-bot
 
 python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 
 cp .env.example .env
-# BOT_TOKEN, PASSWORD, OMLX_BASE_URL / OMLX_API_KEY, DATABASE_URL, REDIS_URL
+# BOT_TOKEN, REGISTRATION_CODE_HASH (или REGISTRATION_CODE), OMLX_BASE_URL / OMLX_API_KEY,
+# DATABASE_URL, REDIS_URL
 
 # Optional host paths (skills / OpenOSINT / vault / scrapling):
 cp config/paths.example.json config/paths.json
@@ -71,6 +84,15 @@ cp config/paths.example.json config/paths.json
 python bot.py
 # или: bash scripts/restart_bot.sh
 ```
+
+Опциональный **web-админ** (FastAPI + Jinja, пользователи / jobs / calendar):
+
+```bash
+pip install -r requirements-web.txt
+uvicorn web.main:app --reload --port 8088
+```
+
+Тесты и lint-зависимости: `requirements-dev.txt`.
 
 ### Host layout / paths
 
@@ -89,6 +111,7 @@ Priority: env (`SECOND_BRAIN_VAULT`, `VAULT_RAG_DB`, `TELEGRAM_BOT_SKILLS_ROOT`,
 | `application/mode_orchestrator.py` | Режимы, system prompts, сборка tools |
 | `infrastructure/agent_harness.py` | Agent loop, gates, prompt cache |
 | `interfaces/telegram_handlers.py` | Telegram UX, clarify / continue |
+| `web/` | Опциональный FastAPI-админ (статус, users, jobs, calendar) |
 
 ### Внешние зависимости
 
@@ -96,7 +119,7 @@ Priority: env (`SECOND_BRAIN_VAULT`, `VAULT_RAG_DB`, `TELEGRAM_BOT_SKILLS_ROOT`,
 2. **LLM** — OpenAI-compatible `/v1` (локальный llama-swap / облако).
 3. **Postgres** — профили, квоты (`docker/postgres`).
 4. **Redis** — очередь/брокер ходов (опционально, но рекомендуется).
-5. **Опционально:** Obsidian Local REST API, SearXNG / web tools, image backend, Jev classifier, Docker code sandbox, agent skills (ниже).
+5. **Опционально:** Obsidian Local REST API, SearXNG / web tools, image backend, Jev classifier, Docker code sandbox, agent skills (ниже), `web/` dashboard.
 
 ## Agent skills
 
@@ -111,26 +134,26 @@ Allowlist / preload: [`infrastructure/bot_skills.py`](./infrastructure/bot_skill
 
 | Skill | Режим | Зачем |
 |---|---|---|
-| `telegram-web-research` | 4 / MAX | SearXNG → Scrapling (источник: jean searxng-search + host rules) |
-| `jupyter-python` | 4 / MAX | Точный Python |
-| `duckdb-analytics` | 4 / MAX | SQL-аналитика |
-| `sdcpp-qwen-image` | 4 / MAX | Картинки (Qwen / sdcpp) |
-| `sandbox-coding` | 4 / MAX | Docker sandbox |
-| `office-docs` | 4 / MAX | Документы |
-| `sdcpp-anime-wai` | MAX | Anime / NSFW lane |
-| `openosint` | MAX | Passive OSINT ([OpenOSINT skills/osint](https://github.com/OpenOSINT/OpenOSINT/blob/main/skills/osint/SKILL.md)) |
+| `telegram-web-research` | 3–4 | SearXNG → Scrapling |
+| `jupyter-python` | 3–4 | Точный Python |
+| `duckdb-analytics` | 3–4 | SQL-аналитика |
+| `sdcpp-qwen-image` | 3–4 | Генерация изображений |
+| `sandbox-coding` | 3–4 | Docker sandbox |
+| `office-docs` | 3–4 | Документы |
+| `sdcpp-anime-wai` | 4 (MAX) | Расширенная image-lane |
+| `openosint` | 4 (MAX) | Разведка по доменам/IP (Docker OpenOSINT) |
 
 ### Полная установка «как у нас»
 
-Минимум для живого бота: `.env` + LLM + Postgres (+ Redis). Чтобы Mode 4 / MAX вели себя как на нашем хосте:
+Минимум для живого бота: `.env` + LLM + Postgres (+ Redis). Чтобы Mode 3–4 вели себя как на нашем хосте:
 
 1. Skills root с packs выше (или nest рядом с workspace `.agents/skills`).
 2. SearXNG + Scrapling (+ Playwright MCP при SPA).
 3. Jupyter MCP + DuckDB MCP.
 4. Image / sdcpp backend для `sdcpp-*`.
 5. `docker/sandbox` для кода.
-6. OpenOSINT compose (`tools/OpenOSINT`) для MAX OSINT.
-7. Obsidian Local REST + vault / `VAULT_RAG_DB` для режима 2–3.
+6. OpenOSINT compose (`tools/OpenOSINT`) для MAX-инструментов разведки.
+7. Obsidian Local REST + vault / `VAULT_RAG_DB` для режима 2.
 
 Без skills root бот стартует; специализированные workflows просто не появятся в каталоге.
 
@@ -145,6 +168,7 @@ Allowlist / preload: [`infrastructure/bot_skills.py`](./infrastructure/bot_skill
 
 ```bash
 .venv/bin/python -m pytest tests/ -q --tb=line
+# ~205 tests collected (CI skips redis/live-marked cases)
 ```
 
 ## Документация
