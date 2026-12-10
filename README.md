@@ -140,6 +140,7 @@ Allowlist / preload: [`infrastructure/bot_skills.py`](./infrastructure/bot_skill
 | `sdcpp-qwen-image` | 3–4 | Генерация изображений |
 | `sandbox-coding` | 3–4 | Docker sandbox |
 | `office-docs` | 3–4 | Документы |
+| `frontend-design` | 3–4 | Визуальный дизайн UI / лендингов (load on demand) |
 | `sdcpp-anime-wai` | 4 (MAX) | Расширенная image-lane |
 | `openosint` | 4 (MAX) | Разведка по доменам/IP (Docker OpenOSINT) |
 

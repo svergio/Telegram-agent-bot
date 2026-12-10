@@ -71,6 +71,8 @@ def test_skills_allowlist_isolation():
     names_n = {s["name"] for s in bot_skills.list_skills(chat_max=False)}
     names_m = {s["name"] for s in bot_skills.list_skills(chat_max=True)}
     assert "sdcpp-qwen-image" in names_n
+    assert "frontend-design" in names_n
+    assert "frontend-design" in names_m
     assert "sdcpp-anime-wai" not in names_n
     assert "sdcpp-anime-wai" in names_m
     try:
@@ -110,6 +112,8 @@ def test_preload_profiles():
     assert "jupyter-python" in str(bot_skills.PRELOAD_MAX)
     assert "office-docs" in str(bot_skills.PRELOAD_NORMAL)
     assert "office-docs" in str(bot_skills.PRELOAD_MAX)
+    assert "frontend-design" in bot_skills.SKILLS_MODE4_NORMAL
+    assert "frontend-design" not in str(bot_skills.PRELOAD_NORMAL)
     assert "openosint" in str(bot_skills.PRELOAD_MAX)
     assert "jupyter-python" in str(bot_skills.PRELOAD_NORMAL)
     assert "sandbox-coding" in str(bot_skills.PRELOAD_NORMAL)
@@ -126,6 +130,8 @@ def test_preload_profiles():
     assert "softbox" in craft.lower() or "lighting" in craft.lower()
     office = bot_skills.load_skill("office-docs", chat_max=False, max_chars=4000)
     assert "openpyxl" in office and "python-docx" in office and "pypdf" in office
+    ui = bot_skills.load_skill("frontend-design", chat_max=False, max_chars=4000)
+    assert "typography" in ui.lower() or "palette" in ui.lower() or "hero" in ui.lower()
     jy = bot_skills.load_skill("jupyter-python", chat_max=False, max_chars=3000)
     assert "jupyter_exec" in jy and "stateful" in jy.lower()
     code = bot_skills.load_skill("sandbox-coding", chat_max=False, max_chars=4000)

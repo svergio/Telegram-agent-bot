@@ -32,6 +32,7 @@ SKILLS_MODE4_NORMAL = (
     "sdcpp-qwen-image",
     "sandbox-coding",
     "office-docs",
+    "frontend-design",
 )
 SKILLS_MODE4_MAX = SKILLS_MODE4_NORMAL + ("sdcpp-anime-wai", "openosint")
 

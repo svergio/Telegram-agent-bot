@@ -30,6 +30,7 @@ Allowlist and preload lists live in [`infrastructure/bot_skills.py`](../infrastr
 | `sdcpp-qwen-image` | 4 / MAX | Qwen-image / sdcpp prompts | Host image backend |
 | `sandbox-coding` | 4 / MAX | Docker code sandbox | `docker/sandbox` |
 | `office-docs` | 4 / MAX | Office / document recipes | Host pack |
+| `frontend-design` | 4 / MAX | Distinctive web UI / landing aesthetics (load on demand) | Adapted from Anthropic Frontend Design skill; pairs with host `modern-web-guidance` |
 | `sdcpp-anime-wai` | MAX only | Extended image lane (load on explicit ask) | Host pack |
 | `openosint` | MAX only | Domain/IP research via local OpenOSINT | Adapted from [OpenOSINT/OpenOSINT skills/osint](https://github.com/OpenOSINT/OpenOSINT/blob/main/skills/osint/SKILL.md); needs `../OpenOSINT` |
 
