@@ -6,7 +6,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable
 
-from config import PROJECT_ROOT, env
+from config import env
 
 try:
     from langchain_core.tools import tool
@@ -82,10 +82,9 @@ def openosint_container_name() -> str:
 
 
 def openosint_repo_dir() -> str:
-    raw = env("OPENOSINT_REPO", "")
-    if raw:
-        return str(raw)
-    return str(PROJECT_ROOT.parent.parent / "local-llm-agent" / "tools" / "OpenOSINT")
+    from config import openosint_root_path
+
+    return str(openosint_root_path())
 
 
 def _clip(text: str, limit: int = _RESULT_MAX) -> str:

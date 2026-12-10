@@ -70,10 +70,21 @@ _BASH_TIMEOUT_MAX_CHAT_MAX = 120
 
 
 def workspace_root(user_id: str | int, *, data_dir: Path | None = None) -> Path:
-    base = Path(
-        env("TELEGRAM_BOT_WORKSPACE_DIR")
-        or str((data_dir or PROJECT_ROOT / "data") / "tmp" / "workspace")
-    )
+    try:
+        from config import workspace_dir as cfg_workspace_dir
+
+        if data_dir is None and not env("TELEGRAM_BOT_WORKSPACE_DIR"):
+            base = cfg_workspace_dir()
+        else:
+            base = Path(
+                env("TELEGRAM_BOT_WORKSPACE_DIR")
+                or str((data_dir or PROJECT_ROOT / "data") / "tmp" / "workspace")
+            )
+    except Exception:
+        base = Path(
+            env("TELEGRAM_BOT_WORKSPACE_DIR")
+            or str((data_dir or PROJECT_ROOT / "data") / "tmp" / "workspace")
+        )
     uid = _workspace_uid(user_id)
     return (base / uid).resolve()
 

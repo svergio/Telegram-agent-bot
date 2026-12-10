@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from config import PROJECT_ROOT, env
+from config import env
 
 try:
     from langchain_core.tools import tool
@@ -62,19 +62,9 @@ PRELOAD_MAX = (
 
 
 def skills_root() -> Path:
-    override = env("TELEGRAM_BOT_SKILLS_ROOT", "")
-    if override:
-        return Path(override).expanduser().resolve()
-    # Bot lives at BibLLMsteak/OldПроекты/Telegram-agent-bot → skills at BibLLMsteak/.agents/skills
-    candidates = [
-        (PROJECT_ROOT.parent.parent / ".agents" / "skills").resolve(),
-        (PROJECT_ROOT.parent / ".agents" / "skills").resolve(),
-        (PROJECT_ROOT / ".agents" / "skills").resolve(),
-    ]
-    for path in candidates:
-        if path.is_dir():
-            return path
-    return candidates[0]
+    from config import skills_root_path
+
+    return skills_root_path()
 
 
 def allowlist_for_profile(*, chat_max: bool = False) -> tuple[str, ...]:

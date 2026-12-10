@@ -60,6 +60,10 @@ pip install -r requirements.txt
 cp .env.example .env
 # BOT_TOKEN, PASSWORD, OMLX_BASE_URL / OMLX_API_KEY, DATABASE_URL, REDIS_URL
 
+# Optional host paths (skills / OpenOSINT / vault / scrapling):
+cp config/paths.example.json config/paths.json
+# Leave keys empty for auto-detect when nested under local-llm-agent/tools/
+
 # Postgres + sandbox (опционально, см. docker/)
 # docker compose -f docker/postgres/docker-compose.yml up -d
 # docker compose -f docker/sandbox/docker-compose.yml up -d
@@ -68,12 +72,20 @@ python bot.py
 # или: bash scripts/restart_bot.sh
 ```
 
+### Host layout / paths
+
+When this repo sits at `local-llm-agent/tools/Telegram-agent-bot`, empty `config/paths.json` keys resolve relative to that nest (skills → workspace `.agents/skills`, OpenOSINT → `../OpenOSINT`, scrapling → `../../.venv-scrapling/bin/scrapling`). Standalone clones only get in-repo `data/` defaults — set vault / RAG / skills via env or `paths.json`.
+
+Priority: env (`SECOND_BRAIN_VAULT`, `VAULT_RAG_DB`, `TELEGRAM_BOT_SKILLS_ROOT`, …) → `config/paths.json` (or `config/config.json` / root `config.json`) → auto-detect. Local `paths.json` is gitignored.
+
 ### Куда что писать
 
 | Файл | Содержимое |
 |---|---|
 | `.env` | Секреты, URL LLM (`OMLX_BASE_URL`), модели, Postgres/Redis, paywall |
 | `.env.example` | Шаблон без секретов |
+| `config/paths.example.json` | Шаблон хост-путей (vault, skills, OpenOSINT, …) |
+| `config/paths.json` | Локальные пути (не в git) |
 | `application/mode_orchestrator.py` | Режимы, system prompts, сборка tools |
 | `infrastructure/agent_harness.py` | Agent loop, gates, prompt cache |
 | `interfaces/telegram_handlers.py` | Telegram UX, clarify / continue |

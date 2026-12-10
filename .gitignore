@@ -1,4 +1,7 @@
 .env
+config/paths.json
+config/config.json
+/config.json
 *.log
 voice_prompt.json
 test_audio/

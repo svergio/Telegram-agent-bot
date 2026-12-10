@@ -78,6 +78,139 @@ def env_first(*names: str, default: str = "") -> str:
     return default
 
 
+_PATHS_CACHE: dict[str, str] | None = None
+
+
+def _is_tools_nest() -> bool:
+    """True when repo lives at local-llm-agent/tools/Telegram-agent-bot."""
+    return PROJECT_ROOT.name == "Telegram-agent-bot" and PROJECT_ROOT.parent.name == "tools"
+
+
+def _load_paths_file() -> dict[str, str]:
+    global _PATHS_CACHE
+    if _PATHS_CACHE is not None:
+        return _PATHS_CACHE
+    candidates = [
+        PROJECT_ROOT / "config" / "paths.json",
+        PROJECT_ROOT / "config" / "config.json",
+        PROJECT_ROOT / "config.json",
+    ]
+    data: dict[str, str] = {}
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(raw, dict):
+            data = {str(k): str(v).strip() for k, v in raw.items() if v is not None}
+            break
+    _PATHS_CACHE = data
+    return data
+
+
+def path_from_config(key: str, *, env_names: tuple[str, ...] = (), default: str = "") -> str:
+    """Resolve a host path: env > config/paths.json > default."""
+    for name in env_names:
+        val = env(name)
+        if val:
+            return val
+    file_val = (_load_paths_file().get(key) or "").strip()
+    if file_val:
+        return file_val
+    return default
+
+
+def data_dir() -> Path:
+    raw = path_from_config("data_dir", env_names=("TELEGRAM_BOT_DATA_DIR",))
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return (PROJECT_ROOT / "data").resolve()
+
+
+def media_dir() -> Path:
+    raw = path_from_config("media_dir", env_names=("TELEGRAM_BOT_MEDIA_DIR",))
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return (data_dir() / "tmp" / "media").resolve()
+
+
+def workspace_dir() -> Path:
+    raw = path_from_config("workspace_dir", env_names=("TELEGRAM_BOT_WORKSPACE_DIR",))
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return (data_dir() / "tmp" / "workspace").resolve()
+
+
+def skills_root_path() -> Path:
+    raw = path_from_config("skills_root", env_names=("TELEGRAM_BOT_SKILLS_ROOT",))
+    if raw:
+        return Path(raw).expanduser().resolve()
+    candidates: list[Path] = []
+    if _is_tools_nest():
+        # nest: <workspace>/local-llm-agent/tools/Telegram-agent-bot
+        candidates.append((PROJECT_ROOT.parent.parent.parent / ".agents" / "skills").resolve())
+        candidates.append((PROJECT_ROOT.parent.parent / ".agents" / "skills").resolve())
+    candidates.extend(
+        [
+            (PROJECT_ROOT.parent / ".agents" / "skills").resolve(),
+            (PROJECT_ROOT / ".agents" / "skills").resolve(),
+        ]
+    )
+    for path in candidates:
+        if path.is_dir():
+            return path
+    return candidates[0]
+
+
+def openosint_root_path() -> Path:
+    raw = path_from_config("openosint_root", env_names=("OPENOSINT_REPO",))
+    if raw:
+        return Path(raw).expanduser().resolve()
+    if _is_tools_nest():
+        return (PROJECT_ROOT.parent / "OpenOSINT").resolve()
+    return (PROJECT_ROOT / "tools" / "OpenOSINT").resolve()
+
+
+def scrapling_bin_path() -> Path:
+    raw = path_from_config("scrapling_bin", env_names=("SCRAPLING_CLI",))
+    if raw:
+        return Path(raw).expanduser()
+    candidates: list[Path] = []
+    if _is_tools_nest():
+        candidates.append(
+            (PROJECT_ROOT.parent.parent / ".venv-scrapling" / "bin" / "scrapling").resolve()
+        )
+    candidates.extend(
+        [
+            (Path.home() / ".local-llm-agent" / ".venv-scrapling" / "bin" / "scrapling").resolve(),
+            Path(".venv-scrapling/bin/scrapling"),
+        ]
+    )
+    for path in candidates:
+        if path.is_file():
+            return path
+    return candidates[0]
+
+
+def second_brain_vault_path() -> Path | None:
+    raw = path_from_config(
+        "second_brain_vault",
+        env_names=("SECOND_BRAIN_VAULT", "OBSIDIAN_VAULT_PATH"),
+    )
+    if not raw:
+        return None
+    return Path(raw).expanduser().resolve()
+
+
+def vault_rag_db_path_cfg() -> Path | None:
+    raw = path_from_config("vault_rag_db", env_names=("VAULT_RAG_DB",))
+    if not raw:
+        return None
+    return Path(raw).expanduser().resolve()
+
+
 def normalize_api_base(raw: str) -> str:
     base = raw.replace("host.docker.internal", "127.0.0.1").strip().rstrip("/")
     if not base:

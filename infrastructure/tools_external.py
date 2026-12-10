@@ -32,9 +32,18 @@ except ImportError:
 
 _SSL_INSECURE = ssl._create_unverified_context()
 _USER_AGENT = "telegram-agent-bot/1.0"
-_MEDIA_TEMP_DIR = Path(
-    env("TELEGRAM_BOT_MEDIA_DIR") or str(PROJECT_ROOT / "data" / "tmp" / "media")
-)
+def _media_temp_dir() -> Path:
+    try:
+        from config import media_dir
+
+        return media_dir()
+    except Exception:
+        return Path(
+            env("TELEGRAM_BOT_MEDIA_DIR") or str(PROJECT_ROOT / "data" / "tmp" / "media")
+        )
+
+
+_MEDIA_TEMP_DIR = _media_temp_dir()
 
 _SCRAPE_MODE_TOOL = {
     "get": "make_request",
@@ -73,16 +82,9 @@ def duckdb_mcp_url() -> str:
 
 
 def scrapling_cli_path() -> Path:
-    raw = env("SCRAPLING_CLI", "")
-    if raw:
-        return Path(raw).expanduser()
-    for candidate in (
-        PROJECT_ROOT.parent.parent / "local-llm-agent" / ".venv-scrapling" / "bin" / "scrapling",
-        Path.home() / ".local-llm-agent" / ".venv-scrapling" / "bin" / "scrapling",
-    ):
-        if candidate.is_file():
-            return candidate
-    return Path(".venv-scrapling/bin/scrapling")
+    from config import scrapling_bin_path
+
+    return scrapling_bin_path()
 
 
 def _mcp_auth_headers(base_url: str) -> dict[str, str]:

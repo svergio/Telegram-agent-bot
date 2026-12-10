@@ -21,10 +21,6 @@ from infrastructure import note_draft_repo
 log = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_VAULT = Path("/Users/svergio_mel/Desktop/NodeRed/BibLLMsteak/Библиотека")
-DEFAULT_VAULT_RAG_DB = (
-    Path("/Users/svergio_mel/Desktop/NodeRed/BibLLMsteak/local-llm-agent/data/vault-rag.db")
-)
 _SSL_INSECURE = ssl._create_unverified_context()
 
 EMBED_IMAGE_RE = re.compile(r"!\[\[([^\]|]+)(?:\|[^\]]*)?\]\]")
@@ -42,17 +38,36 @@ def _env(name: str, default: str = "") -> str:
 
 
 def vault_root() -> Path:
+    try:
+        from config import second_brain_vault_path
+
+        configured = second_brain_vault_path()
+        if configured is not None:
+            return configured
+    except Exception:
+        pass
     raw = _env("SECOND_BRAIN_VAULT") or _env("OBSIDIAN_VAULT_PATH")
     if raw:
         return Path(raw).expanduser().resolve()
-    return DEFAULT_VAULT.resolve()
+    raise RuntimeError(
+        "SECOND_BRAIN_VAULT / OBSIDIAN_VAULT_PATH not set "
+        "(or config/paths.json second_brain_vault)"
+    )
 
 
 def vault_rag_db_path() -> Path:
+    try:
+        from config import vault_rag_db_path_cfg
+
+        configured = vault_rag_db_path_cfg()
+        if configured is not None:
+            return configured
+    except Exception:
+        pass
     raw = _env("VAULT_RAG_DB")
     if raw:
         return Path(raw).expanduser().resolve()
-    return DEFAULT_VAULT_RAG_DB.resolve()
+    raise RuntimeError("VAULT_RAG_DB not set (or config/paths.json vault_rag_db)")
 
 
 def obsidian_plugin_data_path() -> Path:
