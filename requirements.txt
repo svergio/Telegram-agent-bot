@@ -19,5 +19,5 @@ torch>=2.4.0,<=2.5.1
 transformers>=4.44.0,<5
 sentence-transformers>=3.0.0,<6
 Pillow>=10.0.0
-headroom-ai>=0.40.0
+headroom-ai>=0.45.0
 gigaam>=0.1.0
