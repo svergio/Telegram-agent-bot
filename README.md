@@ -1,9 +1,12 @@
 # Telegram Agent Bot
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![Telegram Bot](https://img.shields.io/badge/Telegram-Bot_API-26A5E4.svg)](https://core.telegram.org/bots/api)
 
 Продуктовое имя в UI: **Adamat Agent**. Репозиторий: [Telegram-reminders-bot](https://github.com/svergio/Telegram-reminders-bot).
+
+Документы для открытия репо: [LICENSE](./LICENSE) (MIT) · [PRIVACY.md](./PRIVACY.md) · [SECURITY.md](./SECURITY.md).
 
 Telegram-бот с агентным harness: режимы (напоминания / Obsidian / умный чат / MAX), многошаговые tool-вызовы, план + clarify, картинки, deep research, sandbox-код, workspace-файлы, paywall/квоты. Работает с любым **OpenAI-совместимым** endpoint (llama-swap / oMLX, Ollama, LM Studio, vLLM, OpenRouter и т.п.).
 
@@ -96,6 +99,8 @@ python bot.py
 .venv/bin/python -m pytest tests/ -q --tb=line
 ```
 
-## Лицензия
+## Лицензия и приватность
 
-Private — [svergio/Telegram-reminders-bot](https://github.com/svergio/Telegram-reminders-bot). См. права доступа на GitHub.
+- **License:** [MIT](./LICENSE) — Copyright (c) 2026 svergio  
+- **Privacy:** [PRIVACY.md](./PRIVACY.md) — self-hosted: оператор инстанса отвечает за данные пользователей  
+- **Security:** [SECURITY.md](./SECURITY.md)
