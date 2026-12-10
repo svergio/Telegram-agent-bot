@@ -31,7 +31,7 @@ except ImportError:
         return func
 
 _SSL_INSECURE = ssl._create_unverified_context()
-_USER_AGENT = "telegram-reminders-bot/1.0"
+_USER_AGENT = "telegram-agent-bot/1.0"
 _MEDIA_TEMP_DIR = Path(
     env("TELEGRAM_BOT_MEDIA_DIR") or str(PROJECT_ROOT / "data" / "tmp" / "media")
 )
@@ -213,7 +213,7 @@ def mcp_http_call(
             "params": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "telegram-reminders-bot", "version": "1.0"},
+                "clientInfo": {"name": "telegram-agent-bot", "version": "1.0"},
             },
         }
     )

@@ -1,7 +1,7 @@
 # Privacy Policy
 
 **Product UI name:** Adamat Agent  
-**Software:** Telegram Agent Bot ([svergio/Telegram-reminders-bot](https://github.com/svergio/Telegram-reminders-bot))  
+**Software:** Telegram Agent Bot ([svergio/Telegram-agent-bot](https://github.com/svergio/Telegram-agent-bot))  
 **Last updated:** 2026-12-10
 
 This repository is **self-hosted software**. It is not a hosted SaaS operated by the copyright holder by default.
@@ -56,4 +56,4 @@ Operators should update their public privacy text when they change processing. T
 
 ## Contact (project)
 
-For the **codebase** (not a third-party hosted bot): open a GitHub issue or Security Advisory on [svergio/Telegram-reminders-bot](https://github.com/svergio/Telegram-reminders-bot).
+For the **codebase** (not a third-party hosted bot): open a GitHub issue or Security Advisory on [svergio/Telegram-agent-bot](https://github.com/svergio/Telegram-agent-bot).

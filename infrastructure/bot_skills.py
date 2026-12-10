@@ -65,7 +65,7 @@ def skills_root() -> Path:
     override = env("TELEGRAM_BOT_SKILLS_ROOT", "")
     if override:
         return Path(override).expanduser().resolve()
-    # Bot lives at BibLLMsteak/OldПроекты/Telegram-reminders-bot → skills at BibLLMsteak/.agents/skills
+    # Bot lives at BibLLMsteak/OldПроекты/Telegram-agent-bot → skills at BibLLMsteak/.agents/skills
     candidates = [
         (PROJECT_ROOT.parent.parent / ".agents" / "skills").resolve(),
         (PROJECT_ROOT.parent / ".agents" / "skills").resolve(),

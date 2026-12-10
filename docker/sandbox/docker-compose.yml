@@ -1,7 +1,7 @@
 services:
   bot-code-sandbox:
     build: .
-    image: telegram-reminders-bot-code-sandbox:latest
+    image: telegram-agent-bot-code-sandbox:latest
     container_name: bot-code-sandbox
     restart: unless-stopped
     mem_limit: 2g

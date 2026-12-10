@@ -4,7 +4,7 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![Telegram Bot](https://img.shields.io/badge/Telegram-Bot_API-26A5E4.svg)](https://core.telegram.org/bots/api)
 
-Продуктовое имя в UI: **Adamat Agent**. Репозиторий: [Telegram-reminders-bot](https://github.com/svergio/Telegram-reminders-bot).
+Продуктовое имя в UI: **Adamat Agent**. Репозиторий: [Telegram-agent-bot](https://github.com/svergio/Telegram-agent-bot).
 
 Документы для открытия репо: [LICENSE](./LICENSE) (MIT) · [PRIVACY.md](./PRIVACY.md) · [SECURITY.md](./SECURITY.md).
 
@@ -51,8 +51,8 @@ Telegram update
 ## Быстрый старт
 
 ```bash
-git clone git@github.com:svergio/Telegram-reminders-bot.git
-cd Telegram-reminders-bot
+git clone git@github.com:svergio/Telegram-agent-bot.git
+cd Telegram-agent-bot
 
 python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt

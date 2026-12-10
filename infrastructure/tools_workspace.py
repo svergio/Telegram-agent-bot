@@ -797,7 +797,7 @@ def workspace_download(
     dest = root / "downloads" / name
     req = urllib.request.Request(
         raw_url,
-        headers={"User-Agent": "telegram-reminders-bot-workspace/1.0"},
+        headers={"User-Agent": "telegram-agent-bot-workspace/1.0"},
         method="GET",
     )
     try:

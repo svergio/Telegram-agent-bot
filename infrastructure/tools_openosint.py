@@ -103,7 +103,7 @@ def _http_json(
     timeout: int = 130,
 ) -> tuple[int, Any]:
     data = None
-    headers = {"Accept": "application/json", "User-Agent": "telegram-reminders-bot/openosint"}
+    headers = {"Accept": "application/json", "User-Agent": "telegram-agent-bot/openosint"}
     if body is not None:
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
