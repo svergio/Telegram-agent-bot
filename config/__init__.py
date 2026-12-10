@@ -60,9 +60,6 @@ VIDEO_NOTE_MAX_FRAMES = int(os.getenv("VIDEO_NOTE_MAX_FRAMES", "8") or 8)
 
 _API_CACHE: dict[str, object] = {"base": "", "source": "", "ts": 0.0}
 
-if not BOT_TOKEN or not PASSWORD:
-    raise SystemExit("Set BOT_TOKEN and PASSWORD (or REGISTRATION_CODE) in .env")
-
 
 def env(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip()
@@ -76,6 +73,17 @@ def env_first(*names: str, default: str = "") -> str:
         if val:
             return val
     return default
+
+
+def require_runtime_secrets() -> None:
+    """Fail fast when starting the bot; imports/tests may load config without secrets."""
+    if not BOT_TOKEN or not (
+        PASSWORD or env("REGISTRATION_CODE") or env("REGISTRATION_CODE_HASH")
+    ):
+        raise SystemExit(
+            "Set BOT_TOKEN and REGISTRATION_CODE / REGISTRATION_CODE_HASH "
+            "(or legacy PASSWORD) in .env"
+        )
 
 
 _PATHS_CACHE: dict[str, str] | None = None

@@ -34,6 +34,7 @@ def main():
     logger = setup_logging()
     logger.info("loading config")
     cfg = config_module
+    cfg.require_runtime_secrets()
     has_groq = bool(cfg.GROQ_API_KEY)
     logger.info("BOT_TOKEN=%s GROQ=%s", bool(cfg.BOT_TOKEN), has_groq)
 

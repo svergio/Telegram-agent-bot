@@ -8,6 +8,8 @@ Please open a private GitHub Security Advisory on this repository, or contact th
 
 Never commit `.env`, bot tokens, database passwords, or production dumps. Use `.env.example` only.
 
+For protected modes prefer `REGISTRATION_CODE_HASH=sha256:<hex>` over a plaintext invite in env. Legacy `PASSWORD` / `REGISTRATION_CODE` still work for local development.
+
 ## Deployment notes
 
 - Restrict who can talk to the bot (Telegram allowlists / registration password) in production.

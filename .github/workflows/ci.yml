@@ -27,6 +27,8 @@ jobs:
       - name: Pytest
         env:
           HEADROOM_OFFLINE: "1"
+          BOT_TOKEN: "ci-dummy-token"
+          REGISTRATION_CODE: "ci-dummy-code"
         run: |
           PYTHONPATH=. pytest tests/ -q --tb=short \
             -k 'not redis and not live'

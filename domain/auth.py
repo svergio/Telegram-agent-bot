@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -22,6 +24,31 @@ PROTECTED_UI_MODES = frozenset({2, 3})
 def registration_code() -> str:
     raw = (os.getenv("REGISTRATION_CODE") or os.getenv("PASSWORD") or "").strip()
     return raw
+
+
+def registration_code_hash() -> str:
+    return (os.getenv("REGISTRATION_CODE_HASH") or "").strip().lower()
+
+
+def _normalize_code_hash(raw: str) -> str:
+    value = (raw or "").strip().lower()
+    if value.startswith("sha256:"):
+        value = value.split(":", 1)[1].strip()
+    return value
+
+
+def code_matches(attempt: str, *, expected_plain: str = "", expected_hash: str = "") -> bool:
+    attempt = (attempt or "").strip()
+    if not attempt:
+        return False
+    digest = hashlib.sha256(attempt.encode("utf-8")).hexdigest()
+    hashed = _normalize_code_hash(expected_hash)
+    if hashed:
+        return hmac.compare_digest(digest, hashed)
+    plain = (expected_plain or "").strip()
+    if not plain:
+        return False
+    return hmac.compare_digest(attempt, plain)
 
 
 def _load_file_ids() -> set[int]:
@@ -206,25 +233,35 @@ def is_waiting_registration(user_id: int) -> bool:
     return int(user_id) in waiting_for_registration
 
 
+def _invite_configured() -> bool:
+    return bool(registration_code_hash() or registration_code())
+
+
 def check_registration_code(user_id: int, code_attempt: str) -> tuple[bool, str]:
     uid = int(user_id)
     if uid not in waiting_for_registration:
         return False, ""
     waiting_for_registration.discard(uid)
-    expected = registration_code()
-    if not expected:
+    if not _invite_configured():
         return False, "Регистрация временно недоступна. Напишите в поддержку."
-    if (code_attempt or "").strip() == expected:
+    if code_matches(
+        code_attempt,
+        expected_plain=registration_code(),
+        expected_hash=registration_code_hash(),
+    ):
         get_authorized_store().authorize(uid)
         return True, "Готово. Режим заметок открыт для вашего аккаунта."
     return False, "Неверный код. Проверьте и попробуйте ещё раз."
 
 
 def try_register_with_code(user_id: int, code_attempt: str) -> tuple[bool, str]:
-    expected = registration_code()
-    if not expected:
+    if not _invite_configured():
         return False, "Регистрация временно недоступна. Напишите в поддержку."
-    if (code_attempt or "").strip() != expected:
+    if not code_matches(
+        code_attempt,
+        expected_plain=registration_code(),
+        expected_hash=registration_code_hash(),
+    ):
         return False, "Неверный код. Проверьте и попробуйте ещё раз."
     get_authorized_store().authorize(int(user_id))
     waiting_for_registration.discard(int(user_id))
@@ -235,11 +272,15 @@ def check_password(user_id: int, password_attempt: str, expected_password: str) 
     if user_id not in waiting_for_password:
         return False, ""
     waiting_for_password.discard(user_id)
-    if password_attempt.strip() == expected_password:
+    if code_matches(
+        password_attempt,
+        expected_plain=expected_password or registration_code(),
+        expected_hash=registration_code_hash(),
+    ):
         enable_logging(user_id)
         get_authorized_store().authorize(user_id)
         return True, "Готово. Доступ подтверждён."
-    return False, "Неверный пароль."
+    return False, "Неверный код доступа."
 
 
 def enable_logging(skip_next_log_user_id_: int):
