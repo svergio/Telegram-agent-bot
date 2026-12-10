@@ -17,7 +17,12 @@ from infrastructure.usage_tracker import (
 from web.api import _tail_activity_redacted
 
 
-def test_tracker_metadata_only_no_content_keys(tmp_path: Path):
+def test_tracker_metadata_only_no_content_keys(tmp_path: Path, monkeypatch):
+    import infrastructure.usage_tracker as ut
+
+    # Isolate from other tests that leave a global in-memory queue.
+    monkeypatch.setattr(ut, "_QUEUE", [])
+    monkeypatch.setattr(ut, "_DATA_DIR", None)
     data_dir = tmp_path
     turn_id = begin_turn(
         user_id=42,

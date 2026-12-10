@@ -112,7 +112,7 @@ def test_users_overview_and_queue(tmp_path: Path, monkeypatch):
     from domain import user_profile
 
     monkeypatch.setattr(user_profile, "USER_PROFILES_FILE", profiles_path)
-    store = user_profile.UserProfilesStore(redis_url=None)
+    store = user_profile.UserProfilesStore(redis_url=None, backend="file")
     user_profile.reset_profile_store(store)
     touch_user_state(
         user_id=42,

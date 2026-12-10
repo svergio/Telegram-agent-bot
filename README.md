@@ -4,7 +4,7 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![CI](https://github.com/svergio/Telegram-agent-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/svergio/Telegram-agent-bot/actions/workflows/ci.yml)
 [![Telegram Bot](https://img.shields.io/badge/Telegram-Bot_API-26A5E4.svg)](https://core.telegram.org/bots/api)
-[![pytest](https://img.shields.io/badge/pytest-205_tests-0A7EA4.svg)](./tests)
+[![pytest](https://img.shields.io/badge/pytest-189_CI_passed-0A7EA4.svg)](./tests)
 
 Продуктовое имя в UI: **Adamat Agent**. Репозиторий: [Telegram-agent-bot](https://github.com/svergio/Telegram-agent-bot).
 
@@ -168,7 +168,7 @@ Allowlist / preload: [`infrastructure/bot_skills.py`](./infrastructure/bot_skill
 
 ```bash
 .venv/bin/python -m pytest tests/ -q --tb=line
-# ~205 tests collected (CI skips redis/live-marked cases)
+# CI offline subset: ~189 passed (skips redis/live/LLM-hang cases)
 ```
 
 ## Документация

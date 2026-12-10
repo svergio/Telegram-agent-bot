@@ -493,10 +493,13 @@ def end_turn(
         )
         if live and str(live.get("turn_id") or "") == turn_id:
             # Keep queue-only live file if queue non-empty, else clear.
-            if _QUEUE:
+            # Isolated tmp data_dir must not inherit the process-global queue.
+            isolated = _effective_data_dir(data_dir) is not None
+            if _QUEUE and not isolated:
                 _write_live_unlocked(path, {"queue": _queue_snapshot()})
             else:
                 _atomic_write_json(path, None)
+                _redis_set_live(None)
         _append_event_unlocked(events_path(_effective_data_dir(data_dir)), event)
     return event
 

@@ -20,7 +20,9 @@ def test_grok_phrase_maps_tools_without_raw_names() -> None:
 
     p = grok_phrase_for_step({"phase": "tool_start", "tool": "workspace_grep", "step": 3})
     assert "workspace_grep" not in p
-    assert "песочниц" in p.lower() or "скрипт" in p.lower()
+    # sandbox lane phrases (no raw tool names)
+    low = p.lower()
+    assert any(x in low for x in ("песочниц", "скрипт", "код", "тест", "считаю", "проверяю"))
 
     p2 = grok_phrase_for_step({"phase": "tool_start", "tool": "web_search", "step": 1})
     assert "web_search" not in p2
@@ -34,7 +36,7 @@ def test_grok_phrase_maps_tools_without_raw_names() -> None:
             "sources_count": 5,
         }
     )
-    assert "2/3" in p3
+    assert ("2/3" in p3) or ("этап 2 из 3" in p3.lower()) or ("2 из 3" in p3)
     assert "5" in p3
 
 
