@@ -41,10 +41,13 @@ LOG_FILE = PROJECT_ROOT / ".log"
 VOICE_PROMPT_FILE = PROJECT_ROOT / "voice_prompt.json"
 REMINDERS_DIR = PROJECT_ROOT / "reminders"
 REDIS_URL = (os.getenv("REDIS_URL") or "").strip() or None
+# Unset → local default. Explicit empty string disables Postgres (CI / file backends).
+_DATABASE_URL_ENV = os.getenv("DATABASE_URL")
 DATABASE_URL = (
-    os.getenv("DATABASE_URL")
-    or "postgresql://adamat_app:adamat@127.0.0.1:5433/adamat_bot"
-).strip()
+    "postgresql://adamat_app:adamat@127.0.0.1:5433/adamat_bot"
+    if _DATABASE_URL_ENV is None
+    else _DATABASE_URL_ENV.strip()
+)
 PROMPT_MAX_CHARS = int(os.getenv("PROMPT_MAX_CHARS", "800") or 800)
 
 DEFAULT_DECISION_MODEL = "qwen4-35b-iq2"
@@ -516,7 +519,9 @@ def jev_max_tokens() -> int:
 
 
 def database_url() -> str:
-    return (env("DATABASE_URL") or DATABASE_URL or "").strip()
+    if "DATABASE_URL" in os.environ:
+        return os.environ.get("DATABASE_URL", "").strip()
+    return (DATABASE_URL or "").strip()
 
 
 def get_reminder_backend():

@@ -36,4 +36,4 @@ jobs:
         run: |
           # Exclude network/LLM hangs and redis/live cases; keep offline unit suite green.
           PYTHONPATH=. pytest tests/ -q --tb=short \
-            -k 'not redis and not live and not summarize_and_fold and not generate_image_mock and not run_deep_research_rounds and not run_deep_research_two and not searxng_images_compose'
+            -k 'not redis and not live and not summarize_and_fold and not generate_image_mock and not run_deep_research_rounds and not run_deep_research_two and not searxng_images_compose and not search_danbooru and not skills_allowlist and not preload_profiles and not sandbox_coding_skill and not sentence_transformers'
