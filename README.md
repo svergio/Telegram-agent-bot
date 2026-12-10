@@ -96,7 +96,43 @@ Priority: env (`SECOND_BRAIN_VAULT`, `VAULT_RAG_DB`, `TELEGRAM_BOT_SKILLS_ROOT`,
 2. **LLM** — OpenAI-compatible `/v1` (локальный llama-swap / облако).
 3. **Postgres** — профили, квоты (`docker/postgres`).
 4. **Redis** — очередь/брокер ходов (опционально, но рекомендуется).
-5. **Опционально:** Obsidian Local REST API, SearXNG / web tools, image backend, Jev classifier, Docker code sandbox.
+5. **Опционально:** Obsidian Local REST API, SearXNG / web tools, image backend, Jev classifier, Docker code sandbox, agent skills (ниже).
+
+## Agent skills
+
+Skills **не входят в этот репозиторий**. Бот читает Cursor-style packs (`*/SKILL.md`) из внешнего каталога.
+
+| Откуда | Как указать |
+|---|---|
+| Наш хост (nest в `local-llm-agent/tools/`) | Auto-detect → `<workspace>/.agents/skills` |
+| Свой clone | `TELEGRAM_BOT_SKILLS_ROOT` или `config/paths.json` → `skills_root` |
+
+Allowlist / preload: [`infrastructure/bot_skills.py`](./infrastructure/bot_skills.py). Подробности и upstream packs: [docs/skills.md](./docs/skills.md).
+
+| Skill | Режим | Зачем |
+|---|---|---|
+| `telegram-web-research` | 4 / MAX | SearXNG → Scrapling (источник: jean searxng-search + host rules) |
+| `jupyter-python` | 4 / MAX | Точный Python |
+| `duckdb-analytics` | 4 / MAX | SQL-аналитика |
+| `sdcpp-qwen-image` | 4 / MAX | Картинки (Qwen / sdcpp) |
+| `sandbox-coding` | 4 / MAX | Docker sandbox |
+| `office-docs` | 4 / MAX | Документы |
+| `sdcpp-anime-wai` | MAX | Anime / NSFW lane |
+| `openosint` | MAX | Passive OSINT ([OpenOSINT skills/osint](https://github.com/OpenOSINT/OpenOSINT/blob/main/skills/osint/SKILL.md)) |
+
+### Полная установка «как у нас»
+
+Минимум для живого бота: `.env` + LLM + Postgres (+ Redis). Чтобы Mode 4 / MAX вели себя как на нашем хосте:
+
+1. Skills root с packs выше (или nest рядом с workspace `.agents/skills`).
+2. SearXNG + Scrapling (+ Playwright MCP при SPA).
+3. Jupyter MCP + DuckDB MCP.
+4. Image / sdcpp backend для `sdcpp-*`.
+5. `docker/sandbox` для кода.
+6. OpenOSINT compose (`tools/OpenOSINT`) для MAX OSINT.
+7. Obsidian Local REST + vault / `VAULT_RAG_DB` для режима 2–3.
+
+Без skills root бот стартует; специализированные workflows просто не появятся в каталоге.
 
 ## Ветки
 
@@ -110,6 +146,14 @@ Priority: env (`SECOND_BRAIN_VAULT`, `VAULT_RAG_DB`, `TELEGRAM_BOT_SKILLS_ROOT`,
 ```bash
 .venv/bin/python -m pytest tests/ -q --tb=line
 ```
+
+## Документация
+
+| Документ | Тема |
+|---|---|
+| [docs/skills.md](./docs/skills.md) | Откуда skills, allowlist, backends «как у нас» |
+| [PRIVACY.md](./PRIVACY.md) | Данные и self-host |
+| [SECURITY.md](./SECURITY.md) | Отчёты об уязвимостях |
 
 ## Лицензия и приватность
 
