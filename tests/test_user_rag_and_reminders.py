@@ -49,6 +49,8 @@ def test_public_modes_no_auth_required():
 
 def test_protected_modes_require_registration(tmp_auth_file, monkeypatch):
     monkeypatch.setenv("REGISTRATION_CODE", "test-code-123")
+    monkeypatch.setenv("ALLOW_PLAIN_INVITE", "1")
+    monkeypatch.delenv("REGISTRATION_CODE_HASH", raising=False)
     assert auth.can_access_ui_mode(42, 2) is False
     ok, msg = auth.try_register_with_code(42, "wrong")
     assert ok is False
@@ -61,6 +63,8 @@ def test_protected_modes_require_registration(tmp_auth_file, monkeypatch):
 
 def test_auth_use_case_protected_entry(tmp_auth_file, monkeypatch):
     monkeypatch.setenv("REGISTRATION_CODE", "sekret")
+    monkeypatch.setenv("ALLOW_PLAIN_INVITE", "1")
+    monkeypatch.delenv("REGISTRATION_CODE_HASH", raising=False)
     allowed, prompt = auth_use_case.handle_protected_mode_entry(7, 2)
     assert allowed is False
     assert prompt
@@ -188,7 +192,8 @@ def test_fallback_scolds_on_late_stages():
     assert "10" in later or "игнор" in later.lower() or "тянуть" in later.lower()
 
 
-def test_create_reminder_rejects_past(tmp_reminders, tmp_rag_db):
+def test_create_reminder_rejects_past(tmp_reminders, tmp_rag_db, monkeypatch):
+    monkeypatch.setenv("PAYWALL_ENABLED", "0")
     ctx = InternalToolsContext(user_id=3, chat_id=300, backend=tmp_reminders)
     tools = {t.name: t for t in build_internal_tools(ctx)}
     out = json.loads(
@@ -200,7 +205,8 @@ def test_create_reminder_rejects_past(tmp_reminders, tmp_rag_db):
     assert "future" in (out.get("error") or "").lower() or "прошл" in (out.get("error") or "").lower()
 
 
-def test_reschedule_reminder_clears_stages(tmp_reminders, tmp_rag_db):
+def test_reschedule_reminder_clears_stages(tmp_reminders, tmp_rag_db, monkeypatch):
+    monkeypatch.setenv("PAYWALL_ENABLED", "0")
     ctx = InternalToolsContext(user_id=3, chat_id=300, backend=tmp_reminders)
     tools = {t.name: t for t in build_internal_tools(ctx)}
     created = json.loads(
@@ -223,7 +229,8 @@ def test_reschedule_reminder_clears_stages(tmp_reminders, tmp_rag_db):
     assert "13:00" in loaded["trigger_at"]
 
 
-def test_reschedule_rejects_past(tmp_reminders, tmp_rag_db):
+def test_reschedule_rejects_past(tmp_reminders, tmp_rag_db, monkeypatch):
+    monkeypatch.setenv("PAYWALL_ENABLED", "0")
     ctx = InternalToolsContext(user_id=3, chat_id=300, backend=tmp_reminders)
     tools = {t.name: t for t in build_internal_tools(ctx)}
     created = json.loads(

@@ -603,14 +603,13 @@ def _write_text_file(
         rel = str(dest.resolve().relative_to(root.resolve())).replace("\\", "/")
     except ValueError:
         rel = dest.name
-    if _sandbox_ready():
-        ok = _sandbox_write_bytes(user_id, rel, raw)
-        if ok:
-            return
-        if _sandbox_require():
-            raise RuntimeError("sandbox write failed")
+    if _sandbox_require() and not _sandbox_ready():
+        raise RuntimeError("sandbox unavailable")
+    # Host path is source of truth (bind-mount for real deploys; tmp_path in tests).
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(raw)
+    if _sandbox_ready():
+        _sandbox_write_bytes(user_id, rel, raw)
 
 
 def workspace_write(

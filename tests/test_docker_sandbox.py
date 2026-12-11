@@ -53,6 +53,7 @@ def test_workspace_write_allows_md_and_rejects_exe(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("TELEGRAM_BOT_WORKSPACE_DIR", str(tmp_path / "ws"))
+    monkeypatch.setenv("CODE_SANDBOX_REQUIRE", "0")
     out = json.loads(ws.workspace_write(9, "notes.md", "# hi\n", data_dir=tmp_path))
     assert out["path"] == "scripts/notes.md"
     with pytest.raises(ValueError, match="extension"):
@@ -61,6 +62,7 @@ def test_workspace_write_allows_md_and_rejects_exe(
 
 def test_workspace_run_uses_docker_when_ready(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TELEGRAM_BOT_WORKSPACE_DIR", str(tmp_path / "ws"))
+    monkeypatch.setenv("CODE_SANDBOX_REQUIRE", "0")
     monkeypatch.setattr(ws, "_sandbox_ready", lambda: True)
     calls: list[tuple] = []
 

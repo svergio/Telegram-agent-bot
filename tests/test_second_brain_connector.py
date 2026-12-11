@@ -77,7 +77,7 @@ def test_note_draft_merge_extra_prompt(drafts_dir):
     assert "First paragraph." in body
     assert "Second user message." in body
     md = note_draft_repo.build_obsidian_markdown(updated)
-    assert "title: Title" in md
+    assert 'title: "Title"' in md
     assert "tag1" in md
 
 

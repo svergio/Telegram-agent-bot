@@ -29,6 +29,8 @@ jobs:
           HEADROOM_OFFLINE: "1"
           BOT_TOKEN: "ci-dummy-token"
           REGISTRATION_CODE: "ci-dummy-code"
+          ALLOW_PLAIN_INVITE: "1"
+          CODE_SANDBOX_REQUIRE: "0"
           LOCAL_AUDIO_BACKEND: "none"
           # Force file-backed stores on the runner (no local Redis/Postgres).
           REDIS_URL: ""

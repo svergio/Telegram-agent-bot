@@ -18,6 +18,7 @@ def test_jail_rejects_dotdot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
 
 def test_write_allowed_extensions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TELEGRAM_BOT_WORKSPACE_DIR", str(tmp_path / "ws"))
+    monkeypatch.setenv("CODE_SANDBOX_REQUIRE", "0")
     out = json.loads(ws.workspace_write(7, "hello.py", "print(2+2)\n", data_dir=tmp_path))
     assert out["ok"] is True
     assert out["path"] == "scripts/hello.py"
@@ -66,6 +67,7 @@ def test_run_cpp_local(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_list_grep_read_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TELEGRAM_BOT_WORKSPACE_DIR", str(tmp_path / "ws"))
+    monkeypatch.setenv("CODE_SANDBOX_REQUIRE", "0")
     ws.workspace_write(7, "a.py", "alpha unique_token_xyz\n", data_dir=tmp_path)
     listing = ws.workspace_list(7, data_dir=tmp_path)
     assert "scripts/a.py" in listing
@@ -101,6 +103,7 @@ def test_run_js(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_send_packs_media(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TELEGRAM_BOT_WORKSPACE_DIR", str(tmp_path / "ws"))
+    monkeypatch.setenv("CODE_SANDBOX_REQUIRE", "0")
     ws.workspace_write(7, "hi.py", "print('hi')\n", data_dir=tmp_path)
     packed = ws.workspace_send(7, "scripts/hi.py", data_dir=tmp_path)
     data = json.loads(packed)

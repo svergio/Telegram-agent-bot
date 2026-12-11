@@ -222,8 +222,13 @@ def test_collect_media_attachments() -> None:
     ) == ["/tmp/keep_me.png"]
 
 
-def test_run_bot_agent_loop_on_step_and_context(tmp_path: Path) -> None:
+def test_run_bot_agent_loop_on_step_and_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from infrastructure import agent_harness as harness_mod
+    from infrastructure import jev_client
+
+    monkeypatch.setattr(jev_client, "jev_enabled", lambda: False)
 
     steps: list[dict[str, Any]] = []
     media_path = tmp_path / "out.png"
