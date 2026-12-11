@@ -104,7 +104,7 @@ def test_sandbox_write_uses_docker_when_ready(
         dest.write_bytes(data)
         return True
 
-    monkeypatch.setattr(ws, "_sandbox_ready", fake_ready)
+    monkeypatch.setattr(ws, "_sandbox_container_running", fake_ready)
     monkeypatch.setattr(ws, "_sandbox_write_bytes", fake_write)
     monkeypatch.setattr(
         "infrastructure.postgres_db.postgres_enabled", lambda: False
