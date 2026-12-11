@@ -1,5 +1,5 @@
 {% extends "layout.html" %}
-{% block title %}Overview - Clendarbot{% endblock %}
+{% block title %}Overview - Adamat{% endblock %}
 {% block content %}
 <div class="panel">
     <div class="panel-header">
@@ -26,12 +26,29 @@
     </div>
 </div>
 
+<div class="grid-2">
+    <div class="panel">
+        <div class="panel-header"><h2>Partners &amp; quotas</h2></div>
+        <div class="panel-body">
+            <p class="muted" style="margin:0 0 0.5rem;">VIP / Free, рефералы, квоты images/chat — без платёжного леджера.</p>
+            <a href="/partners">Open Partners →</a>
+        </div>
+    </div>
+    <div class="panel">
+        <div class="panel-header"><h2>Tools &amp; skills</h2></div>
+        <div class="panel-body">
+            <p class="muted" style="margin:0 0 0.5rem;">Частота tool calls, load_skill, user-authored skills.</p>
+            <a href="/usage">Open Usage →</a>
+        </div>
+    </div>
+</div>
+
 <div class="panel">
     <div class="panel-header">
         <h2>Users</h2>
         <div class="panel-toolbar">
             <span id="users-count" class="muted"></span>
-            <a href="/users">Open Users →</a>
+            <a href="/users">Open users</a>
         </div>
     </div>
     <div class="panel-body" id="users-panel" style="overflow-x:auto;">Loading…</div>
@@ -105,11 +122,6 @@
         if (v === 'empty') return 'warn';
         return '';
     }
-    function progressCls(pct) {
-        if (pct >= 95) return 'progress err';
-        if (pct >= 80) return 'progress warn';
-        return 'progress';
-    }
     function toolChips(tools) {
         if (!tools || !tools.length) return '<span class="muted">—</span>';
         return tools.map(function(t) {
@@ -123,7 +135,6 @@
         if (n < 1000) return n + 'ms';
         return (n / 1000).toFixed(1) + 's';
     }
-
     function renderHealth(h) {
         if (!h) { document.getElementById('health').innerHTML = '<li class="error">Failed</li>'; return; }
         var items = [
@@ -145,7 +156,7 @@
         var el = document.getElementById('live-panel');
         var elapsedEl = document.getElementById('live-elapsed');
         if (!live || !live.turn_id) {
-            el.innerHTML = '<div class="live-idle">Idle — no active agent turn</div>';
+            el.innerHTML = '<div class="live-idle">Idle. No active agent turn.</div>';
             elapsedEl.textContent = '';
             return;
         }

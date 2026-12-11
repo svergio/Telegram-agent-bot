@@ -121,6 +121,20 @@ def get_overview(limit: int = 50):
     }
 
 
+@router.get("/analytics")
+def get_analytics(limit: int = 200):
+    cap = min(max(1, limit), 200)
+    mainw = _mainw_health()
+    from infrastructure.admin_analytics import build_analytics
+
+    return build_analytics(
+        reminder_backend=get_reminder_backend(),
+        activity_log=LOG_FILE,
+        mainw=mainw,
+        recent_limit=cap,
+    )
+
+
 def _sessions_summary(*, limit: int = 200) -> dict:
     from infrastructure.session_repo import list_session_summaries
 

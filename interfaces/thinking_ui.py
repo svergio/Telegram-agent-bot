@@ -38,6 +38,7 @@ _TOOL_LABELS = {
     "workspace_send": "Готовлю файл к отправке",
     "list_skills": "Смотрю навыки",
     "load_skill": "Подключаю навык",
+    "write_skill": "Сохраняю навык",
     "generate_image_qwen": "Рисую картинку",
     "generate_image_anime": "Рисую аниме-арт",
     "search_danbooru_tags": "Подбираю теги для арта",

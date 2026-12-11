@@ -1,0 +1,167 @@
+{% extends "layout.html" %}
+{% block title %}Usage - Adamat{% endblock %}
+{% block content %}
+<div class="panel">
+    <div class="panel-header">
+        <h2>Tools &amp; skills usage</h2>
+        <div class="panel-toolbar">
+            <button id="refresh-btn" type="button">Refresh</button>
+            <span class="muted">частота tool calls и load_skill / user skills</span>
+        </div>
+    </div>
+</div>
+
+<div class="grid-2">
+    <div class="panel">
+        <div class="panel-header"><h2>Tools</h2><span id="tools-meta" class="muted"></span></div>
+        <div class="panel-body" id="tools-panel">Loading…</div>
+    </div>
+    <div class="panel">
+        <div class="panel-header"><h2>Skills</h2><span id="skills-meta" class="muted"></span></div>
+        <div class="panel-body" id="skills-panel">Loading…</div>
+    </div>
+</div>
+
+<div class="panel">
+    <div class="panel-header"><h2>Tool frequency table</h2></div>
+    <div class="panel-body" style="overflow-x:auto;" id="tools-table">Loading…</div>
+</div>
+
+<div class="panel">
+    <div class="panel-header"><h2>Host resources</h2><span id="resources-meta" class="muted"></span></div>
+    <div class="panel-body" id="resources-panel">Loading…</div>
+</div>
+{% endblock %}
+{% block script %}
+<script>
+(function() {
+    var POLL_MS = 6000;
+
+    function escapeHtml(s) {
+        var div = document.createElement('div');
+        div.textContent = s == null ? '' : String(s);
+        return div.innerHTML;
+    }
+    function progressCls(pct) {
+        if (pct >= 95) return 'progress err';
+        if (pct >= 80) return 'progress warn';
+        return 'progress';
+    }
+    function fmtBytes(n) {
+        var v = Number(n || 0);
+        if (v < 1024) return v + ' B';
+        if (v < 1048576) return (v / 1024).toFixed(1) + ' KB';
+        if (v < 1073741824) return (v / 1048576).toFixed(1) + ' MB';
+        return (v / 1073741824).toFixed(1) + ' GB';
+    }
+    function barRow(label, value, max, note) {
+        var pct = max > 0 ? Math.min(100, Math.round(100 * Number(value) / max)) : 0;
+        return '<div style="margin:0.35rem 0;">' +
+            '<div style="display:flex;justify-content:space-between;gap:0.5rem;">' +
+            '<span class="mono">' + escapeHtml(label) + '</span>' +
+            '<span class="muted">' + escapeHtml(note != null ? note : value) + '</span></div>' +
+            '<div class="' + progressCls(pct) + '"><span style="width:' + pct + '%"></span></div></div>';
+    }
+
+    function renderTools(t) {
+        var el = document.getElementById('tools-panel');
+        var table = document.getElementById('tools-table');
+        if (!t) {
+            el.innerHTML = '<span class="muted">—</span>';
+            table.innerHTML = '<span class="muted">—</span>';
+            return;
+        }
+        var top = t.top || [];
+        document.getElementById('tools-meta').textContent = (t.turns_scanned || 0) + ' turns scanned';
+        if (!top.length) {
+            el.innerHTML = '<span class="muted">No tool events yet</span>';
+            table.innerHTML = '<span class="muted">No tool events yet</span>';
+            return;
+        }
+        var max = Math.max.apply(null, top.map(function(r) { return Number(r.calls) || 0; })) || 1;
+        el.innerHTML = top.slice(0, 15).map(function(r) {
+            var note = r.calls + ' calls · ' + (r.turns || 0) + ' turns' + (r.highlight ? ' ★' : '');
+            return barRow(r.name, r.calls, max, note);
+        }).join('');
+        table.innerHTML = '<table class="data"><thead><tr><th>tool</th><th>calls</th><th>turns</th><th></th></tr></thead><tbody>' +
+            top.map(function(r) {
+                return '<tr><td class="mono">' + escapeHtml(r.name) + '</td><td>' + escapeHtml(r.calls) +
+                    '</td><td>' + escapeHtml(r.turns || 0) + '</td><td>' +
+                    (r.highlight ? '<span class="badge badge-info">key</span>' : '') + '</td></tr>';
+            }).join('') + '</tbody></table>';
+    }
+
+    function renderSkills(s) {
+        var el = document.getElementById('skills-panel');
+        if (!s) { el.innerHTML = '<span class="muted">—</span>'; return; }
+        var authored = s.user_authored || {};
+        document.getElementById('skills-meta').textContent =
+            (authored.total || 0) + ' user skills · ' + (s.load_skill_turns || 0) + ' load turns';
+        var loads = s.event_loads || [];
+        var html = '<div style="margin-bottom:0.45rem;">' +
+            '<span class="muted">user-authored</span> <strong>' + escapeHtml(authored.total || 0) + '</strong>' +
+            ' <span class="muted">by</span> <strong>' + escapeHtml(authored.authors || 0) + '</strong> users' +
+            ' · <span class="muted">load_skill in turns</span> <strong>' + escapeHtml(s.load_skill_turns || 0) + '</strong></div>';
+        if (!loads.length) {
+            html += '<span class="muted">No skill load events yet (появятся после load_skill / write_skill)</span>';
+        } else {
+            var max = Math.max.apply(null, loads.map(function(r) { return Number(r.loads) || 0; })) || 1;
+            html += loads.map(function(r) {
+                return barRow(r.name, r.loads, max, r.loads + ' loads');
+            }).join('');
+        }
+        el.innerHTML = html;
+    }
+
+    function renderResources(r) {
+        var el = document.getElementById('resources-panel');
+        if (!r) { el.innerHTML = '<span class="muted">—</span>'; return; }
+        var ram = r.ram || {};
+        var disk = r.disk || {};
+        var mainw = r.mainw || {};
+        document.getElementById('resources-meta').textContent =
+            (r.cpu_percent != null ? ('CPU ' + r.cpu_percent + '%') : 'CPU —');
+        var html = '';
+        if (r.cpu_percent != null) {
+            html += barRow('CPU', r.cpu_percent, 100, Number(r.cpu_percent).toFixed(1) + '%' +
+                (r.cpu_note ? ' · ' + r.cpu_note : ''));
+        }
+        if (ram.total_bytes) {
+            html += barRow('RAM', ram.percent || 0, 100,
+                fmtBytes(ram.used_bytes) + ' / ' + fmtBytes(ram.total_bytes));
+        }
+        if (disk.total_bytes) {
+            html += barRow('Disk ' + (disk.path || ''), disk.percent || 0, 100,
+                fmtBytes(disk.used_bytes) + ' / ' + fmtBytes(disk.total_bytes));
+        }
+        html += '<div style="margin-top:0.5rem;">MainW: <strong>' + escapeHtml(mainw.status || '?') + '</strong>';
+        if (mainw.decision_ready != null) {
+            html += ' · decision ' + (mainw.decision_ready ? '<span class="badge badge-ok">ready</span>' : '<span class="badge badge-idle">cold</span>');
+        }
+        if (mainw.vision_ready != null) {
+            html += ' · vision ' + (mainw.vision_ready ? '<span class="badge badge-ok">ready</span>' : '<span class="badge badge-idle">cold</span>');
+        }
+        if (mainw.detail) html += ' <span class="muted">' + escapeHtml(mainw.detail) + '</span>';
+        html += '</div>';
+        el.innerHTML = html || '<span class="muted">No resource data</span>';
+    }
+
+    function fetchAnalytics() {
+        fetch('/api/analytics?limit=200')
+            .then(function(r) { return r.json(); })
+            .then(function(d) {
+                renderTools(d.tools);
+                renderSkills(d.skills);
+                renderResources(d.resources);
+            })
+            .catch(function() {
+                document.getElementById('tools-panel').innerHTML = '<div class="error">Failed to load</div>';
+            });
+    }
+
+    document.getElementById('refresh-btn').onclick = fetchAnalytics;
+    fetchAnalytics();
+    setInterval(fetchAnalytics, POLL_MS);
+})();
+</script>
+{% endblock %}

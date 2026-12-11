@@ -25,6 +25,8 @@ _RLS_TABLES = (
     "user_vec",
     "users_state",
     "turn_events",
+    "user_skills",
+    "user_skill_events",
 )
 
 SCHEMA_SQL = """
@@ -152,6 +154,28 @@ CREATE TABLE IF NOT EXISTS runtime_state (
   value JSONB NOT NULL DEFAULT '{}'::jsonb,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS user_skills (
+  user_id BIGINT NOT NULL,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (user_id, name)
+);
+CREATE INDEX IF NOT EXISTS user_skills_user_idx ON user_skills (user_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS user_skill_events (
+  id BIGSERIAL PRIMARY KEY,
+  user_id BIGINT NOT NULL,
+  skill_name TEXT NOT NULL,
+  action TEXT NOT NULL,
+  ts TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS user_skill_events_user_ts_idx
+  ON user_skill_events (user_id, ts DESC);
+CREATE INDEX IF NOT EXISTS user_skill_events_skill_ts_idx
+  ON user_skill_events (skill_name, ts DESC);
 """
 
 

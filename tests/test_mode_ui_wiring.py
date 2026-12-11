@@ -119,6 +119,7 @@ def test_mode_tool_sets():
     assert "generate_image_qwen" in names4
     assert "generate_image_anime" not in names4
     assert "list_skills" in names4
+    assert "write_skill" in names4
     assert "workspace_list" in names4
     assert "workspace_run" in names4
     assert "workspace_send" in names4

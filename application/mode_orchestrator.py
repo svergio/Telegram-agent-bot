@@ -265,7 +265,7 @@ def _mode4_tools(int_ctx: InternalToolsContext, *, chat_max: bool = False) -> li
         if name in internal:
             extra.append(internal[name])
     images = build_image_tools(chat_max=chat_max, user_id=int_ctx.user_id)
-    skills = build_skill_tools(chat_max=chat_max)
+    skills = build_skill_tools(chat_max=chat_max, user_id=int_ctx.user_id)
     workspace = build_workspace_tools(int_ctx.user_id)
     deep = build_deep_research_tool(user_id=int_ctx.user_id, chat_max=bool(chat_max))
     clarify = build_clarify_tools()

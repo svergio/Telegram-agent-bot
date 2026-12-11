@@ -1,0 +1,158 @@
+{% extends "layout.html" %}
+{% block title %}Partners - Adamat{% endblock %}
+{% block content %}
+<div class="panel">
+    <div class="panel-header">
+        <h2>Partners &amp; quotas</h2>
+        <div class="panel-toolbar">
+            <button id="refresh-btn" type="button">Refresh</button>
+            <span class="muted">квоты / VIP / рефералы (без платёжного леджера)</span>
+        </div>
+    </div>
+</div>
+
+<div class="grid-2">
+    <div class="panel">
+        <div class="panel-header"><h2>Top referrers</h2><span id="partners-meta" class="muted"></span></div>
+        <div class="panel-body" id="partners-panel">Loading…</div>
+    </div>
+    <div class="panel">
+        <div class="panel-header"><h2>Quotas / images</h2><span id="quotas-meta" class="muted"></span></div>
+        <div class="panel-body" id="quotas-panel">Loading…</div>
+    </div>
+</div>
+
+<div class="panel">
+    <div class="panel-header"><h2>Referral graph</h2><span id="edges-meta" class="muted"></span></div>
+    <div class="panel-body" id="edges-panel" style="overflow-x:auto;">Loading…</div>
+</div>
+
+<div class="panel">
+    <div class="panel-header"><h2>All partner nodes</h2><span id="nodes-meta" class="muted"></span></div>
+    <div class="panel-body" id="nodes-panel" style="overflow-x:auto;">Loading…</div>
+</div>
+{% endblock %}
+{% block script %}
+<script>
+(function() {
+    var POLL_MS = 6000;
+
+    function escapeHtml(s) {
+        var div = document.createElement('div');
+        div.textContent = s == null ? '' : String(s);
+        return div.innerHTML;
+    }
+    function progressCls(pct) {
+        if (pct >= 95) return 'progress err';
+        if (pct >= 80) return 'progress warn';
+        return 'progress';
+    }
+    function barRow(label, value, max, note) {
+        var pct = max > 0 ? Math.min(100, Math.round(100 * Number(value) / max)) : 0;
+        return '<div style="margin:0.35rem 0;">' +
+            '<div style="display:flex;justify-content:space-between;gap:0.5rem;">' +
+            '<span class="mono">' + escapeHtml(label) + '</span>' +
+            '<span class="muted">' + escapeHtml(note != null ? note : value) + '</span></div>' +
+            '<div class="' + progressCls(pct) + '"><span style="width:' + pct + '%"></span></div></div>';
+    }
+
+    function renderPartners(p) {
+        var el = document.getElementById('partners-panel');
+        if (!p) { el.innerHTML = '<span class="muted">—</span>'; return; }
+        var top = p.top_referrers || [];
+        document.getElementById('partners-meta').textContent =
+            (p.edge_count || 0) + ' edges · ' + top.length + ' top';
+        if (!top.length) {
+            el.innerHTML = '<span class="muted">No referrals yet</span>';
+            return;
+        }
+        var max = Math.max.apply(null, top.map(function(r) { return Number(r.referral_count) || 0; })) || 1;
+        el.innerHTML = top.map(function(r) {
+            var label = r.user_id + (r.username ? ' @' + r.username : '');
+            return barRow(label, r.referral_count, max, r.referral_count + ' refs');
+        }).join('');
+    }
+
+    function renderEdges(p) {
+        var el = document.getElementById('edges-panel');
+        var edges = (p && p.edges) || [];
+        document.getElementById('edges-meta').textContent = edges.length + ' links';
+        if (!edges.length) {
+            el.innerHTML = '<span class="muted">No referred_by edges</span>';
+            return;
+        }
+        el.innerHTML = '<table class="data"><thead><tr><th>referrer</th><th></th><th>invitee</th></tr></thead><tbody>' +
+            edges.map(function(e) {
+                return '<tr><td class="mono">' + escapeHtml(e.from) + '</td><td>→</td><td class="mono">' +
+                    escapeHtml(e.to) + '</td></tr>';
+            }).join('') + '</tbody></table>';
+    }
+
+    function renderNodes(p) {
+        var el = document.getElementById('nodes-panel');
+        var nodes = (p && p.nodes) || [];
+        document.getElementById('nodes-meta').textContent = nodes.length + ' users';
+        if (!nodes.length) {
+            el.innerHTML = '<span class="muted">No profiles</span>';
+            return;
+        }
+        nodes = nodes.slice().sort(function(a, b) {
+            return (Number(b.referral_count) || 0) - (Number(a.referral_count) || 0);
+        });
+        el.innerHTML = '<table class="data"><thead><tr><th>user</th><th>tariff</th><th>refs</th><th>referred_by</th></tr></thead><tbody>' +
+            nodes.map(function(n) {
+                return '<tr><td class="mono">' + escapeHtml(n.user_id) +
+                    (n.username ? ' <span class="muted">@' + escapeHtml(n.username) + '</span>' : '') + '</td>' +
+                    '<td>' + (n.is_vip ? '<span class="badge badge-ok">VIP</span>' : '<span class="badge badge-idle">Free</span>') + '</td>' +
+                    '<td>' + escapeHtml(n.referral_count || 0) + '</td>' +
+                    '<td class="mono muted">' + escapeHtml(n.referred_by != null ? n.referred_by : '—') + '</td></tr>';
+            }).join('') + '</tbody></table>';
+    }
+
+    function renderQuotas(q) {
+        var el = document.getElementById('quotas-panel');
+        if (!q) { el.innerHTML = '<span class="muted">—</span>'; return; }
+        document.getElementById('quotas-meta').textContent =
+            'VIP ' + (q.vip || 0) + ' · Free ' + (q.free || 0);
+        var sums = q.sums || {};
+        var html =
+            '<div style="margin-bottom:0.5rem;">' +
+            '<span class="badge badge-ok">VIP ' + escapeHtml(q.vip || 0) + '</span> ' +
+            '<span class="badge badge-idle">Free ' + escapeHtml(q.free || 0) + '</span></div>' +
+            barRow('images today', sums.images || 0, Math.max(sums.images || 0, 1), sums.images || 0) +
+            barRow('smart_chat', sums.smart_chat || 0, Math.max(sums.smart_chat || 0, 1), sums.smart_chat || 0) +
+            barRow('max_chat', sums.max_chat || 0, Math.max(sums.max_chat || 0, 1), sums.max_chat || 0) +
+            barRow('reminders', sums.reminders || 0, Math.max(sums.reminders || 0, 1), sums.reminders || 0);
+        var imgs = (q.per_user_images || []).slice(0, 20);
+        if (imgs.length) {
+            html += '<div class="muted" style="margin-top:0.5rem;">Images by user</div><table class="data"><thead><tr><th>user</th><th>images</th><th>tariff</th></tr></thead><tbody>' +
+                imgs.map(function(u) {
+                    return '<tr><td class="mono">' + escapeHtml(u.user_id) +
+                        (u.username ? ' <span class="muted">@' + escapeHtml(u.username) + '</span>' : '') +
+                        '</td><td>' + escapeHtml(u.images) + '</td><td>' +
+                        (u.is_vip ? 'VIP' : 'Free') + '</td></tr>';
+                }).join('') + '</tbody></table>';
+        }
+        el.innerHTML = html;
+    }
+
+    function fetchAnalytics() {
+        fetch('/api/analytics?limit=200')
+            .then(function(r) { return r.json(); })
+            .then(function(d) {
+                renderPartners(d.partners);
+                renderEdges(d.partners);
+                renderNodes(d.partners);
+                renderQuotas(d.quotas);
+            })
+            .catch(function() {
+                document.getElementById('partners-panel').innerHTML = '<div class="error">Failed to load</div>';
+            });
+    }
+
+    document.getElementById('refresh-btn').onclick = fetchAnalytics;
+    fetchAnalytics();
+    setInterval(fetchAnalytics, POLL_MS);
+})();
+</script>
+{% endblock %}

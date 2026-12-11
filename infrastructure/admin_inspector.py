@@ -479,6 +479,12 @@ def build_users_overview(
         is_vip = bool(prof.get("is_vip"))
         refs = prof.get("referrals") if isinstance(prof.get("referrals"), list) else []
         referral_count = len(refs)
+        referred_by = prof.get("referred_by")
+        try:
+            referred_by = int(referred_by) if referred_by is not None else None
+        except (TypeError, ValueError):
+            referred_by = None
+        daily_usage = prof.get("daily_usage") if isinstance(prof.get("daily_usage"), dict) else {}
         obs_unlocked = bool(prof.get("obsidian_unlocked"))
         contexts = {
             ctx: inspect_context(uid, ctx, data_dir=data_dir) for ctx in CONTEXT_ORDER
@@ -510,6 +516,15 @@ def build_users_overview(
                 "tariff": "VIP" if is_vip else "Free",
                 "is_vip": is_vip,
                 "referral_count": referral_count,
+                "referred_by": referred_by,
+                "referrals": [int(x) for x in refs if str(x).lstrip("-").isdigit()],
+                "daily_usage": {
+                    "date": str(daily_usage.get("date") or ""),
+                    "smart_chat": int(daily_usage.get("smart_chat") or 0),
+                    "max_chat": int(daily_usage.get("max_chat") or 0),
+                    "images": int(daily_usage.get("images") or 0),
+                    "reminders": int(daily_usage.get("reminders") or 0),
+                },
                 "deep_research": deep_research,
                 "current_mode": ui_mode,
                 "chat_max": chat_max,
@@ -615,6 +630,7 @@ def modes_catalog(*, ready_ids: list[str] | None = None) -> list[dict[str, Any]]
                 "generate_image_qwen",
                 "list_skills",
                 "load_skill",
+                "write_skill",
             ],
         ),
         row(
@@ -637,6 +653,7 @@ def modes_catalog(*, ready_ids: list[str] | None = None) -> list[dict[str, Any]]
                 "generate_image_anime",
                 "list_skills",
                 "load_skill",
+                "write_skill",
                 "sdcpp-anime-wai",
             ],
         ),

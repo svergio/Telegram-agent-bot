@@ -120,13 +120,44 @@ def _skill_dir(name: str) -> Path | None:
     return None
 
 
-def list_skills(*, chat_max: bool = False) -> list[dict[str, str]]:
+def list_skills(
+    *,
+    chat_max: bool = False,
+    user_id: int | None = None,
+) -> list[dict[str, str]]:
     allow = set(allowlist_for_profile(chat_max=chat_max))
-    return [
-        {"name": s["name"], "description": s["description"], "path": s["path"]}
+    out: list[dict[str, str]] = [
+        {
+            "name": s["name"],
+            "description": s["description"],
+            "path": s["path"],
+            "source": "host",
+        }
         for s in discover_skills()
         if s["name"] in allow
     ]
+    if user_id is None:
+        return out
+    seen = {s["name"] for s in out}
+    try:
+        from infrastructure.user_skills_store import list_user_skills
+
+        for s in list_user_skills(int(user_id)):
+            name = str(s.get("name") or "").strip()
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            out.append(
+                {
+                    "name": name,
+                    "description": str(s.get("description") or ""),
+                    "path": "",
+                    "source": "user",
+                }
+            )
+    except Exception:
+        pass
+    return out
 
 
 def search_danbooru_tags(
@@ -190,17 +221,37 @@ def load_skill(
     ref: str = "",
     max_chars: int = 24_000,
     chat_max: bool = False,
+    user_id: int | None = None,
 ) -> str:
     skill_name = (name or "").strip()
     if not skill_name:
         raise ValueError("skill name required")
+    ref_name = (ref or "").strip().lstrip("./")
+
+    if user_id is not None and not ref_name:
+        try:
+            from infrastructure.user_skills_store import get_user_skill, record_event
+
+            owned = get_user_skill(int(user_id), skill_name)
+        except Exception:
+            owned = None
+        if owned and owned.get("body"):
+            title = owned.get("name") or skill_name
+            body = f"# Skill `{title}` (user)\n\n{str(owned.get('body') or '').strip()}\n"
+            if max_chars > 0 and len(body) > max_chars:
+                body = body[: max_chars - 80].rstrip() + "\n\n[skill truncated]\n"
+            try:
+                record_event(int(user_id), skill_name, "load")
+            except Exception:
+                pass
+            return body
+
     allow = set(allowlist_for_profile(chat_max=chat_max))
     if skill_name not in allow:
         raise PermissionError(f"skill not allowed in this mode: {skill_name}")
     d = _skill_dir(skill_name)
     if d is None:
         raise FileNotFoundError(f"skill not found: {skill_name}")
-    ref_name = (ref or "").strip().lstrip("./")
     if ref_name:
         candidates = [d / "references" / ref_name, d / ref_name]
         path = next((p for p in candidates if p.is_file()), None)
@@ -219,7 +270,35 @@ def load_skill(
         body = f"# Skill `{title}`\n\n{body_only.strip()}\n"
     if max_chars > 0 and len(body) > max_chars:
         body = body[: max_chars - 80].rstrip() + "\n\n[skill truncated]\n"
+    if user_id is not None:
+        try:
+            from infrastructure.user_skills_store import record_event
+
+            record_event(int(user_id), skill_name, "load")
+        except Exception:
+            pass
     return body
+
+
+def write_user_skill(
+    user_id: int,
+    name: str,
+    *,
+    description: str = "",
+    body: str,
+) -> str:
+    from infrastructure.user_skills_store import upsert_user_skill
+
+    row = upsert_user_skill(
+        int(user_id),
+        name,
+        description=description,
+        body=body,
+    )
+    return (
+        f"OK wrote user skill `{row.get('name')}` "
+        f"(source={row.get('source')}; host packs unchanged)"
+    )
 
 
 def skills_catalog_block(*, chat_max: bool = False) -> str:
@@ -290,27 +369,54 @@ def with_skills(
     return f"{base}\n\n---\n\n{skills}"
 
 
-def build_skill_tools(*, chat_max: bool = False) -> list:
+def build_skill_tools(*, chat_max: bool = False, user_id: int | None = None) -> list:
     chat_max_flag = bool(chat_max)
+    uid = int(user_id) if user_id is not None else None
 
     @tool("list_skills")
     def list_skills_tool() -> str:
-        """List allowed skills (name + description). Prefer preload; load_skill before specialized tools if missing."""
-        skills = list_skills(chat_max=chat_max_flag)
+        """List allowed host skills plus this user's saved skills. Prefer preload; load_skill before specialized tools if missing."""
+        skills = list_skills(chat_max=chat_max_flag, user_id=uid)
+        if uid is not None:
+            try:
+                from infrastructure.user_skills_store import record_event
+
+                record_event(uid, "*", "list")
+            except Exception:
+                pass
         if not skills:
             return "(no skills for this mode)"
-        return "\n".join(f"{s['name']}\t{s.get('description') or ''}" for s in skills)
+        lines = []
+        for s in skills:
+            src = s.get("source") or "host"
+            lines.append(f"{s['name']}\t{s.get('description') or ''}\t[{src}]")
+        return "\n".join(lines)
 
     @tool("load_skill")
     def load_skill_tool(name: str, ref: str = "") -> str:
-        """Load skill SKILL.md or references/*.md. Use when tool says Follow skill X and body is not preloaded.
+        """Load skill SKILL.md or references/*.md. User skills load first for this user_id; else host allowlist packs.
         Examples: sdcpp-anime-wai, sdcpp-qwen-image + QWEN_PROMPT_CRAFT.md, openosint, sandbox-coding."""
         try:
-            return load_skill(name, ref=ref or "", chat_max=chat_max_flag)
+            return load_skill(
+                name,
+                ref=ref or "",
+                chat_max=chat_max_flag,
+                user_id=uid,
+            )
         except Exception as exc:  # noqa: BLE001
             return f"TOOL_ERROR {type(exc).__name__}: {exc}"
 
-    tools = [list_skills_tool, load_skill_tool]
+    @tool("write_skill")
+    def write_skill_tool(name: str, description: str, body: str) -> str:
+        """Save a personal skill for this user only (Postgres or data/user_skills). Does not write host .agents/skills."""
+        if uid is None:
+            return "TOOL_ERROR write_skill requires user context"
+        try:
+            return write_user_skill(uid, name, description=description or "", body=body or "")
+        except Exception as exc:  # noqa: BLE001
+            return f"TOOL_ERROR {type(exc).__name__}: {exc}"
+
+    tools = [list_skills_tool, load_skill_tool, write_skill_tool]
     if chat_max_flag:
 
         @tool("search_danbooru_tags")
