@@ -1,3 +1,21 @@
+# Local stack. For published images see GHCR:
+#   ghcr.io/svergio/telegram-agent-bot/bot:<edition>-<version>
+#   ghcr.io/svergio/telegram-agent-bot/web:<edition>-<version>
+#
+# EDITION=paywall|personal (build arg + default env hints)
+
+x-bot-build: &bot-build
+  context: ..
+  dockerfile: docker/Dockerfile.bot
+  args:
+    EDITION: ${EDITION:-paywall}
+
+x-web-build: &web-build
+  context: ..
+  dockerfile: docker/Dockerfile.web
+  args:
+    EDITION: ${EDITION:-paywall}
+
 services:
   redis:
     image: redis:7-alpine
@@ -7,28 +25,28 @@ services:
       - redis_data:/data
 
   bot:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile.bot
+    build: *bot-build
     env_file:
       - ../.env
     environment:
       REDIS_URL: redis://redis:6379/0
+      BOT_EDITION: ${EDITION:-paywall}
     depends_on:
       - redis
+    restart: unless-stopped
 
   web:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile.web
+    build: *web-build
     env_file:
       - ../.env
     environment:
       REDIS_URL: redis://redis:6379/0
+      BOT_EDITION: ${EDITION:-paywall}
     ports:
-      - "8000:8000"
+      - "${ADMIN_PORT:-8088}:8088"
     depends_on:
       - redis
+    restart: unless-stopped
 
 volumes:
   redis_data:

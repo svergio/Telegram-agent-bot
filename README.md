@@ -85,7 +85,21 @@ python bot.py
 # или: bash scripts/restart_bot.sh
 ```
 
-Опциональный **web-админ** (FastAPI + Jinja, пользователи / jobs / calendar):
+### Docker / GHCR
+
+Две редакции: **paywall** (`paywall-main`) и **personal** (`personal-main`). Образы:
+
+```text
+ghcr.io/svergio/telegram-agent-bot/bot:paywall-<ver>
+ghcr.io/svergio/telegram-agent-bot/web:paywall-<ver>
+ghcr.io/svergio/telegram-agent-bot/bot:personal-<ver>
+ghcr.io/svergio/telegram-agent-bot/web:personal-<ver>
+```
+
+Локально: `EDITION=paywall docker compose -f docker/docker-compose.yml up -d --build`  
+Релизы: тег `v*`, см. [docs/release.md](docs/release.md).
+
+Опциональный **web-админ** (FastAPI + Jinja, пользователи / jobs / usage):
 
 ```bash
 pip install -r requirements-web.txt
