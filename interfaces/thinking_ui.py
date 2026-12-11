@@ -7,8 +7,16 @@ import time
 from typing import Any
 
 from telegram.constants import ChatAction, ParseMode
+from telegram.error import RetryAfter
+
+from interfaces.tg_rate_limit import RateLimitSkip, get_tg_write_gate
 
 logger = logging.getLogger("bot.thinking")
+
+# Keep status edits sparse — Telegram floods if we animate every ~1s.
+_STATUS_MIN_EDIT_S = 2.8
+_DOTS_INTERVAL_S = 3.5
+_CHAT_ACTION_INTERVAL_S = 5.0
 
 _OVERTIME_NOTICE_TEXT = (
     "Задача объёмная, нужно чуть больше шагов — продолжаю работу и маякну, как закончу…"
@@ -36,6 +44,7 @@ _TOOL_LABELS = {
     "workspace_edit": "Правилю файл",
     "workspace_download": "Скачиваю файл",
     "workspace_send": "Готовлю файл к отправке",
+    "serena_repl": "Правилю код через Serena",
     "list_skills": "Смотрю навыки",
     "load_skill": "Подключаю навык",
     "write_skill": "Сохраняю навык",
@@ -174,6 +183,15 @@ def grok_phrase_for_step(step: dict) -> str:
     if phase == "over_budget":
         return f"Задача оказалась объёмнее — беру дополнительные шаги ({n})"
 
+    if phase == "deliverable_gate":
+        return "Перечитываю ответ и файлы перед отправкой"
+
+    if phase == "hydrate":
+        return "Подтягиваю файлы из прошлого контекста"
+
+    if phase == "tool_json_repair":
+        return "Чиню сборку документа"
+
     if phase == "jev_research":
         return _pick(_JEV_PHRASES, n or int(step.get("round") or 1))
 
@@ -202,6 +220,8 @@ def grok_phrase_for_step(step: dict) -> str:
             return "Подбираю подходящие картинки"
         if t.startswith("browser_"):
             return "Открываю страницу и смотрю содержимое"
+        if t == "serena_repl":
+            return "Правилю код через Serena"
         if t.startswith("workspace_") or t in {"jupyter_exec"} or t.startswith("duckdb_"):
             if t.startswith("duckdb"):
                 return "Считаю цифры"
@@ -259,17 +279,29 @@ class ThinkingAnimator:
         self._plan_done = False
 
     async def _chat_action_loop(self) -> None:
+        gate = get_tg_write_gate()
         while not self._stopped:
             try:
-                await self.bot.send_chat_action(chat_id=self.chat_id, action=ChatAction.TYPING)
+                if not gate.in_cooldown():
+                    await gate.call(
+                        lambda: self.bot.send_chat_action(
+                            chat_id=self.chat_id, action=ChatAction.TYPING
+                        ),
+                        kind="action",
+                    )
+            except RateLimitSkip:
+                pass
             except Exception:
                 pass
-            await asyncio.sleep(4)
+            await asyncio.sleep(_CHAT_ACTION_INTERVAL_S)
 
     async def _dots_loop(self) -> None:
+        gate = get_tg_write_gate()
         while not self._stopped:
-            await asyncio.sleep(1.2)
+            await asyncio.sleep(_DOTS_INTERVAL_S)
             if self._stopped or self._mode == "answer":
+                continue
+            if gate.in_cooldown():
                 continue
             async with self._lock:
                 self._dots_frame = (self._dots_frame + 1) % len(_DOTS_FRAMES)
@@ -342,27 +374,44 @@ class ThinkingAnimator:
     async def _publish_plan(self) -> None:
         if not self._plan_steps:
             return
+        gate = get_tg_write_gate()
         body = self._render_plan(done=self._plan_done)
         if self._plan_message_id is None:
             try:
-                msg = await self.bot.send_message(
-                    chat_id=self.chat_id,
-                    text=body,
-                    parse_mode=ParseMode.HTML,
-                    disable_web_page_preview=True,
+                msg = await gate.call(
+                    lambda: self.bot.send_message(
+                        chat_id=self.chat_id,
+                        text=body,
+                        parse_mode=ParseMode.HTML,
+                        disable_web_page_preview=True,
+                    ),
+                    kind="status",
                 )
                 self._plan_message_id = msg.message_id
+            except (RateLimitSkip, RetryAfter):
+                return
             except Exception:
                 logger.debug("plan message send failed", exc_info=True)
             return
         try:
-            await self.bot.edit_message_text(
-                chat_id=self.chat_id,
-                message_id=self._plan_message_id,
-                text=body,
-                parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
-            )
+            plan_id = self._plan_message_id
+            chat_id = self.chat_id
+            bot = self.bot
+
+            async def _do_plan_edit():
+                return await bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=plan_id,
+                    text=body,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+
+            await gate.submit_status(chat_id, _do_plan_edit)
+        except RateLimitSkip:
+            return
+        except RetryAfter:
+            return
         except Exception as exc:
             err = str(exc).lower()
             if "not modified" in err:
@@ -419,28 +468,46 @@ class ThinkingAnimator:
     async def _edit_now(self, body: str) -> None:
         if self._stopped or not body.strip():
             return
+        gate = get_tg_write_gate()
+        if gate.in_cooldown() and self._status_message_id is not None:
+            return
         if self._status_message_id is None:
             try:
-                msg = await self.bot.send_message(
+                msg = await gate.call(
+                    lambda: self.bot.send_message(
+                        chat_id=self.chat_id,
+                        text=body,
+                        parse_mode=ParseMode.HTML,
+                        disable_web_page_preview=True,
+                    ),
+                    kind="status",
                     chat_id=self.chat_id,
-                    text=body,
-                    parse_mode=ParseMode.HTML,
-                    disable_web_page_preview=True,
                 )
                 self._status_message_id = msg.message_id
                 self._last_edit_at = time.monotonic()
+            except (RateLimitSkip, RetryAfter):
+                return
             except Exception:
                 logger.debug("thinking status send failed", exc_info=True)
             return
-        try:
-            await self.bot.edit_message_text(
-                chat_id=self.chat_id,
-                message_id=self._status_message_id,
+        # Coalesce: many tool ticks → one latest edit; fair vs other chats.
+        msg_id = self._status_message_id
+        chat_id = self.chat_id
+        bot = self.bot
+
+        async def _do_edit():
+            return await bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=msg_id,
                 text=body,
                 parse_mode=ParseMode.HTML,
                 disable_web_page_preview=True,
             )
-            self._last_edit_at = time.monotonic()
+
+        try:
+            result = await gate.submit_status(chat_id, _do_edit)
+            if result is not None:
+                self._last_edit_at = time.monotonic()
         except Exception as exc:
             err = str(exc).lower()
             if "not modified" in err:
@@ -451,38 +518,31 @@ class ThinkingAnimator:
                 return
             logger.debug("thinking status edit failed", exc_info=True)
 
-    async def _flush_pending(self) -> None:
-        await asyncio.sleep(0.35)
-        async with self._lock:
-            self._flush_task = None
-            body = self._pending_html
-            self._pending_html = None
-            if body and not self._stopped:
-                await self._edit_now(body)
-
     async def _publish(self, *, force: bool = False) -> None:
-        body = self._render()
-        now = time.monotonic()
-        if force or (now - self._last_edit_at) >= 0.35 or self._status_message_id is None:
-            self._pending_html = None
-            if self._flush_task and not self._flush_task.done():
-                self._flush_task.cancel()
-                self._flush_task = None
-            await self._edit_now(body)
+        if get_tg_write_gate().in_cooldown() and self._status_message_id is not None and not force:
             return
-        self._pending_html = body
-        if self._flush_task is None or self._flush_task.done():
-            self._flush_task = asyncio.create_task(self._flush_pending())
+        body = self._render()
+        # Local debounce removed — gate coalesce+fair queue is the single throttle.
+        if self._flush_task and not self._flush_task.done():
+            self._flush_task.cancel()
+            self._flush_task = None
+        self._pending_html = None
+        await self._edit_now(body)
 
     async def send_overtime_notice(self) -> None:
         if self._stopped or self._overtime_notice_id is not None:
             return
         try:
-            msg = await self.bot.send_message(
-                chat_id=self.chat_id,
-                text=_OVERTIME_NOTICE_TEXT,
+            msg = await get_tg_write_gate().call(
+                lambda: self.bot.send_message(
+                    chat_id=self.chat_id,
+                    text=_OVERTIME_NOTICE_TEXT,
+                ),
+                kind="status",
             )
             self._overtime_notice_id = msg.message_id
+        except (RateLimitSkip, RetryAfter):
+            return
         except Exception:
             logger.debug("overtime notice send failed", exc_info=True)
 

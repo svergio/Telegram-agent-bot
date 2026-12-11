@@ -130,18 +130,60 @@ def build_analytics(
     top_referrers = []
     vip = 0
     free = 0
+    max_tier = 0
     sums = {"images": 0, "smart_chat": 0, "max_chat": 0, "reminders": 0}
+    balance_sum = 0
+    partner_balance_sum = 0.0
+    funnel = {"invited": 0, "trial": 0, "paid": 0}
     per_user_images = []
+    try:
+        from domain import user_profile as up_mod
+    except Exception:
+        up_mod = None
     for u in users:
         uid = u.get("user_id")
         refs = u.get("referrals") if isinstance(u.get("referrals"), list) else []
         ref_count = int(u.get("referral_count") or len(refs) or 0)
         referred_by = u.get("referred_by")
         is_vip = bool(u.get("is_vip"))
-        if is_vip:
-            vip += 1
+        tariff = "Free"
+        partner_bal = 0.0
+        balance_rub = int(u.get("balance_rub") or 0) if isinstance(u.get("balance_rub"), (int, float)) else 0
+        if up_mod is not None:
+            try:
+                prof = up_mod.get_profile_store().get(int(uid)) or {}
+                if not prof:
+                    raise KeyError("no profile")
+                mult = up_mod.subscription_mult(prof)
+                from config import paywall_max_mult, paywall_vip_mult
+
+                if mult >= paywall_max_mult():
+                    tariff = "MAX"
+                    max_tier += 1
+                elif mult >= paywall_vip_mult() or is_vip:
+                    tariff = "VIP"
+                    vip += 1
+                else:
+                    free += 1
+                balance_rub = int(prof.get("balance_rub") or 0)
+                stats = up_mod.partner_funnel_stats(prof)
+                partner_bal = float(stats.get("partner_balance") or 0)
+                funnel["invited"] += int(stats.get("invited") or 0)
+                funnel["trial"] += int(stats.get("trial") or 0)
+                funnel["paid"] += int(stats.get("paid") or 0)
+            except Exception:
+                free += 1 if not is_vip else 0
+                if is_vip:
+                    vip += 1
+                    tariff = "VIP"
         else:
-            free += 1
+            if is_vip:
+                vip += 1
+                tariff = "VIP"
+            else:
+                free += 1
+        balance_sum += balance_rub
+        partner_balance_sum += partner_bal
         usage = u.get("daily_usage") if isinstance(u.get("daily_usage"), dict) else {}
         images = int(usage.get("images") or 0)
         smart = int(usage.get("smart_chat") or 0)
@@ -155,7 +197,10 @@ def build_analytics(
             {
                 "user_id": uid,
                 "username": u.get("username") or "",
-                "is_vip": is_vip,
+                "is_vip": is_vip or tariff == "VIP",
+                "tariff": tariff,
+                "balance_rub": balance_rub,
+                "partner_balance_rub": partner_bal,
                 "referral_count": ref_count,
                 "referred_by": referred_by,
             }
@@ -168,6 +213,7 @@ def build_analytics(
                     "user_id": uid,
                     "username": u.get("username") or "",
                     "referral_count": ref_count,
+                    "partner_balance_rub": partner_bal,
                 }
             )
         per_user_images.append(
@@ -176,6 +222,7 @@ def build_analytics(
                 "username": u.get("username") or "",
                 "images": images,
                 "is_vip": is_vip,
+                "tariff": tariff,
             }
         )
 
@@ -204,9 +251,13 @@ def build_analytics(
             "edges": edges,
             "top_referrers": top_referrers[:15],
             "edge_count": len(edges),
+            "funnel": funnel,
+            "balance_sum_rub": balance_sum,
+            "partner_balance_sum_rub": round(partner_balance_sum, 2),
         },
         "quotas": {
             "vip": vip,
+            "max": max_tier,
             "free": free,
             "sums": sums,
             "averages": averages,

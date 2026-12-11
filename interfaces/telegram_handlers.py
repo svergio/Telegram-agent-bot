@@ -25,6 +25,7 @@ from application.mode_orchestrator import (
 )
 from domain import auth
 from domain.user_profile import (
+    _max_active,
     accept_tos,
     apply_referral,
     check_quota,
@@ -32,18 +33,27 @@ from domain.user_profile import (
     ensure_ref_link_created,
     format_limits_compact,
     format_quota_badge,
+    format_quota_layers_line,
+    free_5h_reset_available,
     get_or_create_profile,
     has_accepted_tos,
+    mark_referral_trial,
+    partner_funnel_stats,
     quota_exhausted_message,
     redeem_code,
     referral_link,
     remaining_quotas,
+    reset_window_5h,
     tariff_label,
     toggle_debug_tools,
 )
+from domain import shop as shop_mod
+from domain import upsell as upsell_mod
 from config import (
     chat_model,
     legal_contact,
+    partner_rate_percent,
+    partner_withdraw_min_rub,
     payment_url,
     paywall_enabled,
     paywall_ref_bonus_images,
@@ -87,9 +97,17 @@ from interfaces.keyboards import (
     CB_DIALOG_STOP,
     CB_NOTE_CANCEL,
     CB_NOTE_CONFIRM,
+    CB_PARTNER_ACCRUALS,
+    CB_PARTNER_PAYOUTS,
+    CB_PARTNER_QR,
+    CB_PARTNER_REQ,
+    CB_PARTNER_WITHDRAW,
+    CB_PARTNER_WITHDRAW_BAL,
     CB_PROFILE_BACK,
+    CB_PROFILE_BALANCE,
     CB_PROFILE_CTX,
     CB_PROFILE_DEBUG,
+    CB_PROFILE_GIFT,
     CB_PROFILE_KEY,
     CB_PROFILE_PAY,
     CB_PROFILE_REF,
@@ -97,9 +115,16 @@ from interfaces.keyboards import (
     CB_PROFILE_REFRESH,
     CB_PROFILE_REMS,
     CB_PROFILE_RESET,
+    CB_PROFILE_RESET5H,
+    CB_PROFILE_SHOP,
     CB_PROFILE_TERMS,
+    CB_RESET5H_FREE,
+    CB_RESET5H_PAID,
+    CB_SHOP_BUY,
+    CB_TOPUP,
     CB_TOS_ACCEPT,
     CB_TOS_READ,
+    CB_UPSELL_SNOOZE,
     CB_REM_ACCEPT,
     CB_REM_CANCEL,
     CB_REM_LIST_CANCEL,
@@ -113,10 +138,13 @@ from interfaces.keyboards import (
     CB_COT_CONTINUE,
     CB_VOICE_OK,
     CB_VOICE_REWRITE,
+    balance_inline_keyboard,
     clarify_questions_keyboard,
     cot_continue_keyboard,
     contexts_inline_keyboard,
     dialog_reply_keyboard,
+    exhausted_inline_keyboard,
+    gift_inline_keyboard,
     is_chat_max_button,
     is_chat_normal_button,
     is_deep_research_button,
@@ -133,13 +161,17 @@ from interfaces.keyboards import (
     paywall_inline_keyboard,
     profile_inline_keyboard,
     referral_inline_keyboard,
+    reset5h_inline_keyboard,
+    shop_inline_keyboard,
     tos_consent_keyboard,
+    upsell_inline_keyboard,
     reminder_confirm_keyboard,
     reminders_list_keyboard,
     reminders_reply_keyboard,
     voice_confirm_keyboard,
 )
 from interfaces.message_batcher import MessageBatcher
+from infrastructure.turn_recovery import clear_pending, take_all_for_recovery, upsert_pending
 from interfaces.tg_format import is_reply_not_found, send_formatted_chunks
 from interfaces.thinking_ui import ThinkingAnimator
 from interfaces.turn_broker import TurnBroker
@@ -169,23 +201,48 @@ async def _safe_send_message(
     reply_to_message_id: int | None = None,
     **kwargs: Any,
 ) -> Any:
-    try:
-        return await bot.send_message(
-            chat_id=chat_id,
-            text=text,
-            reply_to_message_id=reply_to_message_id,
-            **kwargs,
-        )
-    except BadRequest as exc:
-        if reply_to_message_id is not None and is_reply_not_found(exc):
-            logger.info("reply target missing chat_id=%s; retry without reply_to", chat_id)
-            return await bot.send_message(
-                chat_id=chat_id,
-                text=text,
-                reply_to_message_id=None,
-                **kwargs,
+    from telegram.error import NetworkError, RetryAfter, TimedOut
+
+    from interfaces.tg_rate_limit import get_tg_write_gate
+
+    gate = get_tg_write_gate()
+    last_exc: BaseException | None = None
+    for attempt in range(1, 4):
+        try:
+            return await gate.call(
+                lambda: bot.send_message(
+                    chat_id=chat_id,
+                    text=text,
+                    reply_to_message_id=reply_to_message_id,
+                    **kwargs,
+                ),
+                kind="deliver",
             )
-        raise
+        except BadRequest as exc:
+            # BadRequest subclasses NetworkError — handle before transient retries.
+            if reply_to_message_id is not None and is_reply_not_found(exc):
+                logger.info("reply target missing chat_id=%s; retry without reply_to", chat_id)
+                return await gate.call(
+                    lambda: bot.send_message(
+                        chat_id=chat_id,
+                        text=text,
+                        reply_to_message_id=None,
+                        **kwargs,
+                    ),
+                    kind="deliver",
+                )
+            raise
+        except RetryAfter as exc:
+            last_exc = exc
+            delay = float(getattr(exc, "retry_after", 1) or 1)
+            await asyncio.sleep(min(max(delay, 0.5), 120.0))
+        except (TimedOut, NetworkError) as exc:
+            last_exc = exc
+            if attempt >= 3:
+                break
+            await asyncio.sleep(0.6 * attempt)
+    assert last_exc is not None
+    raise last_exc
 
 
 def _friendly_media_error(exc: BaseException) -> str:
@@ -313,32 +370,39 @@ def _broker(context: ContextTypes.DEFAULT_TYPE) -> TurnBroker:
 
 def _clear_stuck_turn(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Drop stale generating/followup/live locks after crash or user reset."""
+    uid = int(user_id)
     try:
-        _batcher(context).end(int(user_id))
+        _batcher(context).end(uid)
     except Exception:
         pass
+    owns_global = False
+    try:
+        from infrastructure.usage_tracker import read_live
+
+        live = read_live(data_dir=_data_dir(context)) or {}
+        owns_global = int(live.get("user_id") or 0) == uid
+    except Exception:
+        owns_global = False
     try:
         from infrastructure.redis_client import get_redis
 
         r = get_redis()
         if r is not None:
-            uid = int(user_id)
-            r.delete(
-                f"bot:gen:{uid}",
-                f"bot:followup:{uid}",
-                "bot:turn:active",
-                "bot:live",
-            )
+            keys = [f"bot:gen:{uid}", f"bot:followup:{uid}"]
+            if owns_global:
+                keys.extend(["bot:turn:active", "bot:live"])
+            r.delete(*keys)
     except Exception:
         pass
-    try:
-        from infrastructure.usage_tracker import live_path
+    if owns_global:
+        try:
+            from infrastructure.usage_tracker import live_path
 
-        path = live_path(_data_dir(context))
-        if path.is_file():
-            path.unlink()
-    except Exception:
-        pass
+            path = live_path(_data_dir(context))
+            if path.is_file():
+                path.unlink()
+        except Exception:
+            pass
 
 
 def _data_dir(context: ContextTypes.DEFAULT_TYPE) -> Path | None:
@@ -492,6 +556,20 @@ def _quota_line(profile: dict[str, Any], kind: str, *, unit: str = "доступ
     return f"{left} из {limit} {unit}"
 
 
+def _sub_until_line(profile: dict[str, Any]) -> str | None:
+    raw = profile.get("max_until") or profile.get("vip_until")
+    if not raw:
+        return None
+    text = str(raw)
+    try:
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        dt = datetime.fromisoformat(text)
+        return dt.strftime("%d.%m.%Y %H:%M")
+    except ValueError:
+        return str(raw)[:19]
+
+
 def _active_reminders_count(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> int:
     config = context.bot_data.get("config")
     backend = config.get_reminder_backend() if config else None
@@ -518,6 +596,22 @@ def _build_profile_card(
     s_chat = session_stats(user_id, CONTEXT_MODE_4, data_dir=data_dir)
     s_max = session_stats(user_id, CONTEXT_MODE_4_MAX, data_dir=data_dir)
     s_obs = session_stats(user_id, CONTEXT_MODE_OBSIDIAN, data_dir=data_dir)
+    balance = int(prof.get("balance_rub") or 0)
+    until = _sub_until_line(prof)
+    tariff_rows = [
+        ("План", plan),
+        ("Баланс", f"{balance} ₽"),
+    ]
+    if until:
+        tariff_rows.append(("До", until))
+    tariff_rows.extend(
+        [
+            ("Умный чат", format_quota_layers_line(prof, "smart_chat")),
+            ("Режим MAX", format_quota_layers_line(prof, "max_chat")),
+            ("Арт / ИИ", format_quota_layers_line(prof, "images")),
+            ("Таймеры", _quota_line(prof, "reminders", unit="активных")),
+        ]
+    )
     text = "\n".join(
         [
             f"<b>{_html_escape(brand.upper())} — ЛИЧНЫЙ КАБИНЕТ</b>",
@@ -528,20 +622,13 @@ def _build_profile_card(
                 [
                     ("Имя", name),
                     ("ID", str(user_id)),
+                    ("Баланс", f"{balance} ₽"),
                     ("Статус", "Активен"),
                 ]
             ),
             "",
-            "<b>Тариф</b>",
-            _pre_tree(
-                [
-                    ("План", plan),
-                    ("Умный чат", _quota_line(prof, "smart_chat")),
-                    ("Режим MAX", _quota_line(prof, "max_chat")),
-                    ("Арт / ИИ", _quota_line(prof, "images", unit="генераций")),
-                    ("Таймеры", _quota_line(prof, "reminders", unit="активных")),
-                ]
-            ),
+            "<b>Тариф и лимиты (5ч · День · Месяц)</b>",
+            _pre_tree(tariff_rows),
             "",
             "<b>Память диалогов</b>",
             _pre_tree(
@@ -555,7 +642,11 @@ def _build_profile_card(
             f"<i>Управляйте подпиской и инструментами кнопками ниже · напоминаний: {rem_count}</i>",
         ]
     )
-    show_debug = bool(prof.get("obsidian_unlocked") or prof.get("is_vip"))
+    show_debug = bool(
+        prof.get("obsidian_unlocked")
+        or prof.get("is_vip")
+        or _max_active(prof)
+    )
     markup = profile_inline_keyboard(
         show_debug=show_debug,
         debug_on=bool(prof.get("debug_tools_enabled")),
@@ -564,6 +655,7 @@ def _build_profile_card(
         limits_compact=format_limits_compact(prof),
         is_vip=bool(prof.get("is_vip")) or not paywall_enabled(),
         show_paywall=paywall_enabled(),
+        balance_rub=balance,
     )
     return text, markup
 
@@ -578,8 +670,8 @@ def _tos_summary_html() -> str:
         f"<b>{brand} — условия (v{ver})</b>",
         "<i>Публичная оферта и политика ПДн. Ответы ИИ справочные, не профконсультация. MAX — 18+.</i>",
         "",
-        "• дневные квоты Free / безлимит VIP",
-        "• партнёрский буст к лимитам (не денежный)",
+        "• квоты Free×1 / VIP×5 / MAX×20 (5ч + день + месяц)",
+        "• партнёрка: разовый токен-буст + 50% с пополнений",
         "• запрет противоправного использования",
         "• обработка user_id, сообщений, медиа, квот",
         "",
@@ -656,69 +748,138 @@ def _build_paywall_screen(user_id: int) -> tuple[str, Any]:
     brand = product_name()
     prof = get_or_create_profile(user_id)
     plan = tariff_label(prof)
+    bal = int(prof.get("balance_rub") or 0)
     text = "\n".join(
         [
-            f"<b>{_html_escape(brand.upper())} — ПОДПИСКА</b>",
-            f"<i>Текущий план: {_html_escape(plan)}. Откройте полный доступ без дневных лимитов.</i>",
+            f"<b>{_html_escape(brand.upper())} — ТАРИФЫ</b>",
+            f"<i>Текущий план: {_html_escape(plan)}. Баланс: {bal} ₽ (демо-оплата).</i>",
             "",
-            "<b>Что даёт Adamat PRO / VIP</b>",
+            "<b>Подписки</b>",
             _pre_tree(
                 [
-                    ("Чат", "Безлимит + глубокий поиск"),
-                    ("MAX", "Без фильтров · арт · код"),
-                    ("Разведка", "Поиск по открытым источникам в MAX"),
-                    ("Заметки", "Поиск и черновики без возни"),
+                    ("VIP ×5", "30 дней · умный/MAX/арт ×5"),
+                    ("MAX ×20", "30 дней · все лимиты ×20"),
                 ]
             ),
             "",
-            "<i>Оформите подписку или активируйте промокод / лицензию. Лимиты Free можно поднять через партнёрку.</i>",
+            "<i>Покупка списывает баланс бота. Пополните баланс в Профиле или активируйте промокод.</i>",
         ]
     )
     return text, paywall_inline_keyboard(payment_url=payment_url())
 
 
+def _build_shop_screen(user_id: int) -> tuple[str, Any]:
+    brand = product_name()
+    prof = get_or_create_profile(user_id)
+    bal = int(prof.get("balance_rub") or 0)
+    text = "\n".join(
+        [
+            f"<b>МАГАЗИН {_html_escape(brand.upper())}</b>",
+            f"<i>Баланс: {bal} ₽ · без реальной оплаты (демо).</i>",
+            "",
+            "Подписки VIP×5 / MAX×20, пакеты к дневному лимиту, поштучные генерации с разными ценами, сброс окна 5ч.",
+        ]
+    )
+    return text, shop_inline_keyboard()
+
+
+def _build_balance_screen(user_id: int) -> tuple[str, Any]:
+    prof = get_or_create_profile(user_id)
+    bal = int(prof.get("balance_rub") or 0)
+    ps = prof.get("partner_state") if isinstance(prof.get("partner_state"), dict) else {}
+    ledger = list(ps.get("shop_ledger") or [])[:5]
+    lines = [
+        f"<b>БАЛАНС</b>",
+        f"<i>Сейчас: {bal} ₽ · пополнение демо (без эквайринга).</i>",
+        "",
+        "<b>Последние операции</b>",
+    ]
+    if not ledger:
+        lines.append("<i>Пока пусто.</i>")
+    else:
+        for row in ledger:
+            if not isinstance(row, dict):
+                continue
+            lines.append(
+                f"• {_html_escape(str(row.get('sku') or ''))}: "
+                f"{row.get('amount')} ₽ · {_html_escape(str(row.get('note') or ''))}"
+            )
+    return "\n".join(lines), balance_inline_keyboard()
+
+
+def _build_gift_screen(user_id: int) -> tuple[str, Any]:
+    prof = get_or_create_profile(user_id)
+    bal = int(prof.get("balance_rub") or 0)
+    text = "\n".join(
+        [
+            "<b>ПОДАРИТЬ ДРУГУ</b>",
+            f"<i>С баланса ({bal} ₽) выпускается одноразовый код GIFT-…</i>",
+            "",
+            "VIP ×5 · 30 дней, MAX ×20 · 30 дней или сертификат 500 ₽.",
+        ]
+    )
+    return text, gift_inline_keyboard()
+
+
+def _build_reset5h_screen(user_id: int) -> tuple[str, Any]:
+    prof = get_or_create_profile(user_id)
+    free_ok = free_5h_reset_available(prof)
+    text = "\n".join(
+        [
+            "<b>СБРОС ЛИМИТА 5 ЧАСОВ</b>",
+            "<i>Обнуляет только окно 5ч. День и месяц не трогаем.</i>",
+            "",
+            f"Бесплатный сброс сегодня: {'доступен' if free_ok else 'уже использован'}.",
+            "Платный сброс — 49 ₽ с баланса.",
+        ]
+    )
+    return text, reset5h_inline_keyboard(free_available=free_ok)
+
+
 def _build_referral_screen(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> tuple[str, Any]:
     brand = product_name()
     prof = get_or_create_profile(user_id)
-    refs = list(prof.get("referrals") or [])
-    n = len(refs)
-    boost_smart = n * paywall_ref_bonus_smart()
-    boost_max = n * paywall_ref_bonus_max()
-    boost_img = n * paywall_ref_bonus_images()
+    stats = partner_funnel_stats(prof)
+    boost = stats["token_boost"]
     link_created = bool(prof.get("ref_link_created"))
     ref = referral_link(user_id, _bot_username(context)) if link_created else ""
+    method = stats.get("payout_method") or "не задан"
+    details = stats.get("payout_details") or "не указаны"
+    rate = partner_rate_percent()
     blocks = [
         f"<b>ПАРТНЁРСКАЯ ПРОГРАММА {_html_escape(brand.upper())}</b>",
-        "<i>Приглашайте друзей и коллег — получайте постоянный ежедневный буст к лимитам за каждого активного пользователя.</i>",
+        "<blockquote>Приглашайте друзей по своей ссылке: получайте разовый буст токенов за старт и "
+        f"{rate}% в рублях с каждого пополнения. Выводите заработанное удобным способом.</blockquote>",
         "",
-        "<b>Бонус за каждого друга</b>",
+        "<b>Статистика</b>",
         _pre_tree(
             [
-                ("Умный чат", f"+{paywall_ref_bonus_smart()} запроса / день"),
-                ("Режим MAX", f"+{paywall_ref_bonus_max()} запрос / день"),
-                ("Генерации", f"+{paywall_ref_bonus_images()} арта / день"),
+                ("Приглашено", str(stats["invited"])),
+                ("Пробник", f"{stats['trial']} ({stats['trial_pct']}%)"),
+                ("Оплата", f"{stats['paid']} ({stats['paid_pct']}%)"),
+                ("Токен-буст", f"+{boost['smart']} / +{boost['max']} / +{boost['images']} (разово)"),
+                ("Баланс", f"{float(stats['partner_balance']):.2f} ₽"),
+                ("Способ", str(method)),
+                ("Реквизиты", str(details)),
             ]
         ),
         "",
-        "<b>Ваша статистика</b>",
-        _pre_tree(
-            [
-                ("Приглашено", f"{n} чел."),
-                ("Ваш буст", f"+{boost_smart} / +{boost_max} / +{boost_img} в сутки"),
-            ]
-        ),
+        f"<b>Ставка {rate}%</b>",
+        f"<blockquote>Пример: платёж 540 ₽ → бонус {540 * rate / 100:.1f} ₽</blockquote>",
+        f"<i>Вывод доступен от {partner_withdraw_min_rub()} ₽</i>",
     ]
     if link_created and ref:
-        blocks.extend(
-            [
-                "",
-                "<b>Ваша ссылка</b>",
-                f"<code>{_html_escape(ref)}</code>",
-            ]
-        )
+        blocks.insert(2, "")
+        blocks.insert(3, "<b>Ваша ссылка</b>")
+        blocks.insert(4, f"<code>{_html_escape(ref)}</code>")
     else:
-        blocks.extend(["", "<i>Сгенерируйте персональную ссылку кнопкой ниже.</i>"])
-    return "\n".join(blocks), referral_inline_keyboard(ref_link=ref, link_created=link_created)
+        blocks.append("")
+        blocks.append("<i>Сгенерируйте персональную ссылку кнопкой ниже.</i>")
+    return "\n".join(blocks), referral_inline_keyboard(
+        ref_link=ref,
+        link_created=link_created,
+        payout_method=str(method),
+    )
 
 
 def _build_contexts_screen(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> tuple[str, Any]:
@@ -860,6 +1021,80 @@ async def _send_referral_screen(
     await _edit_or_send_html(update, context, text, markup, edit_message=edit_message)
 
 
+async def _send_shop_screen(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    edit_message=None,
+) -> None:
+    user = update.effective_user
+    if not user:
+        return
+    text, markup = _build_shop_screen(user.id)
+    await _edit_or_send_html(update, context, text, markup, edit_message=edit_message)
+
+
+async def _send_balance_screen(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    edit_message=None,
+) -> None:
+    user = update.effective_user
+    if not user:
+        return
+    text, markup = _build_balance_screen(user.id)
+    await _edit_or_send_html(update, context, text, markup, edit_message=edit_message)
+
+
+async def _send_gift_screen(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    edit_message=None,
+) -> None:
+    user = update.effective_user
+    if not user:
+        return
+    text, markup = _build_gift_screen(user.id)
+    await _edit_or_send_html(update, context, text, markup, edit_message=edit_message)
+
+
+async def _send_reset5h_screen(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    edit_message=None,
+) -> None:
+    user = update.effective_user
+    if not user:
+        return
+    text, markup = _build_reset5h_screen(user.id)
+    await _edit_or_send_html(update, context, text, markup, edit_message=edit_message)
+
+
+async def _send_partner_qr(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    user = update.effective_user
+    chat = update.effective_chat
+    if not user or not chat:
+        return
+    ensure_ref_link_created(user.id)
+    link = referral_link(user.id, _bot_username(context))
+    png = shop_mod.build_referral_qr_png(link)
+    if not png:
+        await context.bot.send_message(chat_id=chat.id, text=f"QR недоступен. Ссылка:\n{link}")
+        return
+    await context.bot.send_photo(
+        chat_id=chat.id,
+        photo=io.BytesIO(png),
+        caption=f"Партнёрская ссылка\n<code>{_html_escape(link)}</code>",
+        parse_mode=ParseMode.HTML,
+    )
+
+
 async def _send_contexts_screen(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -932,7 +1167,7 @@ async def _job_check_reminders(context: ContextTypes.DEFAULT_TYPE) -> None:
     backend = config.get_reminder_backend()
     if isinstance(backend, Path) and (not backend.is_dir()):
         return
-    now = datetime.now()
+    now = datetime.now(reminder_use_case.MOSCOW).replace(tzinfo=None)
     for rem in reminder_repo.list_reminders(backend):
         if rem.get("stopped"):
             continue
@@ -946,7 +1181,8 @@ async def _job_check_reminders(context: ContextTypes.DEFAULT_TYPE) -> None:
         if not stage or stage in sent:
             continue
         try:
-            text, reasoning = reminder_use_case.generate_notification_message(
+            text, reasoning = await asyncio.to_thread(
+                reminder_use_case.generate_notification_message,
                 rem,
                 stage,
                 now,
@@ -1268,10 +1504,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 bonus = (
                     f"+{paywall_ref_bonus_smart()} умный / "
                     f"+{paywall_ref_bonus_max()} MAX / "
-                    f"+{paywall_ref_bonus_images()} арт в сутки"
+                    f"+{paywall_ref_bonus_images()} арт (разово после 1-го запроса)"
                 )
                 prefix = (
-                    f"Партнёрская ссылка принята. Пригласившему начислен буст: {bonus}.\n\n"
+                    f"Партнёрская ссылка принята. После первого запроса пригласившему "
+                    f"начислится разовый буст: {bonus}. Также 50% с ваших пополнений.\n\n"
                     + prefix
                 )
                 try:
@@ -1279,7 +1516,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                         chat_id=referrer_id,
                         text=(
                             f"По вашей партнёрской ссылке {product_name()} присоединился новый пользователь.\n"
-                            f"Ежедневный буст обновлён: {bonus}."
+                            f"После его первого запроса — разовый токен-буст: {bonus}. "
+                            f"Далее 50% с пополнений."
                         ),
                     )
                 except Exception:
@@ -1375,43 +1613,103 @@ async def _handle_correction_text(update: Update, context: ContextTypes.DEFAULT_
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 
 
-async def _resolve_media_paths(paths: list[str]) -> list[Path | dict]:
+def _path_inside(root: Path, candidate: Path) -> bool:
+    try:
+        candidate.resolve().relative_to(root.resolve())
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+def _allowed_media_roots(user_id: int) -> list[Path]:
+    roots: list[Path] = []
+    try:
+        from infrastructure.tools_workspace import workspace_root
+
+        roots.append(workspace_root(user_id))
+    except Exception:
+        pass
+    try:
+        from config import media_dir
+
+        roots.append(media_dir())
+    except Exception:
+        pass
+    try:
+        from infrastructure.tools_external import _MEDIA_TEMP_DIR
+
+        roots.append(_MEDIA_TEMP_DIR)
+    except Exception:
+        pass
+    return roots
+
+
+async def _resolve_media_paths(
+    paths: list[str],
+    *,
+    user_id: int = 0,
+    ui_mode: int = 0,
+) -> list[Path | dict]:
     """Return local Path objects and/or pg media dicts {filename, data, mime}."""
     out: list[Path | dict] = []
+    uid = int(user_id or 0)
+    allowed_roots = _allowed_media_roots(uid) if uid > 0 else []
     for raw in paths:
         item = (raw or "").strip()
         if not item:
             continue
         if item.startswith("pg://media/"):
+            if uid <= 0:
+                continue
             try:
                 from infrastructure.postgres_db import load_media_blob
 
-                blob = load_media_blob(item, is_admin=True)
-                if blob:
+                blob = load_media_blob(item, user_id=uid, is_admin=False)
+                if blob and int(blob.get("user_id") or 0) == uid:
                     out.append(blob)
             except Exception:
                 logger.exception("load pg media failed %s", item)
             continue
-        p = Path(item)
-        if p.is_file():
-            out.append(p)
-            continue
-        if not p.is_absolute():
+        try:
+            p = Path(item)
+            if p.is_symlink():
+                continue
+            if p.is_file() and any(_path_inside(root, p) for root in allowed_roots):
+                out.append(p.resolve())
+                continue
+        except OSError:
+            pass
+        if int(ui_mode) == 2 and not Path(item).is_absolute():
             try:
-                from infrastructure.second_brain_connector import get_connector
+                from infrastructure.second_brain_connector import (
+                    get_connector,
+                    is_protected_vault_rel,
+                )
 
-                vault = get_connector().vault
-                candidate = (vault / item).resolve()
-                if candidate.is_file():
+                rel = item.replace("\\", "/").lstrip("/")
+                if ".." in Path(rel).parts or is_protected_vault_rel(rel):
+                    continue
+                vault = get_connector().vault.resolve()
+                candidate = (vault / rel).resolve()
+                if candidate.is_symlink():
+                    continue
+                if candidate.is_file() and _path_inside(vault, candidate):
                     out.append(candidate)
             except Exception:
                 pass
     return out
 
 
-async def _send_media(chat_id: int, context: ContextTypes.DEFAULT_TYPE, paths: list[str]) -> int:
+async def _send_media(
+    chat_id: int,
+    context: ContextTypes.DEFAULT_TYPE,
+    paths: list[str],
+    *,
+    user_id: int = 0,
+    ui_mode: int = 0,
+) -> int:
     """Send media; returns number of items successfully handed to Telegram."""
-    resolved = await _resolve_media_paths(paths)
+    resolved = await _resolve_media_paths(paths, user_id=user_id, ui_mode=ui_mode)
     logger.info(
         "send_media count=%s resolved=%s raw=%s",
         len(resolved),
@@ -1468,19 +1766,32 @@ async def _send_media(chat_id: int, context: ContextTypes.DEFAULT_TYPE, paths: l
 
 
 def _format_clarify_message(payload: dict) -> str:
+    from interfaces.keyboards import clarify_active_question
+
     summary = str(payload.get("summary") or "Нужны уточнения").strip()
+    questions = list(payload.get("questions") or [])
+    answers = dict(payload.get("answers") or {})
+    active = clarify_active_question(questions, answers)
+    total = len(questions)
+    done = sum(1 for q in questions if str(answers.get(str(q.get("id") or "")) or "").strip())
     lines = [f"Уточню перед работой:\n{summary}", ""]
-    for q in payload.get("questions") or []:
-        qid = str(q.get("id") or "")
-        text = str(q.get("text") or "").strip()
-        if not text:
-            continue
-        lines.append(f"• {text}")
-        answered = (payload.get("answers") or {}).get(qid)
-        if answered:
-            lines.append(f"  → {answered}")
-    lines.append("")
-    lines.append("Выбери вариант кнопкой, «Своё…» или «Погнали».")
+    if done:
+        lines.append(f"Отвечено {done}/{total}:")
+        for q in questions:
+            qid = str(q.get("id") or "")
+            text = str(q.get("text") or "").strip()
+            ans = answers.get(qid)
+            if ans and text:
+                lines.append(f"✓ {text} → {ans}")
+        lines.append("")
+    if active:
+        step = done + 1
+        lines.append(f"Вопрос {step}/{total}:")
+        lines.append(str(active.get("text") or "").strip())
+        lines.append("")
+        lines.append("Выбери вариант или «Своё…».")
+    else:
+        lines.append("Все ответы собраны — жми «Погнали» или «Пропустить».")
     return "\n".join(lines).strip()
 
 
@@ -1490,11 +1801,26 @@ def _merge_clarify_into_task(task: str, answers: dict, *, skipped: bool = False)
         return (
             f"{base}\n\n"
             "[clarify] Пользователь пропустил уточнения — работай с тем что есть, "
-            "явные допущения коротко озвучь в ответе."
+            "явные допущения коротко озвучь в ответе. Запрещено снова вызывать clarify_ask_."
         )
     lines = [f"- {k}: {v}" for k, v in (answers or {}).items() if str(v).strip()]
     block = "\n".join(lines) if lines else "(ответов нет)"
-    return f"{base}\n\n[clarify] Уточнения пользователя:\n{block}"
+    return (
+        f"{base}\n\n[clarify] Уточнения пользователя:\n{block}\n"
+        "Продолжай работу с этими ответами. Запрещено снова вызывать clarify_ask_."
+    )
+
+
+def _clarify_all_answered(pending: dict) -> bool:
+    questions = list(pending.get("questions") or [])
+    answers = dict(pending.get("answers") or {})
+    if not questions:
+        return False
+    for q in questions:
+        qid = str(q.get("id") or "")
+        if not qid or not str(answers.get(qid) or "").strip():
+            return False
+    return True
 
 
 async def _deliver_clarify_pause(
@@ -1512,14 +1838,15 @@ async def _deliver_clarify_pause(
         return
     questions = list(payload.get("questions") or [])
     ud = context.user_data
+    answers = dict(payload.get("answers") or {})
     ud["pending_clarify"] = {
         "task": task,
         "summary": payload.get("summary") or "",
         "questions": questions,
-        "answers": dict(payload.get("answers") or {}),
+        "answers": answers,
         "chat_max": get_chat_max(ud),
         "ui_mode": ui_mode,
-        "round": int((ud.get("pending_clarify") or {}).get("round") or 1),
+        "round": int(ud.get("clarify_depth") or 1),
     }
     ud.pop("state", None)
     text = _format_clarify_message(ud["pending_clarify"])
@@ -1529,7 +1856,7 @@ async def _deliver_clarify_pause(
         chat.id,
         text,
         reply_to_message_id=reply_to_message_id,
-        reply_markup=clarify_questions_keyboard(questions),
+        reply_markup=clarify_questions_keyboard(questions, answers=answers),
     )
     if reply_kb:
         await context.bot.send_message(
@@ -1549,6 +1876,8 @@ async def _resume_after_clarify(
     pending = ud.pop("pending_clarify", None) or {}
     ud.pop("state", None)
     ud.pop("clarify_qid", None)
+    # One clarify round per user task — resume must not re-enter clarify_ask_.
+    ud["clarify_block"] = True
     task = str(pending.get("task") or "").strip()
     if not task:
         await update.effective_message.reply_text("Нечего продолжать — пришли новый запрос.")
@@ -1558,38 +1887,58 @@ async def _resume_after_clarify(
     set_ui_mode(ud, ui_mode)
     if pending.get("chat_max") is not None:
         set_chat_max(ud, bool(pending.get("chat_max")))
-    round_n = int(pending.get("round") or 1)
-    try:
-        from infrastructure.jev_gates import jev_verify_clarification
-
-        gate = jev_verify_clarification(task, answers)
-    except Exception:
-        gate = {"verdict": "sufficient"}
-    if (
-        not skipped
-        and gate.get("verdict") == "still_unclear"
-        and round_n < 2
-        and answers
-    ):
-        ud["pending_clarify"] = {
-            **pending,
-            "round": round_n + 1,
-            "summary": "Ещё чуть-чуть уточним",
-        }
-        # Re-ask via a short agent turn would be heavy; nudge resume with note instead.
-        task = (
-            f"{task}\n\n"
-            "[clarify] Jev: всё ещё неясно после ответов. "
-            "Если критично — один clarify_ask_, иначе работай с допущениями."
-        )
     merged = _merge_clarify_into_task(task, answers, skipped=skipped)
+    # Don't reply_to the bot's own clarify card — looks like self-reply in Telegram.
     await _run_user_task(
         update,
         context,
         merged,
         source="clarify_resume",
-        reply_to_message_id=update.effective_message.message_id if update.effective_message else None,
+        reply_to_message_id=None,
     )
+
+
+async def _record_clarify_answer(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    qid: str,
+    answer: str,
+    edit_message: Any | None = None,
+) -> None:
+    ud = context.user_data
+    pending = ud.get("pending_clarify") or {}
+    if not pending or not qid:
+        return
+    answers = dict(pending.get("answers") or {})
+    answers[qid] = str(answer)[:500]
+    pending["answers"] = answers
+    ud["pending_clarify"] = pending
+    questions = list(pending.get("questions") or [])
+    if _clarify_all_answered(pending):
+        if edit_message is not None:
+            try:
+                await edit_message.edit_text(
+                    _format_clarify_message(pending),
+                    reply_markup=None,
+                )
+            except Exception:
+                pass
+        msg = update.effective_message
+        if msg is not None:
+            await msg.reply_text("Принял ответы — продолжаю.")
+        await _resume_after_clarify(update, context, skipped=False)
+        return
+    text = _format_clarify_message(pending)
+    kb = clarify_questions_keyboard(questions, answers=answers)
+    if edit_message is not None:
+        try:
+            await edit_message.edit_text(text, reply_markup=kb)
+            return
+        except Exception:
+            pass
+    if update.effective_message is not None:
+        await update.effective_message.reply_text(text, reply_markup=kb)
 
 
 async def _deliver_cot_continue_pause(
@@ -1693,22 +2042,41 @@ async def _deliver_outcome(
         return
     chat_id = chat.id
     if outcome.paused == "clarify" and outcome.clarify and outcome.clarify.get("questions"):
-        await _deliver_clarify_pause(
-            update,
-            context,
-            ui_mode=ui_mode,
-            task=original_task or (context.user_data.get("last_user_task") or ""),
-            payload=outcome.clarify,
-            reply_to_message_id=reply_to_message_id,
-        )
-        return
+        ud = context.user_data
+        # After user already answered once — never ask again in the same chain.
+        if source == "clarify_resume" or ud.get("clarify_block"):
+            logger.info(
+                "clarify suppressed source=%s block=%s",
+                source,
+                bool(ud.get("clarify_block")),
+            )
+        else:
+            ud["clarify_depth"] = int(ud.get("clarify_depth") or 0) + 1
+            await _deliver_clarify_pause(
+                update,
+                context,
+                ui_mode=ui_mode,
+                task=original_task or (ud.get("last_user_task") or ""),
+                payload=outcome.clarify,
+                reply_to_message_id=reply_to_message_id,
+            )
+            return
     media = list(outcome.media_paths)
     if ui_mode == 2:
         media.extend(outcome.vault_image_paths)
-    if media:
-        await _send_media(chat_id, context, media)
+    media_names = [
+        Path(str(p)).name
+        for p in media
+        if str(p).strip() and not str(p).startswith("pg://")
+    ]
+    # Callback on bot clarify card → never thread-reply to ourselves.
+    if source in {"clarify_resume", "cot_continue"}:
+        reply_to_message_id = None
 
     if outcome.paused == "cot_continue":
+        if media:
+            uid = update.effective_user.id if update.effective_user else 0
+            await _send_media(chat_id, context, media, user_id=uid, ui_mode=ui_mode)
         payload = dict(outcome.cot_continue or {})
         if not payload.get("task"):
             payload["task"] = original_task or (context.user_data.get("last_user_task") or "")
@@ -1722,7 +2090,26 @@ async def _deliver_outcome(
             reply_to_message_id=reply_to_message_id,
         )
         return
-    answer = (outcome.answer or "").strip() or ("Готово." if outcome.ok else "Не удалось обработать запрос.")
+    answer = (outcome.answer or "").strip()
+    lame = {
+        "",
+        "Продолжаю с твоими уточнениями.",
+        "Продолжаю с твоими уточнениями",
+        "Продолжаю по твоим уточнениям.",
+        "Продолжаю по твоим уточнениям",
+        "Готово.",
+    }
+    if answer in lame or not answer:
+        if media_names:
+            files = ", ".join(f"`{n}`" for n in media_names[:3])
+            answer = f"Вот файл — держи: {files}"
+        elif source == "clarify_resume" or context.user_data.get("clarify_block"):
+            answer = "Продолжаю по твоим уточнениям."
+        else:
+            answer = "Готово." if outcome.ok else "Не удалось обработать запрос."
+    elif media_names and not any(n in answer for n in media_names):
+        files = ", ".join(f"`{n}`" for n in media_names[:3])
+        answer = f"{answer.rstrip()}\n\nВот файл — держи: {files}"
 
     user = update.effective_user
     reply_kb = None
@@ -1744,30 +2131,57 @@ async def _deliver_outcome(
     elif user:
         reply_kb = _mode_menu_for(user.id, context)
 
-    if ui_mode == 2 and outcome.draft_id:
-        draft = note_draft_repo.load_draft(outcome.draft_id, _drafts_dir(context))
-        preview = note_draft_repo.build_obsidian_markdown(draft) if draft else answer
-        await send_formatted_chunks(
-            context.bot,
-            chat_id,
-            preview,
-            reply_to_message_id=reply_to_message_id,
-            reply_markup=note_draft_keyboard(outcome.draft_id),
-        )
-        if reply_kb:
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text="Черновик выше — подтверди кнопкой под ним.",
+    user_id = int(user.id) if user else 0
+    data_dir = _data_dir(context)
+    try:
+        # Text first («держи файл»), then attachment — not a silent dump + self-reply.
+        if ui_mode == 2 and outcome.draft_id:
+            draft = note_draft_repo.load_draft(outcome.draft_id, _drafts_dir(context))
+            preview = note_draft_repo.build_obsidian_markdown(draft) if draft else answer
+            await send_formatted_chunks(
+                context.bot,
+                chat_id,
+                preview,
+                reply_to_message_id=reply_to_message_id,
+                reply_markup=note_draft_keyboard(outcome.draft_id),
+            )
+            if reply_kb:
+                await _safe_send_message(
+                    context.bot,
+                    chat_id,
+                    "Черновик выше — подтверди кнопкой под ним.",
+                    reply_markup=reply_kb,
+                )
+        else:
+            await send_formatted_chunks(
+                context.bot,
+                chat_id,
+                answer,
+                reply_to_message_id=reply_to_message_id,
                 reply_markup=reply_kb,
             )
-    else:
-        await send_formatted_chunks(
-            context.bot,
-            chat_id,
-            answer,
-            reply_to_message_id=reply_to_message_id,
-            reply_markup=reply_kb,
-        )
+        if media:
+            uid = user_id
+            await _send_media(chat_id, context, media, user_id=uid, ui_mode=ui_mode)
+        if user_id:
+            clear_pending(chat_id=chat_id, user_id=user_id, data_dir=data_dir)
+    except Exception as exc:
+        logger.exception("deliver answer failed chat_id=%s", chat_id)
+        if user_id:
+            upsert_pending(
+                chat_id=chat_id,
+                user_id=user_id,
+                task=str(original_task or context.user_data.get("last_user_task") or ""),
+                source=source,
+                ui_mode=ui_mode,
+                chat_max=get_chat_max(context.user_data),
+                username=_username_of(update),
+                pending_answer=answer,
+                status="deliver_failed",
+                error=str(exc)[:200],
+                data_dir=data_dir,
+            )
+        raise
 
     config = context.bot_data.get("config")
     backend = config.get_reminder_backend() if config else None
@@ -2057,6 +2471,9 @@ async def _run_user_task(
         return
     if (task or "").strip() and source not in {"clarify_resume", "cot_continue"}:
         ud["last_user_task"] = (task or "").strip()
+        # Fresh user turn — allow one clarify round again.
+        ud.pop("clarify_block", None)
+        ud["clarify_depth"] = 0
 
     allowed, err = auth_use_case.ensure_mode_access(user_id, ui_mode)
     if not allowed:
@@ -2133,12 +2550,16 @@ async def _run_user_task(
             ok_q, err_q = check_quota(user_id, quota_kind)
             if not ok_q:
                 await animator.stop(delete_status=True, keep_log=False)
-                text, markup = _build_paywall_screen(user_id)
+                payload = upsell_mod.exhausted_payload(user_id, quota_kind, err_q or "")
                 lead = err_q or quota_exhausted_message(quota_kind)
+                markup = exhausted_inline_keyboard(
+                    free_reset=bool(payload.get("free_reset")),
+                    layer=str(payload.get("layer") or "day"),
+                )
                 await _safe_send_message(
                     context.bot,
                     chat_id,
-                    f"{lead}\n\n{text}",
+                    lead,
                     reply_markup=markup,
                     parse_mode=ParseMode.HTML,
                     reply_to_message_id=reply_to_message_id,
@@ -2174,6 +2595,18 @@ async def _run_user_task(
                 body = _attach_pending_media_to_text(ud, body)
 
             body = inject_voice_buffer_if_needed(ud, body)
+            data_dir = _data_dir(context)
+            upsert_pending(
+                chat_id=chat_id,
+                user_id=user_id,
+                task=body,
+                source=source,
+                ui_mode=ui_mode,
+                chat_max=get_chat_max(ud),
+                username=_username_of(update),
+                status="running",
+                data_dir=data_dir,
+            )
 
             turn_source = source
             while True:
@@ -2210,6 +2643,23 @@ async def _run_user_task(
                 if not follow:
                     if outcome.ok and quota_kind:
                         consume_quota(user_id, quota_kind)
+                        mark_referral_trial(user_id)
+                        nudge = upsell_mod.low_quota_nudge(user_id, quota_kind)
+                        if not nudge:
+                            nudge = upsell_mod.after_turn_nudge(user_id)
+                        else:
+                            upsell_mod.note_turn(user_id)
+                        if nudge and nudge.get("text"):
+                            try:
+                                await context.bot.send_message(
+                                    chat_id=chat_id,
+                                    text=str(nudge["text"]),
+                                    reply_markup=upsell_inline_keyboard(),
+                                )
+                            except Exception:
+                                pass
+                        else:
+                            upsell_mod.note_turn(user_id)
                     await _deliver_outcome(
                         update,
                         context,
@@ -2229,6 +2679,17 @@ async def _run_user_task(
                 await animator.announce("Учёл новое сообщение, думаю заново…")
                 body = inject_voice_buffer_if_needed(ud, _merge_followup_into_task(body, follow))
                 turn_source = "batch_rethink"
+                upsert_pending(
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    task=body,
+                    source=turn_source,
+                    ui_mode=ui_mode,
+                    chat_max=get_chat_max(ud),
+                    username=_username_of(update),
+                    status="running",
+                    data_dir=data_dir,
+                )
         finally:
             try:
                 from infrastructure import agent_planner
@@ -2242,12 +2703,16 @@ async def _run_user_task(
         if quota_kind:
             ok_q, err_q = check_quota(user_id, quota_kind)
             if not ok_q:
-                text, markup = _build_paywall_screen(user_id)
+                payload = upsell_mod.exhausted_payload(user_id, quota_kind, err_q or "")
+                markup = exhausted_inline_keyboard(
+                    free_reset=bool(payload.get("free_reset")),
+                    layer=str(payload.get("layer") or "day"),
+                )
                 lead = err_q or quota_exhausted_message(quota_kind)
                 await _safe_send_message(
                     context.bot,
                     chat_id,
-                    f"{lead}\n\n{text}",
+                    lead,
                     reply_markup=markup,
                     parse_mode=ParseMode.HTML,
                     reply_to_message_id=reply_to_message_id,
@@ -2298,6 +2763,16 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await _send_profile_card(update, context)
         return
 
+    if ud.get("state") == "waiting_partner_requisites":
+        ud.pop("state", None)
+        parts = [p.strip() for p in text.replace(":", "|").split("|", 1)]
+        method = parts[0] if parts else ""
+        details = parts[1] if len(parts) > 1 else ""
+        ok, msg = shop_mod.set_payout_requisites(user_id, method, details)
+        await update.message.reply_text(msg)
+        await _send_referral_screen(update, context)
+        return
+
     if ud.get("state") == "waiting_clarify_text":
         pending = ud.get("pending_clarify") or {}
         qid = str(ud.pop("clarify_qid", "") or "")
@@ -2306,18 +2781,13 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             ud.pop("pending_clarify", None)
             await update.message.reply_text("Уточнение сброшено — пришли новый запрос.")
             return
-        answers = dict(pending.get("answers") or {})
-        answers[qid] = text[:500]
-        pending["answers"] = answers
-        ud["pending_clarify"] = pending
-        qs = list(pending.get("questions") or [])
-        unanswered = [q for q in qs if str(q.get("id")) not in answers]
-        await update.message.reply_text(
-            _format_clarify_message(pending),
-            reply_markup=clarify_questions_keyboard(qs),
+        await _record_clarify_answer(
+            update,
+            context,
+            qid=qid,
+            answer=text[:500],
+            edit_message=None,
         )
-        if not unanswered:
-            await update.message.reply_text("Все ответы собраны — жми «Погнали» или допиши ещё.")
         return
 
     if is_profile_button(text):
@@ -2862,15 +3332,34 @@ def _maybe_log_voice(update: Update, config, text: str) -> None:
         )
 
 
+async def _answer_cb(q, text: str | None = None) -> None:
+    try:
+        if text:
+            await q.answer(str(text)[:200])
+        else:
+            await q.answer()
+    except Exception:
+        pass
+
+
 async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     q = update.callback_query
-    await q.answer()
     config = context.bot_data["config"]
     ud = context.user_data
     msg_id = q.message.message_id
     by_msg = ud.get("transcription_by_msg") or {}
     repo = context.bot_data["voice_prompt_repo"]
     data = q.data or ""
+    # Answer once up-front except for branches that need a custom toast.
+    _defer_answer = data in {
+        CB_COT_CONTINUE,
+        CB_COT_ABORT,
+        CB_CLARIFY_GO,
+        CB_CLARIFY_SKIP,
+        CB_CLARIFY_CUSTOM,
+    } or data.startswith(CB_CLARIFY_OPT)
+    if not _defer_answer:
+        await _answer_cb(q)
 
     if data == CB_TOS_ACCEPT:
         user = update.effective_user
@@ -2906,14 +3395,21 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if data.startswith(CB_REM_ACCEPT):
         rid = data[len(CB_REM_ACCEPT) :]
+        user = update.effective_user
+        rem = reminder_repo.load_reminder(config.get_reminder_backend(), rid)
+        if not user or not rem or int(rem.get("user_id") or 0) != int(user.id):
+            try:
+                await q.edit_message_text("Напоминание не найдено.", reply_markup=None)
+            except Exception:
+                pass
+            return
         context.bot_data.setdefault("confirmed_reminders", set()).add(rid)
         try:
             await q.edit_message_text(q.message.text + "\n(Принято)", reply_markup=None)
         except Exception:
             pass
         context.bot_data.setdefault("_reminder_msg_text", {}).pop(msg_id, None)
-        rem = reminder_repo.load_reminder(config.get_reminder_backend(), rid)
-        if rem and rem.get("trigger_at"):
+        if rem.get("trigger_at"):
             try:
                 t = datetime.fromisoformat(rem["trigger_at"].replace("Z", ""))
                 if t.tzinfo:
@@ -2926,13 +3422,18 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if data.startswith(CB_REM_CANCEL):
         rid = data[len(CB_REM_CANCEL) :]
-        context.bot_data.setdefault("cancelled_reminders", set()).add(rid)
+        user = update.effective_user
         backend = config.get_reminder_backend()
         rem = reminder_repo.load_reminder(backend, rid)
-        reminder_use_case.cancel_reminder(backend, rid)
-        user = update.effective_user
-        if user:
-            _record_ui_reminder_cancel(user.id, rem, rid, data_dir=_data_dir(context))
+        if not user or not rem or int(rem.get("user_id") or 0) != int(user.id):
+            try:
+                await q.edit_message_text("Напоминание не найдено.", reply_markup=None)
+            except Exception:
+                pass
+            return
+        context.bot_data.setdefault("cancelled_reminders", set()).add(rid)
+        reminder_use_case.cancel_reminder(backend, rid, user_id=user.id)
+        _record_ui_reminder_cancel(user.id, rem, rid, data_dir=_data_dir(context))
         try:
             await q.edit_message_text("Напоминание отменено.", reply_markup=None)
         except Exception:
@@ -2942,12 +3443,14 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if data.startswith(CB_REM_LIST_CANCEL):
         rid = data[len(CB_REM_LIST_CANCEL) :]
+        user = update.effective_user
         backend = config.get_reminder_backend()
         rem = reminder_repo.load_reminder(backend, rid)
-        ok = reminder_use_case.cancel_reminder(backend, rid)
-        user = update.effective_user
-        if user and ok:
-            _record_ui_reminder_cancel(user.id, rem, rid, data_dir=_data_dir(context))
+        ok = False
+        if user and rem and int(rem.get("user_id") or 0) == int(user.id):
+            ok = reminder_use_case.cancel_reminder(backend, rid, user_id=user.id)
+            if ok:
+                _record_ui_reminder_cancel(user.id, rem, rid, data_dir=_data_dir(context))
         if user:
             await _send_reminders_list(
                 bot=context.bot,
@@ -2980,6 +3483,22 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await _send_paywall_screen(update, context, edit_message=q.message)
         return
 
+    if data == CB_PROFILE_SHOP:
+        await _send_shop_screen(update, context, edit_message=q.message)
+        return
+
+    if data == CB_PROFILE_BALANCE:
+        await _send_balance_screen(update, context, edit_message=q.message)
+        return
+
+    if data == CB_PROFILE_GIFT:
+        await _send_gift_screen(update, context, edit_message=q.message)
+        return
+
+    if data == CB_PROFILE_RESET5H:
+        await _send_reset5h_screen(update, context, edit_message=q.message)
+        return
+
     if data == CB_PROFILE_REF:
         await _send_referral_screen(update, context, edit_message=q.message)
         return
@@ -2990,6 +3509,134 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         ensure_ref_link_created(user.id)
         await _send_referral_screen(update, context, edit_message=q.message)
+        return
+
+    if data == CB_PARTNER_QR:
+        await _send_partner_qr(update, context)
+        return
+
+    if data == CB_PARTNER_WITHDRAW:
+        user = update.effective_user
+        if not user:
+            return
+        ok, msg = shop_mod.request_withdraw(user.id, to_bot_balance=False)
+        await q.message.reply_text(msg)
+        if ok:
+            await _send_referral_screen(update, context, edit_message=q.message)
+        return
+
+    if data == CB_PARTNER_WITHDRAW_BAL:
+        user = update.effective_user
+        if not user:
+            return
+        ok, msg = shop_mod.request_withdraw(user.id, to_bot_balance=True)
+        await q.message.reply_text(msg)
+        await _send_referral_screen(update, context, edit_message=q.message)
+        return
+
+    if data == CB_PARTNER_REQ:
+        ud["state"] = "waiting_partner_requisites"
+        await q.message.reply_text(
+            "Пришлите способ и реквизиты одним сообщением.\n"
+            "Формат: СБП|телефон  или  Карта|номер  или  USDT|кошелёк  или  Баланс бота|-"
+        )
+        return
+
+    if data == CB_PARTNER_ACCRUALS:
+        user = update.effective_user
+        if not user:
+            return
+        prof = get_or_create_profile(user.id)
+        ps = prof.get("partner_state") if isinstance(prof.get("partner_state"), dict) else {}
+        rows = list(ps.get("accruals") or [])[:10]
+        if not rows:
+            await q.message.reply_text("Начислений пока нет.")
+        else:
+            lines = ["История начислений:"]
+            for row in rows:
+                if isinstance(row, dict):
+                    lines.append(
+                        f"• +{row.get('bonus')} ₽ с платежа {row.get('payment')} ₽ "
+                        f"(user {row.get('from_user')})"
+                    )
+            await q.message.reply_text("\n".join(lines))
+        return
+
+    if data == CB_PARTNER_PAYOUTS:
+        user = update.effective_user
+        if not user:
+            return
+        prof = get_or_create_profile(user.id)
+        ps = prof.get("partner_state") if isinstance(prof.get("partner_state"), dict) else {}
+        rows = list(ps.get("payouts") or [])[:10]
+        if not rows:
+            await q.message.reply_text("Выводов пока нет.")
+        else:
+            lines = ["История выводов:"]
+            for row in rows:
+                if isinstance(row, dict):
+                    lines.append(
+                        f"• {row.get('amount')} ₽ · {row.get('method')} · {row.get('status')}"
+                    )
+            await q.message.reply_text("\n".join(lines))
+        return
+
+    if data.startswith(CB_SHOP_BUY):
+        user = update.effective_user
+        if not user:
+            return
+        sku = data[len(CB_SHOP_BUY) :].strip()
+        ok, msg = shop_mod.purchase(user.id, sku)
+        await q.message.reply_text(msg)
+        if sku.startswith("gift_"):
+            await _send_gift_screen(update, context, edit_message=q.message)
+        elif sku.startswith("topup_"):
+            await _send_balance_screen(update, context, edit_message=q.message)
+        else:
+            await _send_shop_screen(update, context, edit_message=q.message)
+        return
+
+    if data.startswith(CB_TOPUP):
+        user = update.effective_user
+        if not user:
+            return
+        raw_amt = data[len(CB_TOPUP) :].strip()
+        try:
+            amt = int(raw_amt)
+        except ValueError:
+            amt = 0
+        ok, msg = shop_mod.demo_topup(user.id, amt)
+        await q.message.reply_text(msg)
+        await _send_balance_screen(update, context, edit_message=q.message)
+        return
+
+    if data == CB_RESET5H_FREE:
+        user = update.effective_user
+        if not user:
+            return
+        ok, msg = reset_window_5h(user.id, paid=False)
+        await q.message.reply_text(msg)
+        await _send_reset5h_screen(update, context, edit_message=q.message)
+        return
+
+    if data == CB_RESET5H_PAID:
+        user = update.effective_user
+        if not user:
+            return
+        ok, msg = reset_window_5h(user.id, paid=True)
+        await q.message.reply_text(msg)
+        await _send_reset5h_screen(update, context, edit_message=q.message)
+        return
+
+    if data == CB_UPSELL_SNOOZE:
+        user = update.effective_user
+        if user:
+            upsell_mod.snooze(user.id)
+        try:
+            await q.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await q.message.reply_text("Ок, напомню позже.")
         return
 
     if data == CB_PROFILE_CTX:
@@ -3003,7 +3650,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if data == CB_PROFILE_KEY:
         ud["state"] = "waiting_access_key"
         await q.message.reply_text(
-            "Пришлите промокод или лицензию Adamat (VIP / заметки) одним сообщением."
+            "Пришлите промокод или лицензию Adamat (VIP / заметки / GIFT-…) одним сообщением."
         )
         return
 
@@ -3046,8 +3693,10 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         user = update.effective_user
         if not user:
             return
+        from infrastructure.session_repo import VALID_CONTEXT_IDS
+
         ctx_id = data[len(CB_PROFILE_RESET) :].strip()
-        if ctx_id:
+        if ctx_id and ctx_id in VALID_CONTEXT_IDS:
             clear_session(user.id, ctx_id, data_dir=_data_dir(context))
             await q.message.reply_text("Диалог очищен. Можно писать новый запрос.")
         await _send_contexts_screen(update, context, edit_message=q.message)
@@ -3055,6 +3704,14 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if data.startswith(CB_NOTE_CONFIRM):
         draft_id = data[len(CB_NOTE_CONFIRM) :]
+        user = update.effective_user
+        draft = note_draft_repo.load_draft(draft_id, _drafts_dir(context))
+        if not user or draft is None or int(draft.user_id) != int(user.id):
+            try:
+                await q.edit_message_text("Черновик не найден.", reply_markup=None)
+            except Exception:
+                pass
+            return
         try:
             commit_note_draft(draft_id)
             note_draft_repo.mark_status(draft_id, "committed", _drafts_dir(context))
@@ -3065,6 +3722,14 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if data.startswith(CB_NOTE_CANCEL):
         draft_id = data[len(CB_NOTE_CANCEL) :]
+        user = update.effective_user
+        draft = note_draft_repo.load_draft(draft_id, _drafts_dir(context))
+        if not user or draft is None or int(draft.user_id) != int(user.id):
+            try:
+                await q.edit_message_text("Черновик не найден.", reply_markup=None)
+            except Exception:
+                pass
+            return
         note_draft_repo.mark_status(draft_id, "cancelled", _drafts_dir(context))
         try:
             await q.edit_message_text("Черновик отменён.", reply_markup=None)
@@ -3121,7 +3786,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     if data == CB_COT_CONTINUE:
-        await q.answer("Продолжаю")
+        await _answer_cb(q, "Продолжаю")
         try:
             await q.edit_message_reply_markup(reply_markup=None)
         except Exception:
@@ -3130,7 +3795,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     if data == CB_COT_ABORT:
-        await q.answer("Сброс")
+        await _answer_cb(q, "Сброс")
         try:
             await q.edit_message_reply_markup(reply_markup=None)
         except Exception:
@@ -3163,7 +3828,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     if data == CB_CLARIFY_GO:
-        await q.answer()
+        await _answer_cb(q)
         try:
             await q.edit_message_reply_markup(reply_markup=None)
         except Exception:
@@ -3172,7 +3837,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     if data == CB_CLARIFY_SKIP:
-        await q.answer("Пропуск")
+        await _answer_cb(q, "Пропуск")
         try:
             await q.edit_message_reply_markup(reply_markup=None)
         except Exception:
@@ -3184,44 +3849,40 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         qid = data[len(CB_CLARIFY_CUSTOM) :]
         pending = ud.get("pending_clarify") or {}
         if not pending or not qid:
-            await q.answer("Нет активного опроса")
+            await _answer_cb(q, "Нет активного опроса")
             return
         ud["state"] = "waiting_clarify_text"
         ud["clarify_qid"] = qid
-        await q.answer()
+        await _answer_cb(q)
         await q.message.reply_text(f"Напиши свой ответ на вопрос ({qid}):")
         return
 
     if data.startswith(CB_CLARIFY_OPT):
         rest = data[len(CB_CLARIFY_OPT) :]
         if ":" not in rest:
-            await q.answer()
+            await _answer_cb(q)
             return
         qid, idx_s = rest.rsplit(":", 1)
         try:
             idx = int(idx_s)
         except ValueError:
-            await q.answer()
+            await _answer_cb(q)
             return
         pending = ud.get("pending_clarify") or {}
         questions = list(pending.get("questions") or [])
         qobj = next((x for x in questions if str(x.get("id")) == qid), None)
         opts = list((qobj or {}).get("options") or [])
         if not qobj or idx < 0 or idx >= len(opts):
-            await q.answer("Вариант устарел")
+            await _answer_cb(q, "Вариант устарел")
             return
-        answers = dict(pending.get("answers") or {})
-        answers[qid] = str(opts[idx])
-        pending["answers"] = answers
-        ud["pending_clarify"] = pending
-        await q.answer(str(opts[idx])[:40])
-        try:
-            await q.edit_message_text(
-                _format_clarify_message(pending),
-                reply_markup=clarify_questions_keyboard(questions),
-            )
-        except Exception:
-            pass
+        await _answer_cb(q, str(opts[idx])[:40])
+        await _record_clarify_answer(
+            update,
+            context,
+            qid=qid,
+            answer=str(opts[idx]),
+            edit_message=q.message,
+        )
         return
 
     if data == CB_VOICE_OK:
@@ -3241,3 +3902,173 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         ud["state"] = "waiting_voice_again"
         by_msg.pop(msg_id, None)
         await q.message.reply_text("Пришли голосовое ещё раз")
+
+
+async def recover_pending_turns_after_restart(application: Any) -> None:
+    """After rebuild/crash: warn users and requeue unfinished tasks / undelivered answers."""
+    items = take_all_for_recovery()
+    if not items:
+        return
+    bot = application.bot
+    broker: TurnBroker = application.bot_data.get("turn_broker") or TurnBroker()
+    application.bot_data["turn_broker"] = broker
+    batcher: MessageBatcher = application.bot_data.get("message_batcher") or MessageBatcher()
+    application.bot_data["message_batcher"] = batcher
+    logger.info("recovering pending turns count=%s", len(items))
+
+    for item in items:
+        try:
+            chat_id = int(item.get("chat_id"))
+            user_id = int(item.get("user_id"))
+        except (TypeError, ValueError):
+            continue
+        task = str(item.get("task") or "").strip()
+        answer = str(item.get("pending_answer") or "").strip()
+        status = str(item.get("status") or "")
+        ui_mode = item.get("ui_mode")
+        try:
+            ui_mode_i = int(ui_mode) if ui_mode is not None else 4
+        except (TypeError, ValueError):
+            ui_mode_i = 4
+        chat_max = bool(item.get("chat_max"))
+        username = str(item.get("username") or "")
+
+        if answer and status == "deliver_failed":
+            try:
+                await _safe_send_message(
+                    bot,
+                    chat_id,
+                    "Бот перезапустился во время отправки ответа. Досылаю результат предыдущей задачи:",
+                )
+                await send_formatted_chunks(bot, chat_id, answer)
+                clear_pending(chat_id=chat_id, user_id=user_id)
+            except Exception:
+                logger.exception("recover deliver_failed failed chat_id=%s", chat_id)
+                upsert_pending(
+                    chat_id=chat_id,
+                    user_id=user_id,
+                    task=task,
+                    source=str(item.get("source") or "recovery"),
+                    ui_mode=ui_mode_i,
+                    chat_max=chat_max,
+                    username=username,
+                    pending_answer=answer,
+                    status="deliver_failed",
+                    error="recovery_send_failed",
+                )
+            continue
+
+        if not task:
+            try:
+                await _safe_send_message(
+                    bot,
+                    chat_id,
+                    "Бот перезапустился. Предыдущая задача прервалась — пришли запрос ещё раз.",
+                )
+            except Exception:
+                logger.debug("recovery notice failed chat_id=%s", chat_id, exc_info=True)
+            continue
+
+        try:
+            await _safe_send_message(
+                bot,
+                chat_id,
+                "Бот перезапустился / была ошибка. Подхватываю незавершённую задачу и ставлю снова в очередь…",
+            )
+        except Exception:
+            logger.debug("recovery queue notice failed chat_id=%s", chat_id, exc_info=True)
+
+        async def _run_one(
+            *,
+            _chat_id: int = chat_id,
+            _user_id: int = user_id,
+            _task: str = task,
+            _ui_mode: int = ui_mode_i,
+            _chat_max: bool = chat_max,
+            _username: str = username,
+            _source: str = str(item.get("source") or "recovery"),
+        ) -> None:
+            upsert_pending(
+                chat_id=_chat_id,
+                user_id=_user_id,
+                task=_task,
+                source=_source,
+                ui_mode=_ui_mode,
+                chat_max=_chat_max,
+                username=_username,
+                status="running",
+            )
+            batcher.begin(_user_id)
+            animator = ThinkingAnimator(bot, _chat_id, debug_tools=False)
+            await animator.start()
+            try:
+
+                def _sync() -> AgentRunOutcome:
+                    return run_agent_turn(
+                        user_id=_user_id,
+                        ui_mode=_ui_mode,
+                        task=_task,
+                        chat_id=_chat_id,
+                        backend=None,
+                        llm=application.bot_data.get("llm"),
+                        on_step=None,
+                        data_dir=None,
+                        drafts_dir=None,
+                        chat_max=_chat_max,
+                        turn_id="",
+                        on_plan_change=None,
+                    )
+
+                outcome = await asyncio.to_thread(_sync)
+                text = (outcome.answer or "").strip() or (
+                    "Готово." if outcome.ok else "Не удалось обработать восстановленный запрос."
+                )
+                media = list(outcome.media_paths or [])
+                if media:
+                    try:
+                        ctx = type("Ctx", (), {"bot": bot})()
+                        await _send_media(
+                            _chat_id,
+                            ctx,
+                            media,
+                            user_id=_user_id,
+                            ui_mode=_ui_mode,
+                        )
+                    except Exception:
+                        logger.debug("recovery media send failed", exc_info=True)
+                await send_formatted_chunks(bot, _chat_id, text)
+                clear_pending(chat_id=_chat_id, user_id=_user_id)
+            except Exception as exc:
+                logger.exception("recovery requeue failed chat_id=%s", _chat_id)
+                upsert_pending(
+                    chat_id=_chat_id,
+                    user_id=_user_id,
+                    task=_task,
+                    source="recovery",
+                    ui_mode=_ui_mode,
+                    chat_max=_chat_max,
+                    username=_username,
+                    status="deliver_failed",
+                    error=str(exc)[:200],
+                )
+                try:
+                    await _safe_send_message(
+                        bot,
+                        _chat_id,
+                        "Не удалось автоматически добить прошлую задачу. Пришли её ещё раз текстом.",
+                    )
+                except Exception:
+                    pass
+            finally:
+                await animator.stop(delete_status=True, keep_log=False)
+                batcher.end(_user_id)
+
+        try:
+            await broker.run(
+                chat_id,
+                _run_one,
+                user_id=user_id,
+                username=username,
+            )
+        except Exception:
+            logger.exception("recovery broker failed chat_id=%s", chat_id)

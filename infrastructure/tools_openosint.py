@@ -220,22 +220,42 @@ def _gated_run(
     timeout: int = 120,
     user_id: int | None = None,
 ) -> str:
+    name = (tool_name or "").strip()
+    value = (target or "").strip()
+    if name not in PASSIVE_TOOLS:
+        return (
+            f"TOOL_ERROR openosint: tool {name!r} not allowed in MAX "
+            f"(passive only: {', '.join(sorted(PASSIVE_TOOLS))})"
+        )
+    if not value:
+        return "TOOL_ERROR openosint: target/input required"
     ok, err, used, limit = check_openosint_quota(user_id)
     if not ok:
         _audit_openosint(
             user_id, tool_name, target, allowed=False, used=used, limit=limit
         )
         return err or "TOOL_ERROR openosint: daily limit reached"
-    used_after = consume_openosint_quota(user_id)
-    _audit_openosint(
-        user_id,
-        tool_name,
-        target,
-        allowed=True,
-        used=used_after or used + 1,
-        limit=limit,
-    )
-    return run_openosint(tool_name, target, timeout=timeout)
+    result = run_openosint(tool_name, target, timeout=timeout)
+    if not (result or "").startswith("TOOL_ERROR"):
+        used_after = consume_openosint_quota(user_id)
+        _audit_openosint(
+            user_id,
+            tool_name,
+            target,
+            allowed=True,
+            used=used_after or used + 1,
+            limit=limit,
+        )
+    else:
+        _audit_openosint(
+            user_id,
+            tool_name,
+            target,
+            allowed=False,
+            used=used,
+            limit=limit,
+        )
+    return result
 
 
 def _clip(text: str, limit: int = _RESULT_MAX) -> str:
@@ -341,9 +361,12 @@ def openosint_run_docker_exec(
         return "TOOL_ERROR openosint docker: target required"
     timeout = max(15, min(int(timeout or 120), 300))
     container = openosint_container_name()
-    cmd = ["docker", "exec", container, "openosint", "--json", cli, value]
+    if value.startswith("-"):
+        return "TOOL_ERROR openosint docker: target must not start with '-'"
+    cmd = ["docker", "exec", container, "openosint", "--json", cli]
     if cli != "dorks":
         cmd.extend(["-t", str(timeout)])
+    cmd.extend(["--", value])
     try:
         proc = subprocess.run(
             cmd,

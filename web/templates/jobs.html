@@ -125,7 +125,7 @@
     }
 
     function load() {
-        fetch('/api/jobs')
+        adminFetch('/api/jobs')
             .then(function(r) { return r.json(); })
             .then(function(jobs) {
                 var scaleKey = document.getElementById('scale').value;
@@ -135,7 +135,7 @@
     }
 
     document.getElementById('scale').onchange = function() {
-        fetch('/api/jobs')
+        adminFetch('/api/jobs')
             .then(function(r) { return r.json(); })
             .then(function(jobs) { render(jobs, document.getElementById('scale').value); })
             .catch(function() {});

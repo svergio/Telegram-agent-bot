@@ -179,7 +179,7 @@
                 var ctx = btn.getAttribute('data-ctx');
                 if (!confirm('Clear context ' + ctx + ' for user ' + uid + '?')) return;
                 btn.disabled = true;
-                fetch('/api/sessions/' + encodeURIComponent(uid) + '/' + encodeURIComponent(ctx) + '/clear', { method: 'POST' })
+                adminFetch('/api/sessions/' + encodeURIComponent(uid) + '/' + encodeURIComponent(ctx) + '/clear', { method: 'POST' })
                     .then(function(r) { return r.json().then(function(d) { return { ok: r.ok, body: d }; }); })
                     .then(function(o) {
                         if (!o.ok) alert(o.body.detail || 'Clear failed');
@@ -191,7 +191,7 @@
     }
 
     function fetchUsers() {
-        fetch('/api/users')
+        adminFetch('/api/users')
             .then(function(r) { return r.json(); })
             .then(function(d) {
                 allUsers = d.users || [];

@@ -226,6 +226,8 @@ def test_run_bot_agent_loop_on_step_and_context(tmp_path: Path) -> None:
     from infrastructure import agent_harness as harness_mod
 
     steps: list[dict[str, Any]] = []
+    media_path = tmp_path / "out.png"
+    media_path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
 
     class _FakeAgent:
         def invoke(self, *_a, **_k):
@@ -238,10 +240,15 @@ def test_run_bot_agent_loop_on_step_and_context(tmp_path: Path) -> None:
                         response_metadata={"finish_reason": "stop"},
                     ),
                     ToolMessage(
-                        content=json.dumps({"media_attachments": ["/tmp/out.png"]}),
+                        content=json.dumps(
+                            {"media_attachments": [str(media_path)]}
+                        ),
                         tool_call_id="x1",
                     ),
-                    AIMessage(content="done", response_metadata={"finish_reason": "stop"}),
+                    AIMessage(
+                        content="Готово, картинка отправлена.",
+                        response_metadata={"finish_reason": "stop"},
+                    ),
                 ]
             }
 
@@ -273,7 +280,7 @@ def test_run_bot_agent_loop_on_step_and_context(tmp_path: Path) -> None:
 
     assert out.get("ok") is True
     assert out.get("context_id") == "mode_obsidian"
-    assert out.get("media_attachments") == ["/tmp/out.png"]
+    assert out.get("media_attachments") == [str(media_path)]
     # FakeAgent bypasses middleware, so on_step may stay empty — history still persisted.
     from infrastructure.session_repo import load_session_messages
 
@@ -286,6 +293,7 @@ def test_continue_on_finish_reason_length() -> None:
     from infrastructure.agent_harness import _continue_truncated_answer
 
     llm = MagicMock()
+    llm.bind.side_effect = lambda **kw: llm
     llm.invoke.side_effect = [
         AIMessage(content=" part2", response_metadata={"finish_reason": "stop"}),
     ]
@@ -293,10 +301,41 @@ def test_continue_on_finish_reason_length() -> None:
         HumanMessage(content="write"),
         AIMessage(content="part1", response_metadata={"finish_reason": "length"}),
     ]
-    answer, updated = _continue_truncated_answer(llm=llm, messages=messages, max_continuations=2)
+    answer, updated, need_repair, _overflow = _continue_truncated_answer(
+        llm=llm, messages=messages, max_continuations=2
+    )
     assert answer == "part1part2"
+    assert need_repair is False
     assert len(updated) > len(messages)
     assert llm.invoke.call_count == 1
+
+
+def test_skip_continue_on_docx_tool_json_overflow() -> None:
+    from infrastructure.agent_harness import (
+        _continue_truncated_answer,
+        looks_like_tool_json_overflow,
+    )
+
+    blob = (
+        "from docx import Document\n"
+        "doc = Document()\n"
+        + ('para("x")\n' * 80)
+        + "doc.save('downloads/out.docx')\n"
+    )
+    assert looks_like_tool_json_overflow(blob)
+    llm = MagicMock()
+    messages = [
+        HumanMessage(content="сделай docx"),
+        AIMessage(content=blob, response_metadata={"finish_reason": "length"}),
+    ]
+    answer, updated, need_repair, _overflow = _continue_truncated_answer(
+        llm=llm, messages=messages, max_continuations=2
+    )
+    assert need_repair is True
+    assert answer.startswith("from docx")
+    assert updated == messages
+    assert llm.invoke.call_count == 0
+
 
 def test_summarize_and_fold_replaces_old_turns(monkeypatch: pytest.MonkeyPatch) -> None:
     from infrastructure import context_compress as cc

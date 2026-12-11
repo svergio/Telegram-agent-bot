@@ -1,0 +1,151 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+
+def test_office_intent() -> None:
+    from infrastructure.deliverable_preview import office_intent
+
+    assert office_intent("сделай мини-реферат в docx")
+    assert office_intent("нужен PDF отчёт")
+    assert not office_intent("сколько будет 2+2?")
+
+
+def test_heuristic_rejects_office_without_file() -> None:
+    from infrastructure.deliverable_preview import heuristic_deliverable_check
+
+    out = heuristic_deliverable_check(
+        task="Сделай реферат по экологии в docx",
+        answer="Вот краткое содержание работы по теме.",
+        media_paths=[],
+        previews=[],
+    )
+    assert out["ok"] is False
+    assert "office_intent_no_file" in out["reasons"]
+
+
+def test_heuristic_rejects_wall_of_text_no_file() -> None:
+    from infrastructure.deliverable_preview import heuristic_deliverable_check
+
+    essay = ("Параграф про экологию. " * 80).strip()
+    out = heuristic_deliverable_check(
+        task="файл-отчёт word по климату",
+        answer=essay,
+        media_paths=[],
+        previews=[],
+    )
+    assert out["ok"] is False
+    assert "office_wall_of_text_no_file" in out["reasons"]
+
+
+def test_heuristic_rejects_tool_json_overflow() -> None:
+    from infrastructure.deliverable_preview import heuristic_deliverable_check
+
+    blob = (
+        "from docx import Document\n"
+        "doc = Document()\n"
+        + ('para("x")\n' * 80)
+        + "doc.save('downloads/out.docx')\n"
+    )
+    out = heuristic_deliverable_check(
+        task="привет",
+        answer=blob,
+        media_paths=[],
+        previews=[],
+    )
+    assert out["ok"] is False
+    assert "tool_json_overflow" in out["reasons"]
+
+
+def test_heuristic_accepts_short_answer_with_docx(tmp_path: Path) -> None:
+    from docx import Document
+
+    from infrastructure.deliverable_preview import (
+        heuristic_deliverable_check,
+        preview_media_list,
+    )
+
+    ws = tmp_path / "ws"
+    dl = ws / "downloads"
+    dl.mkdir(parents=True)
+    path = dl / "report.docx"
+    doc = Document()
+    doc.add_heading("Мини-реферат", 0)
+    doc.add_paragraph("Краткий текст про экологию РФ.")
+    doc.save(str(path))
+
+    previews = preview_media_list([str(path)], workspace=ws)
+    assert previews and previews[0]["exists"]
+    assert "эколог" in (previews[0].get("preview") or "").lower() or "реферат" in (
+        previews[0].get("preview") or ""
+    ).lower()
+
+    out = heuristic_deliverable_check(
+        task="Сделай реферат в docx",
+        answer="Готов мини-реферат, файл report.docx.",
+        media_paths=[str(path)],
+        previews=previews,
+    )
+    assert out["ok"] is True
+    assert out["office_files_ok"] >= 1
+
+
+def test_heuristic_rejects_essay_despite_file(tmp_path: Path) -> None:
+    from docx import Document
+
+    from infrastructure.deliverable_preview import (
+        heuristic_deliverable_check,
+        preview_media_list,
+    )
+
+    ws = tmp_path / "ws"
+    dl = ws / "downloads"
+    dl.mkdir(parents=True)
+    path = dl / "report.docx"
+    doc = Document()
+    doc.add_paragraph("body")
+    doc.save(str(path))
+    previews = preview_media_list([str(path)], workspace=ws)
+    essay = ("Длинный абзац ответа. " * 100).strip()
+    out = heuristic_deliverable_check(
+        task="docx реферат",
+        answer=essay,
+        media_paths=[str(path)],
+        previews=previews,
+    )
+    assert out["ok"] is False
+    assert "chat_essay_despite_file" in out["reasons"]
+
+
+def test_preview_broken_empty_docx(tmp_path: Path) -> None:
+    from infrastructure.deliverable_preview import (
+        heuristic_deliverable_check,
+        preview_media_list,
+    )
+
+    ws = tmp_path / "ws"
+    dl = ws / "downloads"
+    dl.mkdir(parents=True)
+    path = dl / "empty.docx"
+    path.write_bytes(b"")
+    previews = preview_media_list([str(path)], workspace=ws)
+    out = heuristic_deliverable_check(
+        task="нужен docx файл",
+        answer="Файл готов.",
+        media_paths=[str(path)],
+        previews=previews,
+    )
+    assert out["ok"] is False
+    assert "office_file_broken" in out["reasons"]
+
+
+def test_jev_verify_deliverable_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    import infrastructure.jev_client as jc
+    from infrastructure import jev_gates
+
+    monkeypatch.setattr(jc, "jev_enabled", lambda: False)
+    out = jev_gates.jev_verify_deliverable("task", "answer", "(no files)")
+    assert out.get("disabled") is True
+    assert out.get("ok") is True

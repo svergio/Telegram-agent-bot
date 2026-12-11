@@ -514,6 +514,7 @@ def _search_pg(user_id: int | str, query: str, *, k: int) -> list[dict[str, Any]
         if tokens:
             tsquery = " | ".join(tokens)
             try:
+                cur.execute("SAVEPOINT user_rag_fts")
                 cur.execute(
                     """
                     SELECT id FROM user_chunks
@@ -525,8 +526,13 @@ def _search_pg(user_id: int | str, query: str, *, k: int) -> list[dict[str, Any]
                     (uid_i, tsquery, tsquery, k * 3),
                 )
                 fts_ids = [int(r[0]) for r in cur.fetchall()]
+                cur.execute("RELEASE SAVEPOINT user_rag_fts")
             except Exception as exc:
                 log.warning("user_rag pg fts failed: %s", exc)
+                try:
+                    cur.execute("ROLLBACK TO SAVEPOINT user_rag_fts")
+                except Exception:
+                    pass
                 fts_ids = []
         vec_ids: list[int] = []
         try:

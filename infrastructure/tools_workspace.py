@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import fnmatch
 import json
 import logging
@@ -222,17 +223,28 @@ def _local_env(user_id: str | int, *, data_dir: Path | None = None) -> dict[str,
     return merged
 
 
+def _path_inside_root(root: Path, path: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except (ValueError, OSError):
+        return False
+
+
 def _snapshot_downloads(root: Path) -> dict[str, int]:
     dl = root / "downloads"
     out: dict[str, int] = {}
     if not dl.is_dir():
         return out
+    root_res = root.resolve()
     for path in dl.rglob("*"):
-        if not path.is_file():
+        if path.is_symlink() or not path.is_file():
             continue
         try:
-            out[str(path.resolve())] = path.stat().st_mtime_ns
-        except OSError:
+            resolved = path.resolve()
+            resolved.relative_to(root_res)
+            out[str(resolved)] = path.stat().st_mtime_ns
+        except (OSError, ValueError):
             continue
     return out
 
@@ -240,11 +252,15 @@ def _snapshot_downloads(root: Path) -> dict[str, int]:
 def _changed_download_paths(root: Path, before: dict[str, int]) -> list[str]:
     after = _snapshot_downloads(root)
     paths: list[str] = []
+    root_res = root.resolve()
     for path_str, mtime_ns in after.items():
         if before.get(path_str) == mtime_ns:
             continue
         try:
-            size = Path(path_str).stat().st_size
+            p = Path(path_str)
+            if p.is_symlink() or not _path_inside_root(root_res, p):
+                continue
+            size = p.stat().st_size
         except OSError:
             continue
         if size <= 0 or size > _ATTACH_MAX_BYTES:
@@ -253,7 +269,14 @@ def _changed_download_paths(root: Path, before: dict[str, int]) -> list[str]:
     return paths
 
 
-def _merge_media_attachments(result_json: str, paths: list[str]) -> str:
+def _merge_media_attachments(
+    result_json: str,
+    paths: list[str],
+    *,
+    user_id: str | int | None = None,
+    context_id: str = "",
+    data_dir: Path | None = None,
+) -> str:
     if not paths:
         return result_json
     try:
@@ -262,8 +285,16 @@ def _merge_media_attachments(result_json: str, paths: list[str]) -> str:
         return result_json
     if not isinstance(data, dict):
         return result_json
+    attach = list(paths)
+    if user_id is not None and context_id:
+        try:
+            from infrastructure.workspace_session_files import promote_paths
+
+            attach = promote_paths(user_id, context_id, paths, data_dir=data_dir)
+        except Exception:  # noqa: BLE001
+            attach = list(paths)
     existing = [str(p) for p in (data.get("media_attachments") or []) if str(p).strip()]
-    for path in paths:
+    for path in attach:
         if path not in existing:
             existing.append(path)
     data["media_attachments"] = existing
@@ -343,10 +374,13 @@ def ensure_workspace(user_id: str | int, *, data_dir: Path | None = None) -> Pat
 
 def _gc_old_files(root: Path) -> None:
     cutoff = time.time() - _GC_MAX_AGE_SEC
+    root_res = root.resolve()
     for path in root.rglob("*"):
-        if not path.is_file() or path.name == "index.json":
+        if path.is_symlink() or not path.is_file() or path.name == "index.json":
             continue
         try:
+            if not _path_inside_root(root_res, path):
+                continue
             if path.stat().st_mtime < cutoff:
                 path.unlink(missing_ok=True)
         except OSError:
@@ -378,9 +412,12 @@ def resolve_in_workspace(
     text = (rel or "").strip().replace("\\", "/")
     if not text or text.startswith("/") or ".." in Path(text).parts:
         raise ValueError("path escapes workspace")
-    target = (root / text).resolve()
+    candidate = root / text
+    if candidate.is_symlink():
+        raise ValueError("symlinks are not allowed in workspace paths")
+    target = candidate.resolve()
     try:
-        target.relative_to(root)
+        target.relative_to(root.resolve())
     except ValueError as exc:
         raise ValueError("path escapes workspace") from exc
     if must_exist and not target.is_file():
@@ -394,15 +431,21 @@ def _rel_to_root(root: Path, path: Path) -> str:
 
 def rebuild_index(user_id: str | int, *, data_dir: Path | None = None) -> list[dict[str, Any]]:
     root = ensure_workspace(user_id, data_dir=data_dir)
+    root_res = root.resolve()
     entries: list[dict[str, Any]] = []
     for path in sorted(root.rglob("*")):
-        if not path.is_file() or path.name == "index.json":
+        if path.is_symlink() or not path.is_file() or path.name == "index.json":
             continue
         try:
+            if not _path_inside_root(root_res, path):
+                continue
             st = path.stat()
         except OSError:
             continue
-        rel = _rel_to_root(root, path)
+        try:
+            rel = _rel_to_root(root, path)
+        except ValueError:
+            continue
         source = "scripts" if rel.startswith("scripts/") else (
             "downloads" if rel.startswith("downloads/") else (
                 "inbox" if rel.startswith("inbox/") else "other"
@@ -461,12 +504,18 @@ def workspace_grep(
     if not q:
         return "TOOL_ERROR empty query"
     root = ensure_workspace(user_id, data_dir=data_dir)
+    root_res = root.resolve()
     pattern = (path_glob or "*").strip() or "*"
     hits: list[str] = []
     for path in root.rglob("*"):
-        if not path.is_file() or path.name == "index.json":
+        if path.is_symlink() or not path.is_file() or path.name == "index.json":
             continue
-        rel = _rel_to_root(root, path)
+        try:
+            if not _path_inside_root(root_res, path):
+                continue
+            rel = _rel_to_root(root, path)
+        except ValueError:
+            continue
         if not fnmatch.fnmatch(rel, pattern) and not fnmatch.fnmatch(path.name, pattern):
             continue
         try:
@@ -497,12 +546,80 @@ def workspace_read(
     return text
 
 
+def _sandbox_write_bytes(user_id: str | int, container_rel: str, data: bytes) -> bool:
+    """Write bytes under /workspace/<uid>/ via docker exec. Returns True on success."""
+    if not _sandbox_ready():
+        return False
+    b64 = base64.b64encode(data).decode("ascii")
+    # Chunk if huge — still one python process; b64 in env-less heredoc via stdin pipe.
+    rel = container_rel.lstrip("/")
+    script = (
+        "import base64,sys\n"
+        "from pathlib import Path\n"
+        f"p=Path({rel!r})\n"
+        "p.parent.mkdir(parents=True, exist_ok=True)\n"
+        "p.write_bytes(base64.b64decode(sys.stdin.buffer.read()))\n"
+        "print(p.stat().st_size)\n"
+    )
+    docker = _docker_bin()
+    if not docker:
+        return False
+    name = _sandbox_container_name()
+    wd = _container_workdir(user_id)
+    try:
+        proc = subprocess.run(
+            [
+                docker,
+                "exec",
+                "-i",
+                "-w",
+                wd,
+                name,
+                "python3",
+                "-c",
+                script,
+            ],
+            input=b64.encode("ascii"),
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+        return proc.returncode == 0
+    except Exception as exc:  # noqa: BLE001
+        log.debug("sandbox write failed: %s", exc)
+        return False
+
+
+def _write_text_file(
+    user_id: str | int,
+    dest: Path,
+    content: str,
+    *,
+    data_dir: Path | None = None,
+) -> None:
+    raw = (content or "").encode("utf-8")
+    root = ensure_workspace(user_id, data_dir=data_dir)
+    try:
+        rel = str(dest.resolve().relative_to(root.resolve())).replace("\\", "/")
+    except ValueError:
+        rel = dest.name
+    if _sandbox_ready():
+        ok = _sandbox_write_bytes(user_id, rel, raw)
+        if ok:
+            return
+        if _sandbox_require():
+            raise RuntimeError("sandbox write failed")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(raw)
+
+
 def workspace_write(
     user_id: str | int,
     filename: str,
     content: str,
     *,
     data_dir: Path | None = None,
+    context_id: str = "",
 ) -> str:
     raw = (filename or "").strip().replace("\\", "/")
     root = ensure_workspace(user_id, data_dir=data_dir)
@@ -523,12 +640,26 @@ def workspace_write(
         dest = root / "scripts" / name
         rel = f"scripts/{name}"
         deliver = False
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(content or "", encoding="utf-8")
+    try:
+        _write_text_file(user_id, dest, content or "", data_dir=data_dir)
+    except RuntimeError as exc:
+        return f"TOOL_ERROR {exc}"
     rebuild_index(user_id, data_dir=data_dir)
     payload: dict[str, Any] = {"ok": True, "path": rel, "bytes": dest.stat().st_size}
+    if context_id:
+        try:
+            from infrastructure.workspace_session_files import promote_workspace_file
+
+            uri = promote_workspace_file(
+                user_id, context_id, dest, data_dir=data_dir
+            )
+            if uri:
+                payload["pg_uri"] = uri
+        except Exception:  # noqa: BLE001
+            pass
     if deliver:
-        payload["media_attachments"] = [str(dest.resolve())]
+        attach = payload.get("pg_uri") or str(dest.resolve())
+        payload["media_attachments"] = [attach]
         payload["hint"] = "file will be sent to the user; optional workspace_send for explicit resend"
     return json.dumps(payload, ensure_ascii=False)
 
@@ -540,6 +671,7 @@ def workspace_edit(
     new_string: str,
     *,
     data_dir: Path | None = None,
+    context_id: str = "",
 ) -> str:
     if old_string == "":
         raise ValueError("old_string must be non-empty")
@@ -551,16 +683,24 @@ def workspace_edit(
     if count > 1:
         raise ValueError(f"old_string matches {count} times; must be unique")
     updated = text.replace(old_string, new_string, 1)
-    target.write_text(updated, encoding="utf-8")
+    _write_text_file(user_id, target, updated, data_dir=data_dir)
     rebuild_index(user_id, data_dir=data_dir)
-    return json.dumps(
-        {
-            "ok": True,
-            "path": _rel_to_root(ensure_workspace(user_id, data_dir=data_dir), target),
-            "bytes": target.stat().st_size,
-        },
-        ensure_ascii=False,
-    )
+    rel = _rel_to_root(ensure_workspace(user_id, data_dir=data_dir), target)
+    payload: dict[str, Any] = {
+        "ok": True,
+        "path": rel,
+        "bytes": target.stat().st_size,
+    }
+    if context_id:
+        try:
+            from infrastructure.workspace_session_files import promote_workspace_file
+
+            uri = promote_workspace_file(user_id, context_id, target, data_dir=data_dir)
+            if uri:
+                payload["pg_uri"] = uri
+        except Exception:  # noqa: BLE001
+            pass
+    return json.dumps(payload, ensure_ascii=False)
 
 
 def _python_bin(user_id: str | int, *, data_dir: Path | None = None) -> str:
@@ -730,6 +870,7 @@ def workspace_run(
     data_dir: Path | None = None,
     chat_max: bool = False,
     args: str = "",
+    context_id: str = "",
 ) -> str:
     target = resolve_in_workspace(user_id, path, data_dir=data_dir, must_exist=True)
     root = ensure_workspace(user_id, data_dir=data_dir)
@@ -747,15 +888,24 @@ def workspace_run(
         raise ValueError("args not supported yet; bake arguments into the script")
 
     before = _snapshot_downloads(root)
+    merge_kw = {
+        "user_id": user_id,
+        "context_id": context_id,
+        "data_dir": data_dir,
+    }
     if _sandbox_ready():
         log.info("workspace backend=docker path=%s", rel)
         result = _run_script_sandbox(user_id, rel, timeout=timeout, ext=ext)
-        return _merge_media_attachments(result, _changed_download_paths(root, before))
+        return _merge_media_attachments(
+            result, _changed_download_paths(root, before), **merge_kw
+        )
     if _sandbox_require():
         return _sandbox_unavailable_error()
     log.info("workspace backend=local path=%s", rel)
     result = _run_script_local(user_id, target, root, timeout=timeout, data_dir=data_dir)
-    return _merge_media_attachments(result, _changed_download_paths(root, before))
+    return _merge_media_attachments(
+        result, _changed_download_paths(root, before), **merge_kw
+    )
 
 
 def workspace_bash(
@@ -765,6 +915,7 @@ def workspace_bash(
     timeout_sec: int = _BASH_TIMEOUT_DEFAULT,
     data_dir: Path | None = None,
     chat_max: bool = False,
+    context_id: str = "",
 ) -> str:
     cmd = (command or "").strip()
     if not cmd:
@@ -772,6 +923,11 @@ def workspace_bash(
     timeout = _clip_bash_timeout(timeout_sec, chat_max=chat_max)
     root = ensure_workspace(user_id, data_dir=data_dir)
     before = _snapshot_downloads(root)
+    merge_kw = {
+        "user_id": user_id,
+        "context_id": context_id,
+        "data_dir": data_dir,
+    }
 
     if _sandbox_ready():
         log.info("workspace backend=docker")
@@ -789,7 +945,9 @@ def workspace_bash(
                 ensure_ascii=False,
             )
         result = _format_exec_result(proc, path="", timeout=timeout, backend="docker")
-        return _merge_media_attachments(result, _changed_download_paths(root, before))
+        return _merge_media_attachments(
+            result, _changed_download_paths(root, before), **merge_kw
+        )
 
     if _sandbox_require():
         return _sandbox_unavailable_error()
@@ -812,7 +970,9 @@ def workspace_bash(
             ensure_ascii=False,
         )
     result = _format_exec_result(proc, path="", timeout=timeout, backend="local")
-    return _merge_media_attachments(result, _changed_download_paths(root, before))
+    return _merge_media_attachments(
+        result, _changed_download_paths(root, before), **merge_kw
+    )
 
 
 def _parse_packages(packages: str) -> list[str]:
@@ -903,10 +1063,13 @@ def workspace_download(
     *,
     data_dir: Path | None = None,
 ) -> str:
-    raw_url = (url or "").strip()
+    try:
+        from infrastructure.tools_external import validate_public_http_url
+
+        raw_url = validate_public_http_url(url)
+    except ValueError as exc:
+        return f"TOOL_ERROR {exc}"
     parsed = urllib.parse.urlparse(raw_url)
-    if parsed.scheme not in ("http", "https"):
-        return "TOOL_ERROR only http(s) URLs allowed"
     root = ensure_workspace(user_id, data_dir=data_dir)
     if filename.strip():
         name = _safe_name(filename.strip())
@@ -950,13 +1113,26 @@ def workspace_send(
     path: str,
     *,
     data_dir: Path | None = None,
+    context_id: str = "",
 ) -> str:
     target = resolve_in_workspace(user_id, path, data_dir=data_dir, must_exist=True)
     root = ensure_workspace(user_id, data_dir=data_dir)
     rel = _rel_to_root(root, target)
+    attach = str(target)
+    if context_id:
+        try:
+            from infrastructure.workspace_session_files import promote_workspace_file
+
+            uri = promote_workspace_file(
+                user_id, context_id, target, data_dir=data_dir
+            )
+            if uri:
+                attach = uri
+        except Exception:  # noqa: BLE001
+            pass
     return _pack_tool_result(
         f"Sending {rel} ({target.stat().st_size} bytes)",
-        media_attachments=[str(target)],
+        media_attachments=[attach],
     )
 
 
@@ -965,10 +1141,12 @@ def build_workspace_tools(
     *,
     data_dir: Path | None = None,
     chat_max: bool = False,
+    context_id: str = "",
 ) -> list:
     uid = user_id
     ddir = data_dir
     max_mode = chat_max
+    ctx = (context_id or "").strip()
 
     @tool("workspace_list")
     def workspace_list_() -> str:
@@ -999,7 +1177,9 @@ def build_workspace_tools(
         """Write text file. downloads/name.ext for user deliverables (auto-sent).
         scripts/name.ext for code. Rejects .pdf/.docx/.xlsx — use office-docs + workspace_run."""
         try:
-            return workspace_write(uid, filename, content, data_dir=ddir)
+            return workspace_write(
+                uid, filename, content, data_dir=ddir, context_id=ctx
+            )
         except Exception as exc:  # noqa: BLE001
             return f"TOOL_ERROR workspace_write: {exc}"
 
@@ -1007,7 +1187,9 @@ def build_workspace_tools(
     def workspace_edit_(path: str, old_string: str, new_string: str) -> str:
         """Patch a workspace file (unique old_string→new_string). Follow sandbox-coding / office-docs as relevant."""
         try:
-            return workspace_edit(uid, path, old_string, new_string, data_dir=ddir)
+            return workspace_edit(
+                uid, path, old_string, new_string, data_dir=ddir, context_id=ctx
+            )
         except Exception as exc:  # noqa: BLE001
             return f"TOOL_ERROR workspace_edit: {exc}"
 
@@ -1028,6 +1210,7 @@ def build_workspace_tools(
                 data_dir=ddir,
                 chat_max=max_mode,
                 args=argv,
+                context_id=ctx,
             )
         except Exception as exc:  # noqa: BLE001
             return f"TOOL_ERROR workspace_run: {exc}"
@@ -1042,6 +1225,7 @@ def build_workspace_tools(
                 timeout_sec=timeout_sec,
                 data_dir=ddir,
                 chat_max=max_mode,
+                context_id=ctx,
             )
         except Exception as exc:  # noqa: BLE001
             return f"TOOL_ERROR workspace_bash: {exc}"
@@ -1066,7 +1250,7 @@ def build_workspace_tools(
     def workspace_send_(path: str) -> str:
         """Send a workspace file to the user in Telegram (downloads/ after office-docs / scripts)."""
         try:
-            return workspace_send(uid, path, data_dir=ddir)
+            return workspace_send(uid, path, data_dir=ddir, context_id=ctx)
         except Exception as exc:  # noqa: BLE001
             return f"TOOL_ERROR workspace_send: {exc}"
 

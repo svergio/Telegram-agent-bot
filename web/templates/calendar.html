@@ -195,7 +195,7 @@
             url = '/api/calendar?month=' + toYM(current);
         }
         document.getElementById('calendar-grid').textContent = 'Loading...';
-        fetch(url)
+        adminFetch(url)
             .then(function(r) { return r.json(); })
             .then(function(reminders) {
                 if (view === 'day') renderDay(reminders);

@@ -285,6 +285,16 @@ def init_schema() -> None:
                   ADD COLUMN IF NOT EXISTS tos_accepted_at TIMESTAMPTZ;
                 ALTER TABLE user_profiles
                   ADD COLUMN IF NOT EXISTS tos_version TEXT NOT NULL DEFAULT '';
+                ALTER TABLE user_profiles
+                  ADD COLUMN IF NOT EXISTS balance_rub INT NOT NULL DEFAULT 0;
+                ALTER TABLE user_profiles
+                  ADD COLUMN IF NOT EXISTS vip_until TIMESTAMPTZ;
+                ALTER TABLE user_profiles
+                  ADD COLUMN IF NOT EXISTS max_until TIMESTAMPTZ;
+                ALTER TABLE user_profiles
+                  ADD COLUMN IF NOT EXISTS quota_state JSONB NOT NULL DEFAULT '{}'::jsonb;
+                ALTER TABLE user_profiles
+                  ADD COLUMN IF NOT EXISTS partner_state JSONB NOT NULL DEFAULT '{}'::jsonb;
                 """
             )
             # voice_prompts has no user_id — allow app role full access without RLS
@@ -439,7 +449,8 @@ def load_media_blob(
         mid = raw
     if not mid:
         return None
-    with db_cursor(user_id=user_id, is_admin=is_admin or user_id is None) as cur:
+    admin = bool(is_admin)
+    with db_cursor(user_id=user_id, is_admin=admin) as cur:
         cur.execute(
             """
             SELECT media_id, user_id, kind, filename, mime_type, data, meta, created_at
@@ -450,9 +461,12 @@ def load_media_blob(
         row = cur.fetchone()
     if not row:
         return None
+    owner = int(row[1])
+    if not admin and user_id is not None and owner != int(user_id):
+        return None
     return {
         "media_id": row[0],
-        "user_id": int(row[1]),
+        "user_id": owner,
         "kind": row[2],
         "filename": row[3],
         "mime_type": row[4],

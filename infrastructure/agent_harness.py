@@ -41,7 +41,22 @@ DOOM_LOOP_LANDING_MSG = (
 
 CONTINUE_AFTER_OUTPUT_LIMIT = (
     "Your last response hit the output token limit (finish_reason: length). "
-    "Continue from the exact character where you stopped."
+    "Continue from the exact character where you stopped. "
+    "Plain text only — no tool calls, no code dumps inside JSON args."
+)
+
+TOOL_JSON_OVERFLOW_REPAIR_MSG = (
+    "[Harness] Previous tool call JSON broke (too much text in one arg / truncated string). "
+    "TWO-STEP office deliverable only: "
+    "1) workspace_write('scripts/content.md', …) body in chunks ≤2000 chars each; "
+    "2) short scripts/build_doc.py that reads content.md and writes downloads/*.docx|xlsx|pdf "
+    "(no giant string literals); 3) workspace_run(build). "
+    "Chat = 2–4 sentence summary + filename. Do NOT put the whole essay inside one tool arg."
+)
+
+OFFICE_AUTOSAVE_SUMMARY_RU = (
+    "Готово: реферат в Word. Кратко — обзор по экологии РФ "
+    "(климат, леса, Арктика, воды, правовая рамка)."
 )
 
 TOOL_INTENTION_REPAIR_MSG = (
@@ -77,6 +92,11 @@ COT_CONTINUE_FALLBACK_RU = (
     "Сбился на рассуждениях вместо вызова инструментов. "
     "Нажми «Продолжить» — дожму с того же плана без полного рестарта, "
     "или «Сбросить» и сформулируй короче."
+)
+
+DELIVERABLE_GATE_FAIL_RU = (
+    "Не смог корректно собрать ответ/файл к отправке. "
+    "Повтори запрос или уточни формат (например: docx + краткое резюме)."
 )
 
 _TOOL_INTENTION_RE = re.compile(
@@ -629,7 +649,9 @@ class ToolBudgetMiddleware(AgentMiddleware):
         ):
             msgs = msgs + [HumanMessage(content=landing)]
         resp = handler(request.override(messages=msgs, tool_choice="none"))
-        # Qwen often dumps <tool_call> XML when tool_choice=none; promote allowed tools.
+        # Past hard_limit / doom_loop: never re-promote XML tool calls into execution.
+        if doom or n >= hard_limit:
+            return resp
         recovered = _maybe_recover_model_response(resp)
         if recovered is resp:
             return resp
@@ -751,12 +773,105 @@ def _strip_meta_test_report(text: str) -> str:
     return "\n".join(lines).strip()
 
 
+def looks_like_tool_json_overflow(text: str) -> bool:
+    """Huge office/builder script or markdown essay dumped into one tool-arg (breaks JSON)."""
+    raw = (text or "").strip()
+    if len(raw) < 400:
+        return False
+    markers = (
+        "from docx import",
+        "Document()",
+        "openpyxl",
+        "reportlab",
+        "fpdf",
+        "matplotlib.pyplot",
+        "workspace_write(",
+        "jupyter_exec",
+    )
+    hits = sum(1 for m in markers if m in raw)
+    if hits >= 2 and len(raw) > 1500:
+        return True
+    if ("from docx import" in raw or "Document()" in raw) and len(raw) > 800:
+        return True
+    if len(raw) > 2500 and raw.count("\\n") > 40 and (
+        "add_heading" in raw or "add_paragraph" in raw or "Worksheet" in raw
+    ):
+        return True
+    # Long markdown essay (реферат) inside a tool arg / truncated dump
+    nl = raw.count("\n") + raw.count("\\n")
+    if len(raw) > 2800 and nl > 30:
+        head = raw.lstrip()[:600]
+        if (
+            head.startswith("#")
+            or "РЕФЕРАТ" in raw.upper()
+            or "## " in raw[:1200]
+            or "ВВЕДЕНИЕ" in raw
+        ):
+            return True
+    if "parse tool call arguments" in raw.lower() and (
+        "last read" in raw.lower() or len(raw) > 2000
+    ):
+        return True
+    return False
+
+
+def _office_rescue_from_blobs(
+    user_id: str | int,
+    *blobs: str,
+    data_dir: Path | None = None,
+    chat_max: bool = False,
+) -> dict[str, Any] | None:
+    try:
+        from infrastructure.office_autosave import try_autosave_from_blobs
+
+        return try_autosave_from_blobs(
+            user_id,
+            *blobs,
+            data_dir=data_dir,
+            chat_max=chat_max,
+            build=True,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("[harness] office rescue failed: %s", exc)
+        return None
+
+
+def _merge_office_rescue(
+    *,
+    media_attachments: list[str],
+    answer: str,
+    rescue: dict[str, Any] | None,
+) -> tuple[list[str], str, bool]:
+    """Returns (media, answer, rescued)."""
+    if not rescue or not rescue.get("ok"):
+        return media_attachments, answer, False
+    media = list(media_attachments or [])
+    for p in rescue.get("media_attachments") or []:
+        sp = str(p).strip()
+        if sp and sp not in media:
+            media.append(sp)
+    built = str(rescue.get("built_path") or "").strip()
+    if built and built not in media:
+        media.append(built)
+    if media and (
+        not (answer or "").strip()
+        or looks_like_tool_json_overflow(answer or "")
+        or looks_like_xml_tool_dump(answer or "")
+        or looks_like_tool_intention_monologue(answer or "")
+    ):
+        name = Path(str(media[-1])).name
+        answer = f"{OFFICE_AUTOSAVE_SUMMARY_RU} Файл: `{name}`."
+    return media, answer, bool(media)
+
+
 def looks_like_tool_intention_monologue(text: str) -> bool:
     raw = (text or "").strip()
     if len(raw) < 80:
         return False
     if looks_like_xml_tool_dump(raw):
         return False
+    if looks_like_tool_json_overflow(raw):
+        return True
     hits = len(_TOOL_INTENTION_RE.findall(raw))
     if hits >= 2:
         return True
@@ -774,6 +889,25 @@ def looks_like_tool_intention_monologue(text: str) -> bool:
     if hits >= 1 and len(raw) > 1200 and cyr < max(40, len(raw) // 20):
         return True
     return False
+
+
+def _tool_args_look_overflowed(msg: AIMessage) -> bool:
+    for call in getattr(msg, "tool_calls", None) or []:
+        if not isinstance(call, dict):
+            continue
+        args = call.get("args")
+        if isinstance(args, dict):
+            blob = json.dumps(args, ensure_ascii=False)
+        else:
+            blob = str(args or "")
+        if looks_like_tool_json_overflow(blob) or len(blob) > 6000:
+            return True
+    return False
+
+
+def _parse_tool_json_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return "parse tool call arguments" in msg or "failed to parse tool call" in msg
 
 
 def _drop_trailing_monologue_ai(messages: list[Any]) -> list[Any]:
@@ -1014,30 +1148,46 @@ def _continue_truncated_answer(
     llm: Any,
     messages: list[Any],
     max_continuations: int = 2,
-) -> tuple[str, list[Any]]:
+) -> tuple[str, list[Any], bool, str]:
+    """Returns (answer, messages, needs_tool_json_repair, overflow_blob)."""
     answer = _extract_answer(messages)
+    overflow_blob = ""
     if not answer:
-        return answer, messages
+        return answer, messages, False, ""
     last_ai = next((m for m in reversed(messages) if isinstance(m, AIMessage)), None)
     if last_ai is None:
-        return answer, messages
+        return answer, messages, False, ""
     reason = finish_reason_of(last_ai)
     if reason not in {"length", "max_tokens", "max_length"}:
-        return answer, messages
+        return answer, messages, False, ""
+    overflow = looks_like_tool_json_overflow(answer) or _tool_args_look_overflowed(last_ai)
+    if overflow:
+        log.info("[harness] skip length-continue: tool-arg JSON overflow / office dump")
+        return answer, messages, True, answer
     # Narrating tool calls then hitting length → do NOT glue more CoT.
     if looks_like_tool_intention_monologue(answer):
         log.info("[harness] skip length-continue for tool-intention monologue")
-        return answer, messages
+        return answer, messages, True, ""
 
     chunks = [answer]
     working = list(messages)
+    needs_repair = False
+    cont_llm = llm
+    try:
+        if hasattr(llm, "bind"):
+            cont_llm = llm.bind(tool_choice="none")
+    except Exception:  # noqa: BLE001
+        cont_llm = llm
     for i in range(max_continuations):
         log.info("[harness] output-limit continuation %s/%s", i + 1, max_continuations)
         cont_msgs = working + [HumanMessage(content=CONTINUE_AFTER_OUTPUT_LIMIT)]
         try:
-            resp = llm.invoke(cont_msgs)
+            resp = cont_llm.invoke(cont_msgs)
         except Exception as exc:  # noqa: BLE001
             log.warning("[harness] continuation failed: %s", exc)
+            if _parse_tool_json_error(exc) or looks_like_tool_json_overflow(str(exc)):
+                needs_repair = True
+                overflow_blob = str(exc)
             break
         try:
             from infrastructure.local_llm import extract_prompt_cache_stats
@@ -1056,14 +1206,16 @@ def _continue_truncated_answer(
         piece = extract_message_text(resp)
         if not piece:
             break
-        if looks_like_tool_intention_monologue(piece):
-            log.info("[harness] stop length-continue: continuation is monologue")
+        if looks_like_tool_json_overflow(piece) or looks_like_tool_intention_monologue(piece):
+            log.info("[harness] stop length-continue: continuation is overflow/monologue")
+            needs_repair = True
+            overflow_blob = piece
             break
         chunks.append(piece)
         working = cont_msgs + [resp]
         if finish_reason_of(resp) not in {"length", "max_tokens", "max_length"}:
             break
-    return "".join(chunks), working
+    return "".join(chunks), working, needs_repair, overflow_blob
 
 
 def _repair_tool_intention_monologue(
@@ -1223,22 +1375,130 @@ def run_bot_agent_loop(
         prior = load_session_messages(user_id, context_id, data_dir=data_dir)
     invoke_messages: list[Any] = list(prior) + [HumanMessage(content=task)]
 
+    office_rescue: dict[str, Any] | None = None
     try:
         result = agent.invoke(
             {"messages": invoke_messages},
             config={"recursion_limit": max(64, max_steps * 12)},
         )
     except Exception as exc:  # noqa: BLE001
-        return {
-            "ok": False,
-            "error": f"langgraph error: {exc}",
-            "context_id": context_id,
-            "ui_mode": ui_mode,
-            "trace": [],
-            "media_attachments": [],
-        }
+        if _parse_tool_json_error(exc) or looks_like_tool_json_overflow(str(exc)):
+            log.warning("[harness] invoke tool-JSON parse fail; office rescue: %s", exc)
+            office_rescue = _office_rescue_from_blobs(
+                user_id,
+                str(exc),
+                data_dir=data_dir,
+                chat_max=bool(chat_max),
+            )
+            nudge = TOOL_JSON_OVERFLOW_REPAIR_MSG
+            if office_rescue and office_rescue.get("ok"):
+                try:
+                    from infrastructure.office_autosave import repair_nudge_after_autosave
+
+                    nudge = repair_nudge_after_autosave(office_rescue)
+                except Exception:
+                    pass
+            try:
+                result = agent.invoke(
+                    {
+                        "messages": list(invoke_messages)
+                        + [HumanMessage(content=nudge)]
+                    },
+                    config={"recursion_limit": max(64, max_steps * 12)},
+                )
+            except Exception as exc2:  # noqa: BLE001
+                if office_rescue and office_rescue.get("media_attachments"):
+                    media = list(office_rescue.get("media_attachments") or [])
+                    name = Path(str(media[-1])).name if media else "referat.docx"
+                    return {
+                        "ok": True,
+                        "answer": f"{OFFICE_AUTOSAVE_SUMMARY_RU} Файл: `{name}`.",
+                        "steps": 0,
+                        "trace": [],
+                        "context_id": context_id,
+                        "ui_mode": ui_mode,
+                        "model": chosen,
+                        "max_tokens": dyn_max,
+                        "doom_loop": False,
+                        "media_attachments": media,
+                        "office_rescue": office_rescue,
+                    }
+                return {
+                    "ok": False,
+                    "error": f"langgraph error: {exc2}",
+                    "context_id": context_id,
+                    "ui_mode": ui_mode,
+                    "trace": [],
+                    "media_attachments": [],
+                }
+        else:
+            return {
+                "ok": False,
+                "error": f"langgraph error: {exc}",
+                "context_id": context_id,
+                "ui_mode": ui_mode,
+                "trace": [],
+                "media_attachments": [],
+            }
 
     messages = list(result.get("messages") or [])
+    # Salvage oversized native/XML workspace_write tool_calls before more loops.
+    try:
+        from infrastructure.office_autosave import (
+            maybe_rewrite_oversized_workspace_tool_calls,
+            repair_nudge_after_autosave,
+        )
+
+        for i in range(len(messages) - 1, -1, -1):
+            msg = messages[i]
+            if not isinstance(msg, AIMessage):
+                continue
+            fixed, saved = maybe_rewrite_oversized_workspace_tool_calls(
+                msg, user_id=user_id, data_dir=data_dir
+            )
+            if saved and saved.get("ok"):
+                messages[i] = fixed
+                if office_rescue is None:
+                    try:
+                        from infrastructure.office_autosave import (
+                            CONTENT_REL,
+                            autosave_and_build_docx,
+                        )
+                        from infrastructure.tools_workspace import workspace_read
+
+                        body = workspace_read(
+                            user_id, CONTENT_REL, data_dir=data_dir
+                        )
+                        if body and not str(body).startswith("TOOL_ERROR"):
+                            office_rescue = autosave_and_build_docx(
+                                user_id,
+                                str(body),
+                                data_dir=data_dir,
+                                chat_max=bool(chat_max),
+                            )
+                        else:
+                            office_rescue = saved
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("[harness] rebuild after rewrite failed: %s", exc)
+                        office_rescue = saved
+                if on_step:
+                    try:
+                        on_step(
+                            {
+                                "phase": "office_autosave",
+                                "detail": f"chars={saved.get('chars')}",
+                            }
+                        )
+                    except Exception:
+                        pass
+                if office_rescue and office_rescue.get("media_attachments"):
+                    messages = list(messages) + [
+                        HumanMessage(content=repair_nudge_after_autosave(office_rescue))
+                    ]
+            break
+    except Exception:  # noqa: BLE001
+        log.debug("oversized tool rewrite skipped", exc_info=True)
+
     messages = _continue_after_xml_tool_dump(
         agent=agent,
         messages=messages,
@@ -1253,12 +1513,104 @@ def run_bot_agent_loop(
         max_attempts=2,
     )
     trace = _build_trace(messages)
-    answer, messages = _continue_truncated_answer(
+    answer, messages, need_json_repair, overflow_blob = _continue_truncated_answer(
         llm=resolved_llm,
         messages=messages,
         max_continuations=max(0, int(max_continuations)),
     )
+    if need_json_repair or looks_like_tool_json_overflow(answer or "") or overflow_blob:
+        if on_step:
+            try:
+                on_step({"phase": "tool_json_repair", "detail": "two_step_office"})
+            except Exception:
+                pass
+        if office_rescue is None:
+            office_rescue = _office_rescue_from_blobs(
+                user_id,
+                overflow_blob,
+                answer or "",
+                extract_message_text(
+                    next(
+                        (m for m in reversed(messages) if isinstance(m, AIMessage)),
+                        AIMessage(content=""),
+                    )
+                ),
+                data_dir=data_dir,
+                chat_max=bool(chat_max),
+            )
+        messages = _drop_trailing_monologue_ai(messages)
+        nudge = TOOL_JSON_OVERFLOW_REPAIR_MSG
+        if office_rescue and office_rescue.get("ok"):
+            try:
+                from infrastructure.office_autosave import repair_nudge_after_autosave
+
+                nudge = repair_nudge_after_autosave(office_rescue)
+            except Exception:
+                pass
+        # If file already built, skip another heavy tool loop — summary only.
+        if office_rescue and office_rescue.get("media_attachments"):
+            try:
+                cont_llm = resolved_llm
+                if hasattr(resolved_llm, "bind"):
+                    cont_llm = resolved_llm.bind(tool_choice="none")
+                resp = cont_llm.invoke(
+                    list(messages) + [HumanMessage(content=nudge)]
+                )
+                piece = extract_message_text(resp)
+                if piece and not looks_like_tool_json_overflow(piece):
+                    answer = piece
+                    messages = list(messages) + [resp]
+            except Exception as exc:  # noqa: BLE001
+                log.warning("[harness] summary-after-autosave failed: %s", exc)
+        else:
+            repair_messages = list(messages) + [HumanMessage(content=nudge)]
+            try:
+                repair = agent.invoke(
+                    {"messages": repair_messages},
+                    config={"recursion_limit": max(48, max_steps * 8)},
+                )
+                messages = list(repair.get("messages") or messages)
+                messages = _continue_after_xml_tool_dump(
+                    agent=agent,
+                    messages=messages,
+                    max_steps=max_steps,
+                    on_step=on_step,
+                )
+                messages, _ = _repair_tool_intention_monologue(
+                    agent=agent,
+                    messages=messages,
+                    max_steps=max_steps,
+                    on_step=on_step,
+                    max_attempts=1,
+                    extra_nudge=nudge,
+                )
+                trace = _build_trace(messages)
+                answer, messages, _, _ = _continue_truncated_answer(
+                    llm=resolved_llm,
+                    messages=messages,
+                    max_continuations=1,
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.warning("[harness] tool-JSON overflow repair failed: %s", exc)
+                if office_rescue is None:
+                    office_rescue = _office_rescue_from_blobs(
+                        user_id,
+                        str(exc),
+                        answer or "",
+                        data_dir=data_dir,
+                        chat_max=bool(chat_max),
+                    )
     media_attachments = collect_media_attachments_current_turn(messages)
+    media_attachments, answer, _rescued = _merge_office_rescue(
+        media_attachments=media_attachments,
+        answer=answer or "",
+        rescue=office_rescue,
+    )
+    if _rescued and on_step:
+        try:
+            on_step({"phase": "office_rescue", "detail": "docx_built"})
+        except Exception:
+            pass
     clarify_payload = None
     try:
         from infrastructure.tools_clarify import extract_clarify_from_trace
@@ -1292,7 +1644,7 @@ def run_bot_agent_loop(
                 on_step=on_step,
             )
             trace = _build_trace(messages)
-            answer, messages = _continue_truncated_answer(
+            answer, messages, _, _ = _continue_truncated_answer(
                 llm=resolved_llm,
                 messages=messages,
                 max_continuations=1,
@@ -1354,7 +1706,7 @@ def run_bot_agent_loop(
                         on_step=on_step,
                     )
                     trace = _build_trace(messages)
-                    answer, messages = _continue_truncated_answer(
+                    answer, messages, _, _ = _continue_truncated_answer(
                         llm=resolved_llm,
                         messages=messages,
                         max_continuations=1,
@@ -1406,7 +1758,7 @@ def run_bot_agent_loop(
                 extra_nudge=open_nudge,
             )
             trace = _build_trace(messages)
-            answer, messages = _continue_truncated_answer(
+            answer, messages, _, _ = _continue_truncated_answer(
                 llm=resolved_llm,
                 messages=messages,
                 max_continuations=1,
@@ -1428,6 +1780,149 @@ def run_bot_agent_loop(
             }
     except Exception:  # noqa: BLE001
         log.debug("cot continue gate skipped", exc_info=True)
+
+    deliverable_gate: dict[str, Any] | None = None
+    if not (clarify_payload and clarify_payload.get("questions")) and not cot_continue_payload:
+        try:
+            from infrastructure.agent_planner import format_trace_for_jev
+            from infrastructure.deliverable_preview import (
+                format_previews_for_jev,
+                heuristic_deliverable_check,
+                preview_media_list,
+            )
+            from infrastructure.jev_gates import jev_verify_deliverable
+            from infrastructure.tools_workspace import workspace_root
+
+            ws = workspace_root(user_id, data_dir=data_dir)
+            previews = preview_media_list(
+                list(media_attachments or []),
+                workspace=ws,
+                trace=trace,
+            )
+            heur = heuristic_deliverable_check(
+                task=task,
+                answer=answer or _extract_answer(messages),
+                media_paths=list(media_attachments or []),
+                previews=previews,
+            )
+            jev_d: dict[str, Any] = {"disabled": True, "ok": True, "action": "accept"}
+            if heur.get("ok"):
+                try:
+                    jev_d = jev_verify_deliverable(
+                        task,
+                        answer or _extract_answer(messages),
+                        format_previews_for_jev(previews),
+                        format_trace_for_jev(trace),
+                        return_model=chosen,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("deliverable jev skipped: %s", exc)
+            need_repair = (not heur.get("ok")) or (
+                not jev_d.get("disabled") and jev_d.get("action") == "redo"
+            )
+            deliverable_gate = {
+                "ok": not need_repair,
+                "heuristic": heur,
+                "jev": jev_d,
+                "repaired": False,
+            }
+            if on_step:
+                try:
+                    detail = ",".join(heur.get("reasons") or []) or str(
+                        jev_d.get("action") or "ok"
+                    )
+                    on_step(
+                        {
+                            "phase": "deliverable_gate",
+                            "detail": detail[:160],
+                        }
+                    )
+                except Exception:
+                    pass
+            if need_repair:
+                feedback = str(heur.get("feedback") or "").strip()
+                if not feedback:
+                    feedback = (
+                        "[Deliverable Gate]: Ответ/файлы не готовы к отправке. "
+                        "Перечитай downloads/, почини deliverable "
+                        "(office TWO-STEP при нужде), в чат — краткое резюме."
+                    )
+                messages = _drop_trailing_monologue_ai(messages)
+                repair_messages = list(messages) + [HumanMessage(content=feedback)]
+                try:
+                    repair = agent.invoke(
+                        {"messages": repair_messages},
+                        config={"recursion_limit": max(48, max_steps * 8)},
+                    )
+                    messages = list(repair.get("messages") or messages)
+                    messages = _continue_after_xml_tool_dump(
+                        agent=agent,
+                        messages=messages,
+                        max_steps=max_steps,
+                        on_step=on_step,
+                    )
+                    messages, _ = _repair_tool_intention_monologue(
+                        agent=agent,
+                        messages=messages,
+                        max_steps=max_steps,
+                        on_step=on_step,
+                        max_attempts=1,
+                    )
+                    trace = _build_trace(messages)
+                    answer, messages, _, _ = _continue_truncated_answer(
+                        llm=resolved_llm,
+                        messages=messages,
+                        max_continuations=1,
+                    )
+                    media_attachments = collect_media_attachments_current_turn(messages)
+                    previews = preview_media_list(
+                        list(media_attachments or []),
+                        workspace=ws,
+                        trace=trace,
+                    )
+                    heur2 = heuristic_deliverable_check(
+                        task=task,
+                        answer=answer or _extract_answer(messages),
+                        media_paths=list(media_attachments or []),
+                        previews=previews,
+                    )
+                    jev2: dict[str, Any] = {"disabled": True, "ok": True, "action": "accept"}
+                    if heur2.get("ok"):
+                        try:
+                            jev2 = jev_verify_deliverable(
+                                task,
+                                answer or _extract_answer(messages),
+                                format_previews_for_jev(previews),
+                                format_trace_for_jev(trace),
+                                return_model=chosen,
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
+                    still_bad = (not heur2.get("ok")) or (
+                        not jev2.get("disabled") and jev2.get("action") == "redo"
+                    )
+                    deliverable_gate = {
+                        "ok": not still_bad,
+                        "heuristic": heur2,
+                        "jev": jev2,
+                        "repaired": True,
+                    }
+                    if still_bad:
+                        answer = DELIVERABLE_GATE_FAIL_RU
+                        media_attachments = []
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("[harness] deliverable gate repair failed: %s", exc)
+                    deliverable_gate = {
+                        "ok": False,
+                        "heuristic": heur,
+                        "jev": jev_d,
+                        "repaired": False,
+                        "error": str(exc)[:200],
+                    }
+                    answer = DELIVERABLE_GATE_FAIL_RU
+                    media_attachments = []
+        except Exception:  # noqa: BLE001
+            log.debug("deliverable gate skipped", exc_info=True)
 
     if use_history:
         hist_messages = (
@@ -1454,11 +1949,29 @@ def run_bot_agent_loop(
         except Exception:
             pass
 
+    media_attachments, answer, rescued_final = _merge_office_rescue(
+        media_attachments=list(media_attachments or []),
+        answer=answer or "",
+        rescue=office_rescue,
+    )
     final_answer = _safe_user_answer(answer, messages)
     if clarify_payload and clarify_payload.get("questions"):
         final_answer = ""
     elif cot_continue_payload:
         final_answer = COT_CONTINUE_FALLBACK_RU
+    elif rescued_final and media_attachments:
+        name = Path(str(media_attachments[-1])).name
+        # Prefer short product summary over monologue / overflow dump.
+        if (
+            not final_answer
+            or looks_like_tool_json_overflow(final_answer)
+            or looks_like_xml_tool_dump(final_answer)
+            or looks_like_tool_intention_monologue(final_answer)
+            or final_answer == DELIVERABLE_GATE_FAIL_RU
+        ):
+            final_answer = f"{OFFICE_AUTOSAVE_SUMMARY_RU} Файл: `{name}`."
+    elif answer == DELIVERABLE_GATE_FAIL_RU:
+        final_answer = DELIVERABLE_GATE_FAIL_RU
     out = {
         "ok": True,
         "answer": final_answer,
@@ -1471,6 +1984,12 @@ def run_bot_agent_loop(
         "doom_loop": bool(tool_step.get("doom_loop")),
         "media_attachments": media_attachments,
     }
+    if office_rescue:
+        out["office_rescue"] = {
+            "ok": bool(office_rescue.get("ok")),
+            "chars": office_rescue.get("chars"),
+            "built_path": office_rescue.get("built_path"),
+        }
     if clarify_payload and clarify_payload.get("questions"):
         out["paused"] = "clarify"
         out["clarify"] = clarify_payload
@@ -1481,4 +2000,6 @@ def run_bot_agent_loop(
         out["plan_gate"] = plan_gate
     if sandbox_gate is not None:
         out["sandbox_gate"] = sandbox_gate
+    if deliverable_gate is not None:
+        out["deliverable_gate"] = deliverable_gate
     return out

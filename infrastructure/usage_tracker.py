@@ -659,15 +659,15 @@ def _append_event_unlocked(path: Path, event: dict[str, Any]) -> None:
 def read_live(*, data_dir: Path | None = None) -> dict[str, Any] | None:
     with _LOCK:
         isolated = _effective_data_dir(data_dir) is not None
-        if _use_postgres(data_dir):
+        # Hot path writes go to Redis/local JSON, not runtime_state in Postgres.
+        live = _read_live_unlocked(live_path(_effective_data_dir(data_dir)))
+        if live is None and _use_postgres(data_dir):
             try:
-                live = _pg_get_runtime("live")
-                if not isinstance(live, dict):
-                    live = None
+                pg_live = _pg_get_runtime("live")
+                if isinstance(pg_live, dict):
+                    live = pg_live
             except Exception:
-                live = _read_live_unlocked(live_path(_effective_data_dir(data_dir)))
-        else:
-            live = _read_live_unlocked(live_path(_effective_data_dir(data_dir)))
+                pass
         public = _live_public(live)
         if public is None and _QUEUE and not isolated:
             return {"queue": _queue_snapshot()}
@@ -683,16 +683,16 @@ def read_queue(*, data_dir: Path | None = None) -> list[dict[str, Any]]:
     with _LOCK:
         if _QUEUE:
             return _queue_snapshot()
-        if _use_postgres(data_dir):
-            try:
-                live = _pg_get_runtime("live")
-                if isinstance(live, dict) and isinstance(live.get("queue"), list):
-                    return [dict(x) for x in live["queue"] if isinstance(x, dict)]
-            except Exception:
-                pass
         live = _read_live_unlocked(live_path(_effective_data_dir(data_dir)))
         if live and isinstance(live.get("queue"), list):
             return [dict(x) for x in live["queue"] if isinstance(x, dict)]
+        if _use_postgres(data_dir):
+            try:
+                pg_live = _pg_get_runtime("live")
+                if isinstance(pg_live, dict) and isinstance(pg_live.get("queue"), list):
+                    return [dict(x) for x in pg_live["queue"] if isinstance(x, dict)]
+            except Exception:
+                pass
         return []
 
 

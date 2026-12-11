@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import base64
+import contextvars
+import ipaddress
 import json
 import os
 import re
+import socket
 import ssl
 import subprocess
 import tempfile
@@ -96,12 +99,48 @@ def _mcp_auth_headers(base_url: str) -> dict[str, str]:
     return {}
 
 
-_MEDIA_USER_ID = 0
+_MEDIA_USER_ID: contextvars.ContextVar[int] = contextvars.ContextVar("media_user_id", default=0)
 
 
 def set_media_user_id(user_id: int) -> None:
-    global _MEDIA_USER_ID
-    _MEDIA_USER_ID = int(user_id or 0)
+    _MEDIA_USER_ID.set(int(user_id or 0))
+
+
+def get_media_user_id() -> int:
+    return int(_MEDIA_USER_ID.get() or 0)
+
+
+def validate_public_http_url(url: str) -> str:
+    """Return cleaned URL or raise ValueError if scheme/host is not publicly safe."""
+    raw = (url or "").strip()
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("only http(s) URLs allowed")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("url host required")
+    if host in {"localhost", "metadata.google.internal"} or host.endswith(".localhost"):
+        raise ValueError("private/loopback hosts are blocked")
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
+    except socket.gaierror as exc:
+        raise ValueError(f"cannot resolve host: {host}") from exc
+    for info in infos:
+        ip_raw = info[4][0]
+        try:
+            ip = ipaddress.ip_address(ip_raw)
+        except ValueError:
+            continue
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            raise ValueError("private/loopback IP targets are blocked")
+    return raw
 
 
 def _ensure_media_dir() -> Path:
@@ -110,7 +149,7 @@ def _ensure_media_dir() -> Path:
 
 
 def _save_png_bytes(data: bytes, *, prefix: str = "plot", user_id: int | None = None) -> str:
-    uid = int(user_id if user_id is not None else _MEDIA_USER_ID or 0)
+    uid = int(user_id if user_id is not None else get_media_user_id() or 0)
     force_file = (os.getenv("TELEGRAM_BOT_MEDIA_FORCE_FILE") or "").strip() in {"1", "true", "yes"}
     try:
         from infrastructure.postgres_db import postgres_enabled, save_media_blob
@@ -594,9 +633,7 @@ def _strip_tags(fragment: str) -> str:
 
 
 def tool_fetch_url(url: str, max_chars: int = 8000) -> str:
-    url_s = (url or "").strip()
-    if not url_s.startswith(("http://", "https://")):
-        raise ValueError("url must be http(s)")
+    url_s = validate_public_http_url(url)
     max_chars = max(500, min(int(max_chars or 8000), 24_000))
     scraped = _scrapling_fetch(url_s, mode="get", css_selector="", max_chars=max_chars)
     if scraped is not None:
@@ -614,9 +651,7 @@ def tool_scrape_site(
     max_chars: int = 8000,
     mode: str = "fetch",
 ) -> str:
-    url_s = (url or "").strip()
-    if not url_s.startswith(("http://", "https://")):
-        raise ValueError("url must be http(s)")
+    url_s = validate_public_http_url(url)
     max_chars = max(500, min(int(max_chars or 8000), 24_000))
     mode_key = (mode or "fetch").strip().lower()
     if mode_key not in _SCRAPE_MODE_TOOL:
@@ -685,9 +720,7 @@ def _scrapling_cli_fetch(
 
 
 def tool_browser_navigate(url: str) -> str:
-    url_s = (url or "").strip()
-    if not url_s:
-        raise ValueError("url required")
+    url_s = validate_public_http_url(url)
     text = mcp_http_call(
         playwright_mcp_url(),
         "browser_navigate",

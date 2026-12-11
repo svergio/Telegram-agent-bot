@@ -183,9 +183,16 @@ def system_prompt_base_for_mode(ui_mode: int, *, chat_max: bool = False) -> str:
             "Python/алгоритм → jupyter_exec (jupyter-python, stateful REPL) или "
             "TDD sandbox-coding (RED→GREEN→REFACTOR, workspace_write+run); "
             "JS → workspace_write+workspace_run по sandbox-coding; "
-            "PDF/Excel/Word/файл-отчёт → office-docs: скрипт в scripts/ + workspace_run, "
-            "реальный бинарник в downloads/ (не workspace_write .pdf/.docx/.xlsx текстом); "
+            "мультифайл/рефакторинг кода или доков в workspace → serena_repl "
+            "(символьный find/rename/edit) вместо слепого workspace_edit; "
+            "PDF/Excel/Word/файл-отчёт ИЛИ длинный ответ (отчёт, большая таблица, "
+            "много секций, >~1000 символов структуры) → office-docs TWO-STEP: "
+            "сначала scripts/content.md (куски ≤2k в tool arg), потом короткий "
+            "scripts/build_*.py читает content → downloads/*.docx|xlsx|pdf + workspace_run; "
+            "НЕ пихай весь текст/скрипт в один tool-arg JSON; "
+            "не workspace_write .pdf/.docx/.xlsx текстом; "
             "в чат — только краткое резюме 2–4 предложения, не простыня документа; "
+            "при нужде load_skill(office-docs, ANTHROPIC_DOCX|XLSX|PDF.md); "
             "поиск в сети → web_search (SearXNG) по skill telegram-web-research "
             "(bangs, не цитировать сниппеты без fetch/scrape, cite URL); "
             "OSINT domain/IP/org → openosint (preload) + openosint_run/list_tools, "
@@ -206,7 +213,9 @@ def system_prompt_base_for_mode(ui_mode: int, *, chat_max: bool = False) -> str:
             "не мета-отчёт: без таблиц «Тест/PASS», Vision-QA, N/N PASS. "
             "Служебный разбор фото/кружка — только внутренний контекст, не отчёт по кадрам. "
             "Если не хватает критичных деталей (стиль/аудитория/формат/бренд) — "
-            "сначала clarify_ask_ (1–3 вопроса с вариантами), не гадай и не пиши англ. монолог."
+            "сначала clarify_ask_ (1–3 вопроса с вариантами) ОДИН раз за задачу; "
+            "после ответов пользователя не вызывай clarify_ask_ снова. "
+            "Не гадай и не пиши англ. монолог."
         )
     return (
         f"{who} "
@@ -218,9 +227,12 @@ def system_prompt_base_for_mode(ui_mode: int, *, chat_max: bool = False) -> str:
         "+ preload sdcpp-qwen-image / QWEN_PROMPT_PATTERNS; "
         "Python → jupyter_exec (jupyter-python) или TDD sandbox-coding (workspace_*); "
         "JS → workspace_write+workspace_run; "
-        "PDF/Excel/Word/файл-отчёт → office-docs: скрипт в scripts/ + workspace_run, "
-        "реальный бинарник в downloads/ (не workspace_write .pdf/.docx/.xlsx текстом); "
-        "в чат — только краткое резюме 2–4 предложения, не простыня документа; "
+        "мультифайл код/доки в workspace → serena_repl (не слепой workspace_edit); "
+        "PDF/Excel/Word/файл-отчёт ИЛИ длинный ответ (отчёт/таблица/много секций) → "
+        "office-docs TWO-STEP: content.md кусками ≤2k → короткий build_*.py → "
+        "downloads/ + workspace_run; не весь эссе в одном tool-arg; "
+        "в чат — краткое резюме 2–4 предложения, не простыня; "
+        "load_skill(office-docs, ANTHROPIC_DOCX|XLSX|PDF.md) при сложном формате; "
         "файл из Telegram в inbox/; ответный файл через downloads/ (авто-отправка). "
         "OpenOSINT только в MAX. "
         "Аниме/WAI недоступны в этом режиме. "
@@ -237,8 +249,9 @@ def system_prompt_base_for_mode(ui_mode: int, *, chat_max: bool = False) -> str:
         "«действия в кадре». "
         "Сложная задача: plan_write_ = шаги РЕШЕНИЯ задачи (не «открыть tool/написать файл»); "
         "обновляй plan_update_; при росте сложности — новый plan_write_. "
-        "Если не хватает критичных деталей — clarify_ask_ (вопросы с вариантами), "
-        "не гадай; запрещён англ. монолог «let me call…» вместо native tool_calls."
+        "Если не хватает критичных деталей — clarify_ask_ (вопросы с вариантами) "
+        "один раз за задачу; после ответов не вызывай clarify_ask_ снова. "
+        "Не гадай; запрещён англ. монолог «let me call…» вместо native tool_calls."
     )
 
 
@@ -259,7 +272,12 @@ def system_prompt_for_mode(ui_mode: int, *, chat_max: bool = False) -> str:
     return with_skills(base, names, chat_max=bool(chat_max))
 
 
-def _mode4_tools(int_ctx: InternalToolsContext, *, chat_max: bool = False) -> list:
+def _mode4_tools(
+    int_ctx: InternalToolsContext,
+    *,
+    chat_max: bool = False,
+    context_id: str = "",
+) -> list:
     from infrastructure.tools_clarify import build_clarify_tools
 
     external = build_external_tools()
@@ -270,10 +288,18 @@ def _mode4_tools(int_ctx: InternalToolsContext, *, chat_max: bool = False) -> li
             extra.append(internal[name])
     images = build_image_tools(chat_max=chat_max, user_id=int_ctx.user_id)
     skills = build_skill_tools(chat_max=chat_max, user_id=int_ctx.user_id)
-    workspace = build_workspace_tools(int_ctx.user_id)
+    workspace = build_workspace_tools(
+        int_ctx.user_id, chat_max=bool(chat_max), context_id=context_id
+    )
+    try:
+        from infrastructure.tools_serena import build_serena_tools
+
+        serena = build_serena_tools(int_ctx.user_id)
+    except Exception:
+        serena = []
     deep = build_deep_research_tool(user_id=int_ctx.user_id, chat_max=bool(chat_max))
     clarify = build_clarify_tools()
-    tools = external + extra + images + skills + workspace + clarify + [deep]
+    tools = external + extra + images + skills + workspace + list(serena) + clarify + [deep]
     if chat_max:
         tools = tools + build_openosint_tools(user_id=int_ctx.user_id)
     return tools
@@ -326,7 +352,10 @@ def build_tools_for_mode(
             )
         ) + build_clarify_tools()
     int_ctx = InternalToolsContext(user_id=user_id, chat_id=chat_id, backend=backend)
-    tools = _mode4_tools(int_ctx, chat_max=bool(chat_max) and mode == 4)
+    ctx_id = resolve_context_id(mode, chat_max=bool(chat_max) and mode == 4)
+    tools = _mode4_tools(
+        int_ctx, chat_max=bool(chat_max) and mode == 4, context_id=ctx_id
+    )
     try:
         from infrastructure.agent_planner import build_plan_tools
 
@@ -568,6 +597,21 @@ def run_agent_turn(
                 }
             )
     model = chat_model(chat_max=use_max) if mode == 4 else chat_model(chat_max=False)
+    ctx_id = resolve_context_id(mode, chat_max=use_max)
+    if mode == 4:
+        try:
+            from infrastructure.workspace_session_files import hydrate_workspace
+
+            hydrated = hydrate_workspace(user_id, ctx_id, data_dir=data_dir)
+            if on_step and int(hydrated.get("restored") or 0) > 0:
+                on_step(
+                    {
+                        "phase": "hydrate",
+                        "detail": f"restored {hydrated.get('restored')} files",
+                    }
+                )
+        except Exception:
+            pass
     result = run_bot_agent_loop(
         user_id=user_id,
         ui_mode=mode,

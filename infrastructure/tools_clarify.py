@@ -87,8 +87,10 @@ def build_clarify_tools() -> list:
           {"id":"q1","text":"...","options":["A","B","C"]}
         Each question needs 2–4 short options (Telegram buttons). User can also type custom.
 
-        Call at most once per turn. Do not call other tools in the same step after this.
-        After answers arrive, continue the real work (plan_write_ if multi-step).
+        Call at most ONCE per user task. Never call again after the user already answered
+        or skipped. Do not call other tools in the same step after this.
+        After answers arrive, continue the real work (plan_write_ if multi-step) —
+        do not re-ask the same questions.
         """
         payload = normalize_clarify_payload(summary, questions)
         if not payload["questions"]:

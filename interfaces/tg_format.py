@@ -1,14 +1,20 @@
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import re
 from typing import Any
 
 from telegram.constants import ParseMode
-from telegram.error import BadRequest
+from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
+
+from interfaces.tg_rate_limit import get_tg_write_gate
 
 logger = logging.getLogger("bot.tg_format")
+
+_SEND_ATTEMPTS = 4
+_RETRY_AFTER_CAP_S = 120.0
 
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 _CODE_FENCE_RE = re.compile(r"```(?:\w+)?\n?(.*?)```", re.DOTALL)
@@ -145,6 +151,52 @@ def split_answer_chunks(text: str, max_len: int = 1800) -> list[str]:
     return [c for c in chunks if c]
 
 
+async def _send_once(
+    bot: Any,
+    *,
+    chat_id: int,
+    text: str,
+    parse_mode: str | None,
+    reply_markup: Any,
+    reply_to_message_id: int | None,
+) -> Any:
+    kwargs: dict[str, Any] = {
+        "chat_id": chat_id,
+        "text": text,
+        "reply_markup": reply_markup,
+        "reply_to_message_id": reply_to_message_id,
+        "disable_web_page_preview": True,
+    }
+    if parse_mode:
+        kwargs["parse_mode"] = parse_mode
+    gate = get_tg_write_gate()
+    last_exc: BaseException | None = None
+    for attempt in range(1, _SEND_ATTEMPTS + 1):
+        try:
+            return await gate.call(lambda: bot.send_message(**kwargs), kind="deliver")
+        except BadRequest:
+            # BadRequest subclasses NetworkError in PTB — do not treat as transient.
+            raise
+        except RetryAfter as exc:
+            last_exc = exc
+            delay = float(getattr(exc, "retry_after", 1) or 1)
+            wait = min(max(delay, 0.5), _RETRY_AFTER_CAP_S)
+            logger.warning(
+                "send_message RetryAfter %.0fs (wait %.0fs attempt %s)",
+                delay,
+                wait,
+                attempt,
+            )
+            await asyncio.sleep(wait)
+        except (TimedOut, NetworkError) as exc:
+            last_exc = exc
+            if attempt >= _SEND_ATTEMPTS:
+                break
+            await asyncio.sleep(0.6 * attempt)
+    assert last_exc is not None
+    raise last_exc
+
+
 async def send_formatted_chunks(
     bot: Any,
     chat_id: int,
@@ -164,54 +216,57 @@ async def send_formatted_chunks(
         reply_id = reply_to_message_id if i == 0 else None
         html_text = markdown_to_tg_html(chunk)
         try:
-            msg = await bot.send_message(
+            msg = await _send_once(
+                bot,
                 chat_id=chat_id,
                 text=html_text,
                 parse_mode=ParseMode.HTML,
                 reply_markup=markup,
                 reply_to_message_id=reply_id,
-                disable_web_page_preview=True,
             )
         except BadRequest as exc:
             if reply_id is not None and is_reply_not_found(exc):
                 logger.info("reply target missing; retrying HTML without reply_to")
                 try:
-                    msg = await bot.send_message(
+                    msg = await _send_once(
+                        bot,
                         chat_id=chat_id,
                         text=html_text,
                         parse_mode=ParseMode.HTML,
                         reply_markup=markup,
                         reply_to_message_id=None,
-                        disable_web_page_preview=True,
                     )
                 except BadRequest:
                     logger.debug("HTML parse failed after reply drop; plain text", exc_info=True)
-                    msg = await bot.send_message(
+                    msg = await _send_once(
+                        bot,
                         chat_id=chat_id,
                         text=chunk[:4000],
+                        parse_mode=None,
                         reply_markup=markup,
                         reply_to_message_id=None,
-                        disable_web_page_preview=True,
                     )
             else:
                 logger.debug("HTML parse failed, falling back to plain text", exc_info=True)
                 try:
-                    msg = await bot.send_message(
+                    msg = await _send_once(
+                        bot,
                         chat_id=chat_id,
                         text=chunk[:4000],
+                        parse_mode=None,
                         reply_markup=markup,
                         reply_to_message_id=reply_id,
-                        disable_web_page_preview=True,
                     )
                 except BadRequest as exc2:
                     if reply_id is not None and is_reply_not_found(exc2):
                         logger.info("reply target missing on plain fallback; sending without reply_to")
-                        msg = await bot.send_message(
+                        msg = await _send_once(
+                            bot,
                             chat_id=chat_id,
                             text=chunk[:4000],
+                            parse_mode=None,
                             reply_markup=markup,
                             reply_to_message_id=None,
-                            disable_web_page_preview=True,
                         )
                     else:
                         raise

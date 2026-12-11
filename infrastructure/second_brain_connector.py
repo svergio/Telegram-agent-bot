@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import os
+import posixpath
 import re
 import sqlite3
 import ssl
@@ -118,17 +119,42 @@ def vault_url_path(rel_path: str, *, trailing_slash: bool = False) -> str:
     return encoded
 
 
+def normalize_vault_rel(rel_path: str) -> str:
+    raw = (rel_path or "").replace("\\", "/").strip()
+    while raw.startswith("./"):
+        raw = raw[2:]
+    norm = posixpath.normpath(raw.lstrip("/"))
+    if norm in {".", ""}:
+        return ""
+    return norm.lstrip("/")
+
+
 def is_protected_vault_rel(rel_path: str) -> bool:
-    norm = (rel_path or "").replace("\\", "/").lstrip("/")
+    norm = normalize_vault_rel(rel_path)
     if not norm:
         return False
+    parts = Path(norm).parts
+    if ".." in parts:
+        return True
+    if parts and parts[0] == ".obsidian":
+        return True
     if norm == "Важно" or norm.startswith("Важно/") or f"/Важно/" in f"/{norm}/":
         return True
-    if norm.startswith("Экспорты"):
+    if norm == "Экспорты" or norm.startswith("Экспорты/"):
         return True
     if norm.startswith("Raw/скрины/"):
         return True
+    if "/_machine/" in f"/{norm}/" or norm.startswith("_machine/"):
+        return True
     return False
+
+
+def assert_obsidian_readable(rel_path: str) -> None:
+    norm = normalize_vault_rel(rel_path)
+    if ".." in Path(norm).parts:
+        raise PermissionError(f"path traversal blocked: {rel_path}")
+    if is_protected_vault_rel(norm):
+        raise PermissionError(f"Reads from protected vault paths are forbidden: {rel_path}")
 
 
 def assert_obsidian_writable(rel_path: str) -> None:
@@ -509,7 +535,9 @@ def vault_grep(pattern: str, path: str = "", max_hits: int = 40, vault: Path | N
         raise ValueError("pattern required")
     max_hits = max(1, min(int(max_hits or 40), 120))
     vault = (vault or vault_root()).resolve()
-    rel_root = (path or "").strip().lstrip("/")
+    rel_root = normalize_vault_rel(path)
+    if rel_root:
+        assert_obsidian_readable(rel_root)
     root = (vault / rel_root).resolve() if rel_root else vault
     if vault not in root.parents and root != vault:
         raise PermissionError(f"path outside vault: {path}")
@@ -528,7 +556,7 @@ def vault_grep(pattern: str, path: str = "", max_hits: int = 40, vault: Path | N
             rel = md.relative_to(vault).as_posix()
         except ValueError:
             continue
-        if rel.startswith("Важно/") or "/_machine/" in f"/{rel}/":
+        if is_protected_vault_rel(rel):
             continue
         try:
             text = md.read_text(encoding="utf-8", errors="replace")
@@ -602,9 +630,10 @@ class SecondBrainConnector:
         return target
 
     def obsidian_get(self, rel_path: str, *, max_chars: int = 12000) -> tuple[int, str]:
-        rel = rel_path.strip().lstrip("/")
+        rel = normalize_vault_rel(rel_path)
         if not rel:
             raise ValueError("path is required")
+        assert_obsidian_readable(rel)
         try:
             status, body = self._request(
                 "GET",
@@ -613,6 +642,8 @@ class SecondBrainConnector:
                 timeout=5,
             )
             return status, body[:max_chars]
+        except PermissionError:
+            raise
         except Exception:
             target = self._vault_fs_path(rel)
             if not target.is_file():
@@ -620,12 +651,16 @@ class SecondBrainConnector:
             return 200, target.read_text(encoding="utf-8", errors="replace")[:max_chars]
 
     def obsidian_list(self, rel_path: str = "") -> tuple[int, str]:
-        rel = (rel_path or "").strip().lstrip("/")
+        rel = normalize_vault_rel(rel_path)
+        if rel:
+            assert_obsidian_readable(rel)
         try:
             encoded = vault_url_path(rel, trailing_slash=bool(rel))
             if rel and not rel.endswith("/"):
                 encoded = vault_url_path(rel, trailing_slash=True)
             return self._request("GET", f"/vault/{encoded}", accept="application/json", timeout=5)
+        except PermissionError:
+            raise
         except Exception:
             target = self._vault_fs_path(rel) if rel else self.vault
             if not target.is_dir():
@@ -633,7 +668,7 @@ class SecondBrainConnector:
             files = [
                 f"{p.name}/" if p.is_dir() else p.name
                 for p in sorted(target.iterdir())
-                if not p.name.startswith(".")
+                if not p.name.startswith(".") and not is_protected_vault_rel(f"{rel}/{p.name}" if rel else p.name)
             ]
             return 200, json.dumps({"files": files[:250]}, ensure_ascii=False)
 
@@ -643,20 +678,33 @@ class SecondBrainConnector:
             params = urllib.parse.urlencode(
                 {"query": query, "maxResults": max_results, "contextLength": 120, "maxMatchesPerFile": 5}
             )
-            return self._request(
+            status, body = self._request(
                 "POST",
                 f"/search/simple/?{params}",
                 body=b"",
                 content_type="text/plain",
                 timeout=6,
             )
+            try:
+                payload = json.loads(body)
+            except Exception:
+                return status, body
+            if isinstance(payload, list):
+                filtered = [
+                    item
+                    for item in payload
+                    if isinstance(item, dict)
+                    and not is_protected_vault_rel(str(item.get("filename") or item.get("path") or ""))
+                ]
+                return status, json.dumps(filtered[:max_results], ensure_ascii=False)
+            return status, body
         except Exception:
             q_low = (query or "").strip().casefold()
             hits: list[dict[str, str]] = []
             if q_low:
                 for md in self.vault.rglob("*.md"):
                     rel = md.relative_to(self.vault).as_posix()
-                    if rel.startswith("Важно/") or "/_machine/" in f"/{rel}/":
+                    if is_protected_vault_rel(rel):
                         continue
                     try:
                         txt = md.read_text(encoding="utf-8", errors="replace")

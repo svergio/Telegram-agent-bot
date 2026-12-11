@@ -209,20 +209,33 @@ def mark_status(draft_id: str, status: str, drafts_dir: Path | None = None) -> N
     return draft
 
 
+def _yaml_scalar(value: str) -> str:
+    text = str(value or "").replace("\r", " ").replace("\n", " ").strip()
+    text = text.replace('"', "'")
+    return f'"{text}"'
+
+
 def build_obsidian_markdown(draft: NoteDraft) -> str:
     body = draft.merged_body()
+    safe_tags = []
+    for raw in draft.tags or []:
+        tag = str(raw or "").replace("\r", " ").replace("\n", " ").strip()
+        if not tag or ":" in tag or tag.startswith("-"):
+            continue
+        safe_tags.append(tag[:64])
     tag_line = ""
-    if draft.tags:
-        tag_line = "tags:\n" + "\n".join(f"  - {t}" for t in draft.tags)
+    if safe_tags:
+        tag_line = "tags:\n" + "\n".join(f"  - {_yaml_scalar(t)}" for t in safe_tags)
     lines = ["---"]
     if draft.title:
-        lines.append(f"title: {draft.title}")
+        lines.append(f"title: {_yaml_scalar(draft.title)}")
     if tag_line:
         lines.append(tag_line)
     lines.append("---")
     lines.append("")
-    if draft.title and not body.lstrip().startswith("#"):
-        lines.append(f"# {draft.title}")
+    title = str(draft.title or "").replace("\r", " ").replace("\n", " ").strip()
+    if title and not body.lstrip().startswith("#"):
+        lines.append(f"# {title}")
         lines.append("")
     lines.append(body)
     return "\n".join(lines).strip() + "\n"

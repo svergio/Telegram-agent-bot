@@ -132,14 +132,19 @@ def build_internal_tools(ctx: InternalToolsContext) -> list:
     @tool
     def cancel_reminder(reminder_id: str) -> str:
         """Stop notifications for a reminder or timer by id."""
-        ok = reminder_use_case.cancel_reminder(backend, reminder_id)
+        ok = reminder_use_case.cancel_reminder(backend, reminder_id, user_id=uid)
         return json.dumps({"id": reminder_id, "cancelled": ok}, ensure_ascii=False)
 
     @tool
     def reschedule_reminder(reminder_id: str, trigger_at: str) -> str:
         """Move an existing reminder/timer to a new future ISO trigger_at; clears sent stages."""
         try:
-            payload = reminder_use_case.reschedule_reminder(backend, reminder_id, trigger_at)
+            payload = reminder_use_case.reschedule_reminder(
+                backend,
+                reminder_id,
+                trigger_at,
+                user_id=uid,
+            )
         except ValueError as exc:
             return json.dumps(
                 {"ok": False, "id": reminder_id, "error": str(exc)},

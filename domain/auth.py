@@ -109,7 +109,10 @@ def _auth_use_postgres(backend: str | None) -> bool:
 class AuthorizedUsersStore:
     def __init__(self, redis_url: str | None = None, *, backend: str | None = None):
         self._backend = "postgres" if _auth_use_postgres(backend) else "file"
-        self._redis_url = (redis_url or os.getenv("REDIS_URL") or "").strip() or None
+        if redis_url is None and backend == "file":
+            self._redis_url = None
+        else:
+            self._redis_url = (redis_url if redis_url is not None else os.getenv("REDIS_URL") or "").strip() or None
         self._redis: Any = None
         self._mem: set[int] = set() if self._backend == "postgres" else _load_file_ids()
 
@@ -118,9 +121,14 @@ class AuthorizedUsersStore:
             return self._redis
         if not self._redis_url:
             return None
-        import redis
-
-        self._redis = redis.from_url(self._redis_url, decode_responses=True)
+        try:
+            import redis
+        except ImportError:
+            return None
+        try:
+            self._redis = redis.from_url(self._redis_url, decode_responses=True)
+        except Exception:
+            return None
         return self._redis
 
     def _hydrate_from_redis_if_empty(self) -> None:

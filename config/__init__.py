@@ -545,6 +545,14 @@ def paywall_enabled() -> bool:
     return _env_bool("PAYWALL_ENABLED", "1")
 
 
+def demo_topup_enabled() -> bool:
+    return _env_bool("DEMO_TOPUP_ENABLED", "0")
+
+
+def demo_topup_max_amount() -> int:
+    return max(0, _paywall_int("DEMO_TOPUP_MAX_AMOUNT", 2000))
+
+
 def tos_required() -> bool:
     raw = env("TOS_REQUIRED", "").strip().lower()
     if raw:
@@ -627,3 +635,64 @@ def payment_url() -> str:
 
 def profile_banner_path() -> str:
     return env("PROFILE_BANNER_PATH", "").strip()
+
+
+def paywall_window_hours() -> int:
+    return max(1, _paywall_int("PAYWALL_WINDOW_HOURS", 5))
+
+
+def paywall_month_day_factor() -> int:
+    return max(1, _paywall_int("PAYWALL_MONTH_DAY_FACTOR", 15))
+
+
+def paywall_free_5h_resets_per_day() -> int:
+    return max(0, _paywall_int("PAYWALL_FREE_5H_RESETS_PER_DAY", 1))
+
+
+def paywall_vip_mult() -> int:
+    return max(1, _paywall_int("PAYWALL_VIP_MULT", 5))
+
+
+def paywall_max_mult() -> int:
+    return max(1, _paywall_int("PAYWALL_MAX_MULT", 20))
+
+
+def partner_rate_percent() -> int:
+    return max(0, min(100, _paywall_int("PARTNER_RATE_PERCENT", 50)))
+
+
+def partner_withdraw_min_rub() -> int:
+    return max(0, _paywall_int("PARTNER_WITHDRAW_MIN_RUB", 2000))
+
+
+def shop_price(sku: str, default: int) -> int:
+    key = f"SHOP_PRICE_{sku.upper()}"
+    return max(0, _paywall_int(key, default))
+
+
+def upsell_session_idle_hours() -> float:
+    raw = env("UPSELL_SESSION_IDLE_HOURS", "6")
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 6.0
+
+
+def upsell_timer_hours() -> float:
+    raw = env("UPSELL_TIMER_HOURS", "12")
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 12.0
+
+
+def upsell_cooldown_minutes() -> int:
+    return max(0, _paywall_int("UPSELL_COOLDOWN_MINUTES", 180))
+
+
+def upsell_snooze_hours() -> float:
+    raw = env("UPSELL_SNOOZE_HOURS", "6")
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 6.0

@@ -23,10 +23,15 @@ from interfaces.keyboards import (
     CB_CLARIFY_SKIP,
     CB_COT_ABORT,
     CB_COT_CONTINUE,
+    clarify_active_question,
     clarify_questions_keyboard,
     cot_continue_keyboard,
 )
-from interfaces.telegram_handlers import _merge_clarify_into_task
+from interfaces.telegram_handlers import (
+    _clarify_all_answered,
+    _format_clarify_message,
+    _merge_clarify_into_task,
+)
 
 
 def test_normalize_clarify_payload():
@@ -67,10 +72,50 @@ def test_clarify_keyboard_callbacks():
     assert CB_CLARIFY_SKIP in datas
 
 
+def test_clarify_keyboard_one_question_at_a_time():
+    qs = [
+        {"id": "q1", "text": "Аудитория?", "options": ["B2B", "B2C"]},
+        {"id": "q2", "text": "Формат?", "options": ["Пост", "Баннер"]},
+        {"id": "q3", "text": "Тон?", "options": ["Строгий", "Лёгкий"]},
+    ]
+    kb0 = clarify_questions_keyboard(qs)
+    datas0 = [btn.callback_data for row in kb0.inline_keyboard for btn in row]
+    assert any(d.startswith(f"{CB_CLARIFY_OPT}q1:") for d in datas0)
+    assert not any(d.startswith(f"{CB_CLARIFY_OPT}q2:") for d in datas0)
+    assert not any(d.startswith(f"{CB_CLARIFY_OPT}q3:") for d in datas0)
+
+    kb1 = clarify_questions_keyboard(qs, answers={"q1": "B2C"})
+    datas1 = [btn.callback_data for row in kb1.inline_keyboard for btn in row]
+    assert any(d.startswith(f"{CB_CLARIFY_OPT}q2:") for d in datas1)
+    assert not any(d.startswith(f"{CB_CLARIFY_OPT}q1:") for d in datas1)
+
+    assert clarify_active_question(qs, {"q1": "B2C", "q2": "Пост"})["id"] == "q3"
+    assert clarify_active_question(qs, {"q1": "a", "q2": "b", "q3": "c"}) is None
+    assert _clarify_all_answered(
+        {"questions": qs, "answers": {"q1": "a", "q2": "b", "q3": "c"}}
+    )
+
+
+def test_format_clarify_message_shows_current_only():
+    payload = {
+        "summary": "Нужен стиль",
+        "questions": [
+            {"id": "q1", "text": "Аудитория?", "options": ["B2B", "B2C"]},
+            {"id": "q2", "text": "Формат?", "options": ["Пост", "Баннер"]},
+        ],
+        "answers": {"q1": "B2C"},
+    }
+    text = _format_clarify_message(payload)
+    assert "Вопрос 2/2" in text
+    assert "Формат?" in text
+    assert "B2C" in text
+
+
 def test_merge_clarify_into_task():
     merged = _merge_clarify_into_task("Сделай рекламу", {"q1": "B2C"})
     assert "Сделай рекламу" in merged
     assert "B2C" in merged
+    assert "Запрещено снова вызывать clarify_ask_" in merged
     skipped = _merge_clarify_into_task("Сделай рекламу", {}, skipped=True)
     assert "пропустил" in skipped.lower()
 

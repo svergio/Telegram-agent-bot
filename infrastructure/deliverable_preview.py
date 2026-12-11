@@ -1,0 +1,348 @@
+from __future__ import annotations
+
+import json
+import logging
+import re
+from pathlib import Path
+from typing import Any
+
+log = logging.getLogger(__name__)
+
+_PREVIEW_MAX = 4000
+_OFFICE_EXTS = {".pdf", ".docx", ".xlsx"}
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+_TEXT_EXTS = {
+    ".md",
+    ".txt",
+    ".csv",
+    ".py",
+    ".js",
+    ".ts",
+    ".json",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".html",
+    ".css",
+    ".c",
+    ".cpp",
+    ".h",
+    ".hpp",
+    ".rs",
+    ".go",
+    ".sh",
+}
+
+_OFFICE_TASK_RE = re.compile(
+    r"(?i)\b("
+    r"docx|xlsx|pdf|excel|word|"
+    r"реферат|отчет|отчёт|доклад|"
+    r"файл[\w\-]*|документ|"
+    r"таблиц\w*|презентац\w*"
+    r")\b"
+)
+
+
+def office_intent(task: str) -> bool:
+    return bool(_OFFICE_TASK_RE.search(task or ""))
+
+
+def _truncate(text: str, limit: int = _PREVIEW_MAX) -> str:
+    raw = (text or "").strip()
+    if len(raw) <= limit:
+        return raw
+    return raw[: limit - 1].rstrip() + "…"
+
+
+def resolve_media_path(path: str, *, workspace: Path | None = None) -> Path | None:
+    raw = (path or "").strip()
+    if not raw or raw.startswith("pg://"):
+        return None
+    p = Path(raw)
+    if p.is_file():
+        return p.resolve()
+    if workspace is not None:
+        rel = raw[2:] if raw.startswith("./") else raw
+        cand = (workspace / rel).resolve()
+        try:
+            cand.relative_to(workspace.resolve())
+        except ValueError:
+            return None
+        if cand.is_file():
+            return cand
+        if not Path(rel).is_absolute():
+            alt = (workspace / "downloads" / Path(rel).name).resolve()
+            try:
+                alt.relative_to(workspace.resolve())
+            except ValueError:
+                return None
+            if alt.is_file():
+                return alt
+    return None
+
+
+def _preview_docx(path: Path) -> str:
+    from docx import Document
+
+    doc = Document(str(path))
+    parts: list[str] = []
+    for p in doc.paragraphs:
+        t = (p.text or "").strip()
+        if t:
+            parts.append(t)
+        if sum(len(x) for x in parts) > _PREVIEW_MAX:
+            break
+    return _truncate("\n".join(parts))
+
+
+def _preview_xlsx(path: Path) -> str:
+    from openpyxl import load_workbook
+
+    wb = load_workbook(str(path), read_only=True, data_only=True)
+    try:
+        ws = wb.active
+        rows: list[str] = []
+        for i, row in enumerate(ws.iter_rows(values_only=True)):
+            if i >= 40:
+                break
+            cells = ["" if c is None else str(c) for c in row[:12]]
+            if any(cells):
+                rows.append("\t".join(cells))
+        return _truncate("\n".join(rows))
+    finally:
+        wb.close()
+
+
+def _preview_pdf(path: Path) -> str:
+    from pypdf import PdfReader
+
+    reader = PdfReader(str(path))
+    parts: list[str] = []
+    for page in reader.pages[:6]:
+        try:
+            t = page.extract_text() or ""
+        except Exception:
+            t = ""
+        if t.strip():
+            parts.append(t.strip())
+        if sum(len(x) for x in parts) > _PREVIEW_MAX:
+            break
+    return _truncate("\n\n".join(parts))
+
+
+def _preview_text(path: Path) -> str:
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return f"(read error: {exc})"
+    return _truncate(raw)
+
+
+def _what_i_see_from_trace(trace: list[dict[str, Any]] | None, path: str) -> str:
+    name = Path(path).name.lower()
+    for step in reversed(trace or []):
+        if not isinstance(step, dict):
+            continue
+        blob = str(step.get("result") or "")
+        if "what_i_see" not in blob:
+            continue
+        if name and name not in blob.lower() and path not in blob:
+            # still accept last vision if path not echoed
+            pass
+        m = re.search(r'"what_i_see"\s*:\s*"((?:\\.|[^"\\])*)"', blob)
+        if m:
+            try:
+                return _truncate(json.loads(f'"{m.group(1)}"'))
+            except Exception:
+                return _truncate(m.group(1))
+        m2 = re.search(r"what_i_see[\"']?\s*[:=]\s*[\"'](.{20,800})", blob, re.I | re.S)
+        if m2:
+            return _truncate(m2.group(1))
+    return ""
+
+
+def preview_one(
+    path: str,
+    *,
+    workspace: Path | None = None,
+    trace: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    resolved = resolve_media_path(path, workspace=workspace)
+    info: dict[str, Any] = {
+        "path": path,
+        "resolved": str(resolved) if resolved else "",
+        "name": Path(path).name,
+        "ext": Path(path).suffix.lower(),
+        "exists": bool(resolved and resolved.is_file()),
+        "size_bytes": 0,
+        "preview": "",
+        "error": "",
+    }
+    if not resolved:
+        info["error"] = "missing"
+        return info
+    try:
+        info["size_bytes"] = int(resolved.stat().st_size)
+    except OSError as exc:
+        info["error"] = f"stat: {exc}"
+        return info
+    if info["size_bytes"] <= 0:
+        info["error"] = "empty"
+        return info
+    ext = info["ext"]
+    try:
+        if ext == ".docx":
+            info["preview"] = _preview_docx(resolved)
+        elif ext == ".xlsx":
+            info["preview"] = _preview_xlsx(resolved)
+        elif ext == ".pdf":
+            info["preview"] = _preview_pdf(resolved)
+        elif ext in _TEXT_EXTS:
+            info["preview"] = _preview_text(resolved)
+        elif ext in _IMAGE_EXTS:
+            seen = _what_i_see_from_trace(trace, path)
+            info["preview"] = seen or f"(image {info['name']}, {info['size_bytes']} bytes)"
+        else:
+            info["preview"] = f"(binary {ext or 'unknown'}, {info['size_bytes']} bytes)"
+    except Exception as exc:  # noqa: BLE001
+        log.debug("preview failed path=%s: %s", path, exc)
+        info["error"] = f"preview: {exc}"
+        info["preview"] = ""
+    return info
+
+
+def preview_media_list(
+    paths: list[str],
+    *,
+    workspace: Path | None = None,
+    trace: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for raw in paths or []:
+        p = str(raw or "").strip()
+        if not p:
+            continue
+        out.append(preview_one(p, workspace=workspace, trace=trace))
+        if len(out) >= 12:
+            break
+    return out
+
+
+def format_previews_for_jev(previews: list[dict[str, Any]]) -> str:
+    lines: list[str] = []
+    for i, p in enumerate(previews[:8]):
+        lines.append(
+            f"[{i}] name={p.get('name')} ext={p.get('ext')} "
+            f"exists={p.get('exists')} size={p.get('size_bytes')} err={p.get('error') or '-'}"
+        )
+        prev = str(p.get("preview") or "").strip()
+        if prev:
+            lines.append(prev[:1500])
+    return "\n".join(lines) if lines else "(no files)"
+
+
+def heuristic_deliverable_check(
+    *,
+    task: str,
+    answer: str,
+    media_paths: list[str],
+    previews: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Deterministic pre-send checks. ok=False → must repair/block."""
+    text = (answer or "").strip()
+    task_s = (task or "").strip()
+    paths = [str(p).strip() for p in (media_paths or []) if str(p).strip()]
+    previews = list(previews or [])
+    reasons: list[str] = []
+
+    try:
+        from infrastructure.agent_harness import (
+            looks_like_tool_intention_monologue,
+            looks_like_tool_json_overflow,
+            looks_like_xml_tool_dump,
+        )
+    except Exception:  # noqa: BLE001
+        looks_like_tool_intention_monologue = lambda _t: False  # noqa: E731
+        looks_like_tool_json_overflow = lambda _t: False  # noqa: E731
+        looks_like_xml_tool_dump = lambda _t: False  # noqa: E731
+
+    if not text or len(text) < 8:
+        reasons.append("empty_or_tiny_answer")
+    if looks_like_xml_tool_dump(text):
+        reasons.append("xml_tool_dump")
+    if looks_like_tool_json_overflow(text):
+        reasons.append("tool_json_overflow")
+    if looks_like_tool_intention_monologue(text):
+        reasons.append("tool_intention_monologue")
+
+    try:
+        from infrastructure.agent_harness import _strip_meta_test_report
+
+        stripped = _strip_meta_test_report(text)
+        if text and len(stripped) < max(40, len(text) // 5) and (
+            "pass" in text.lower() or "vision-qa" in text.lower() or "тест" in text.lower()
+        ):
+            reasons.append("meta_report_only")
+    except Exception:
+        pass
+
+    want_office = office_intent(task_s)
+    office_ok = [
+        p
+        for p in previews
+        if p.get("exists")
+        and int(p.get("size_bytes") or 0) > 0
+        and str(p.get("ext") or "").lower() in _OFFICE_EXTS
+        and not p.get("error")
+    ]
+    any_ok = [
+        p
+        for p in previews
+        if p.get("exists") and int(p.get("size_bytes") or 0) > 0 and not p.get("error")
+    ]
+    broken_office = [
+        p
+        for p in previews
+        if str(p.get("ext") or "").lower() in _OFFICE_EXTS
+        and (not p.get("exists") or int(p.get("size_bytes") or 0) <= 0 or p.get("error"))
+    ]
+
+    if want_office and not office_ok and not any(
+        Path(p).suffix.lower() in _OFFICE_EXTS for p in paths
+    ):
+        reasons.append("office_intent_no_file")
+    if want_office and paths and not office_ok and broken_office:
+        reasons.append("office_file_broken")
+    if want_office and not paths and len(text) > 900:
+        reasons.append("office_wall_of_text_no_file")
+    if office_ok and len(text) > 1200:
+        reasons.append("chat_essay_despite_file")
+
+    ok = not reasons
+    feedback = ""
+    if not ok:
+        bits = []
+        if "office_intent_no_file" in reasons or "office_wall_of_text_no_file" in reasons:
+            bits.append(
+                "Нужен реальный файл в downloads/ (.docx/.xlsx/.pdf): "
+                "TWO-STEP content.md кусками ≤2k → короткий build_*.py → workspace_run."
+            )
+        if "office_file_broken" in reasons:
+            bits.append("Файл битый/пустой — пересобери бинарник через workspace_run.")
+        if "chat_essay_despite_file" in reasons:
+            bits.append("В чат только краткое резюме 2–4 предложения + имя файла.")
+        if "tool_json_overflow" in reasons or "xml_tool_dump" in reasons:
+            bits.append("Не пихай весь документ в один tool-arg; исправь доставку файла.")
+        if "tool_intention_monologue" in reasons or "meta_report_only" in reasons:
+            bits.append("Убери монолог/мета-отчёт; отдай готовый продукт пользователю.")
+        if "empty_or_tiny_answer" in reasons:
+            bits.append("Ответ пустой — напиши короткое резюме после доставки.")
+        feedback = "[Deliverable Gate]: " + " ".join(bits or reasons)
+    return {
+        "ok": ok,
+        "reasons": reasons,
+        "feedback": feedback,
+        "office_intent": want_office,
+        "office_files_ok": len(office_ok),
+        "files_ok": len(any_ok),
+    }

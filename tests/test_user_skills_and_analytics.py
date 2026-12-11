@@ -158,27 +158,31 @@ def test_analytics_shape_smoke(tmp_path: Path, monkeypatch):
         user_profile.reset_profile_store(None)
 
 
-def test_layout_has_no_calendar_nav():
+def test_layout_has_calendar_nav():
     layout = Path(__file__).resolve().parent.parent / "web" / "templates" / "layout.html"
     text = layout.read_text(encoding="utf-8")
-    assert 'data-nav="/calendar"' not in text
-    assert ">Calendar<" not in text
+    assert 'data-nav="/calendar"' in text
+    assert ">Calendar<" in text
     assert 'data-nav="/"' in text
     assert 'data-nav="/partners"' in text
     assert 'data-nav="/usage"' in text
     assert 'data-nav="/users"' in text
     assert 'data-nav="/jobs"' in text
+    assert "adminFetch" in text
 
 
 def test_partners_and_usage_pages_render(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "")
+    monkeypatch.setattr("web.api.WEB_ADMIN_TOKEN", "test-admin")
+    monkeypatch.setattr("web.main.WEB_ADMIN_TOKEN", "test-admin")
     from fastapi.testclient import TestClient
 
     from web.main import app
 
     client = TestClient(app)
-    r1 = client.get("/partners")
-    r2 = client.get("/usage")
+    headers = {"X-Admin-Token": "test-admin"}
+    r1 = client.get("/partners", headers=headers)
+    r2 = client.get("/usage", headers=headers)
     assert r1.status_code == 200
     assert r2.status_code == 200
     assert "Top referrers" in r1.text
@@ -187,6 +191,8 @@ def test_partners_and_usage_pages_render(monkeypatch):
 
 def test_analytics_api_route_smoke(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "")
+    monkeypatch.setattr("web.api.WEB_ADMIN_TOKEN", "test-admin")
+    monkeypatch.setattr("web.main.WEB_ADMIN_TOKEN", "test-admin")
     from fastapi.testclient import TestClient
 
     from web.main import app
@@ -212,7 +218,7 @@ def test_analytics_api_route_smoke(monkeypatch):
         },
     )
     client = TestClient(app)
-    r = client.get("/api/analytics")
+    r = client.get("/api/analytics", headers={"X-Admin-Token": "test-admin"})
     assert r.status_code == 200
     data = r.json()
     assert set(data) >= {"partners", "quotas", "tools", "skills", "resources"}

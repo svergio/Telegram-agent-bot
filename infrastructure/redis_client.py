@@ -15,13 +15,17 @@ def redis_url() -> str | None:
 
         return (REDIS_URL or "").strip() or None
     except Exception:
+        pass
+    try:
+        import os
+
+        return (os.getenv("REDIS_URL") or "").strip() or None
+    except Exception:
         return None
 
 
 def get_redis(*, force: bool = False) -> Any | None:
     global _CLIENT, _FAILED
-    if _FAILED and not force:
-        return None
     if _CLIENT is not None and not force:
         return _CLIENT
     url = redis_url()

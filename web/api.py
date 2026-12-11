@@ -1,7 +1,9 @@
 import logging
 import os
+import secrets
 import subprocess
-from collections import defaultdict
+import time
+from collections import defaultdict, deque
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -10,6 +12,8 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 
 log = logging.getLogger(__name__)
 _CLIENT_ERR = "internal error — check server logs"
+_HEALTH_CACHE: dict[str, object] = {"ts": 0.0, "payload": None}
+_HEALTH_CACHE_TTL_SEC = 60.0
 
 from infrastructure import reminder_repo
 from infrastructure.admin_inspector import (
@@ -33,16 +37,56 @@ from .config import (
     WEB_ADMIN_TOKEN,
 )
 
-router = APIRouter(prefix="/api", tags=["api"])
+
+def _admin_token_ok(provided: str | None) -> bool:
+    expected = (WEB_ADMIN_TOKEN or "").strip()
+    got = (provided or "").strip()
+    if not expected:
+        return False
+    try:
+        return secrets.compare_digest(got.encode("utf-8"), expected.encode("utf-8"))
+    except Exception:
+        return False
+
+
+def _extract_admin_token(
+    request: Request,
+    x_admin_token: str | None = None,
+) -> str | None:
+    if x_admin_token and str(x_admin_token).strip():
+        return str(x_admin_token).strip()
+    qp = request.query_params.get("token")
+    if qp and str(qp).strip():
+        return str(qp).strip()
+    cookie = request.cookies.get("admin_token")
+    if cookie and str(cookie).strip():
+        return str(cookie).strip()
+    return None
+
+
+async def require_admin(
+    request: Request,
+    x_admin_token: str | None = Header(None, alias="X-Admin-Token"),
+):
+    if WEB_ADMIN_TOKEN:
+        token = _extract_admin_token(request, x_admin_token)
+        if not _admin_token_ok(token):
+            raise HTTPException(status_code=403, detail="Forbidden")
+        return
+    host = request.client.host if request.client else ""
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        raise HTTPException(status_code=403, detail="Admin allowed only from localhost")
+
+
+router = APIRouter(prefix="/api", tags=["api"], dependencies=[Depends(require_admin)])
 
 
 def _tail_lines(path: Path, n: int) -> list[str]:
     if not path.is_file() or n <= 0:
         return []
     try:
-        text = path.read_text(encoding="utf-8", errors="ignore")
-        lines = text.splitlines()
-        return lines[-n:] if len(lines) > n else lines
+        with path.open("r", encoding="utf-8", errors="ignore") as fh:
+            return list(deque(fh, maxlen=n))
     except OSError:
         return []
 
@@ -175,17 +219,17 @@ def _mainw_health() -> dict:
     return out
 
 
-@router.get("/health")
-def get_health():
-    result = {}
+def _probe_external_health() -> dict:
+    result: dict = {}
     if GROQ_API_KEY:
         try:
             from groq import Groq
+
             client = Groq(api_key=GROQ_API_KEY)
             client.models.list()
             result["groq"] = "ok"
-        except Exception as e:
-            log.exception("groq health check failed: %s", e)
+        except Exception:
+            log.exception("groq health check failed")
             result["groq"] = "error"
             result["groq_detail"] = _CLIENT_ERR
     else:
@@ -198,13 +242,29 @@ def get_health():
             )
             result["telegram"] = "ok" if r.status_code == 200 else "error"
             if result["telegram"] == "error":
-                result["telegram_detail"] = r.text[:200] if r.text else str(r.status_code)
-        except Exception as e:
-            log.exception("telegram health check failed: %s", e)
+                result["telegram_detail"] = _CLIENT_ERR
+        except Exception:
+            log.exception("telegram health check failed")
             result["telegram"] = "error"
             result["telegram_detail"] = _CLIENT_ERR
     else:
         result["telegram"] = "skipped"
+    return result
+
+
+@router.get("/health")
+def get_health():
+    now = time.monotonic()
+    cached_ts = float(_HEALTH_CACHE.get("ts") or 0.0)
+    cached_payload = _HEALTH_CACHE.get("payload")
+    if (
+        isinstance(cached_payload, dict)
+        and cached_ts
+        and (now - cached_ts) < _HEALTH_CACHE_TTL_SEC
+    ):
+        return dict(cached_payload)
+
+    result = _probe_external_health()
 
     mainw = _mainw_health()
     result["mainw"] = mainw.get("status", "error")
@@ -252,8 +312,14 @@ def get_health():
             import redis
 
             client = redis.from_url(REDIS_URL, decode_responses=True)
-            client.ping()
-            result["redis"] = "ok"
+            try:
+                client.ping()
+                result["redis"] = "ok"
+            finally:
+                try:
+                    client.close()
+                except Exception:
+                    pass
         except Exception as exc:
             log.exception("redis health failed: %s", exc)
             result["redis"] = "error"
@@ -283,6 +349,9 @@ def get_health():
         log.exception("jev health failed: %s", exc)
         result["jev"] = "error"
         result["jev_detail"] = _CLIENT_ERR
+
+    _HEALTH_CACHE["ts"] = now
+    _HEALTH_CACHE["payload"] = dict(result)
     return result
 
 
@@ -463,18 +532,7 @@ def get_calendar(
     return reminders
 
 
-async def require_admin(request: Request, x_admin_token: str | None = Header(None, alias="X-Admin-Token")):
-    if WEB_ADMIN_TOKEN:
-        token = x_admin_token or request.query_params.get("token")
-        if token != WEB_ADMIN_TOKEN:
-            raise HTTPException(status_code=403, detail="Forbidden")
-    else:
-        host = request.client.host if request.client else ""
-        if host not in ("127.0.0.1", "localhost", "::1"):
-            raise HTTPException(status_code=403, detail="Restart allowed only from localhost")
-
-
-@router.post("/sessions/{user_id}/{context_id}/clear", dependencies=[Depends(require_admin)])
+@router.post("/sessions/{user_id}/{context_id}/clear")
 def clear_user_session(user_id: int, context_id: str, request: Request):
     ctx = str(context_id or "").strip()
     if ctx not in VALID_CONTEXT_IDS:
@@ -483,7 +541,7 @@ def clear_user_session(user_id: int, context_id: str, request: Request):
     return {"status": "ok", "user_id": int(user_id), "context_id": ctx}
 
 
-@router.post("/db/reset", dependencies=[Depends(require_admin)])
+@router.post("/db/reset")
 def db_reset():
     try:
         from infrastructure.postgres_db import health, postgres_enabled, truncate_all_tables
@@ -510,7 +568,7 @@ def resolve_bot_restart_script(raw: str | None = None) -> Path | None:
     return script.resolve()
 
 
-@router.post("/bot/restart", dependencies=[Depends(require_admin)])
+@router.post("/bot/restart")
 def bot_restart(request: Request):
     script = resolve_bot_restart_script()
     if script is None:

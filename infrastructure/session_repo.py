@@ -248,9 +248,12 @@ def _redis_client():
         return None
     if not REDIS_URL:
         return None
-    import redis
+    try:
+        import redis
 
-    return redis.from_url(REDIS_URL, decode_responses=True)
+        return redis.from_url(REDIS_URL, decode_responses=True)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _redis_append_line(user_id: str | int, context_id: str, line: str) -> None:
@@ -422,6 +425,30 @@ def _parse_history_lines(lines: list[str], *, max_chars: int) -> list[dict[str, 
         if sum(_msg_chars(m) for m in collected) >= max_chars:
             break
     while collected and sum(_msg_chars(m) for m in collected) > max_chars:
+        first = collected[0]
+        if isinstance(first, dict) and first.get("role") == "assistant" and first.get("tool_calls"):
+            keep_ids = {
+                str(c.get("id") or "")
+                for c in (first.get("tool_calls") or [])
+                if isinstance(c, dict)
+            }
+            end = 1
+            while end < len(collected):
+                nxt = collected[end]
+                if not isinstance(nxt, dict) or nxt.get("role") != "tool":
+                    break
+                tid = str(nxt.get("tool_call_id") or "")
+                if keep_ids and tid and tid not in keep_ids:
+                    break
+                end += 1
+            del collected[:end]
+            continue
+        if isinstance(first, dict) and first.get("role") == "tool":
+            collected.pop(0)
+            continue
+        collected.pop(0)
+    # Drop leading orphan tool messages if any remain.
+    while collected and isinstance(collected[0], dict) and collected[0].get("role") == "tool":
         collected.pop(0)
     return collected
 
@@ -512,6 +539,12 @@ def clear_session(
                     "DELETE FROM session_turns WHERE user_id = %s AND context_id = %s",
                     (uid, context_id),
                 )
+    except Exception:
+        pass
+    try:
+        from infrastructure.workspace_session_files import clear_workspace_for_context
+
+        clear_workspace_for_context(user_id, context_id, data_dir=data_dir)
     except Exception:
         pass
 

@@ -6,7 +6,7 @@
         <h2>Partners &amp; quotas</h2>
         <div class="panel-toolbar">
             <button id="refresh-btn" type="button">Refresh</button>
-            <span class="muted">квоты / VIP / рефералы (без платёжного леджера)</span>
+            <span class="muted">Free / VIP×5 / MAX×20 · воронка · балансы</span>
         </div>
     </div>
 </div>
@@ -99,11 +99,15 @@
         nodes = nodes.slice().sort(function(a, b) {
             return (Number(b.referral_count) || 0) - (Number(a.referral_count) || 0);
         });
-        el.innerHTML = '<table class="data"><thead><tr><th>user</th><th>tariff</th><th>refs</th><th>referred_by</th></tr></thead><tbody>' +
+        el.innerHTML = '<table class="data"><thead><tr><th>user</th><th>tariff</th><th>balance</th><th>partner ₽</th><th>refs</th><th>referred_by</th></tr></thead><tbody>' +
             nodes.map(function(n) {
+                var tariff = n.tariff || (n.is_vip ? 'VIP' : 'Free');
+                var badge = tariff === 'MAX' ? 'badge-ok' : (tariff === 'VIP' ? 'badge-ok' : 'badge-idle');
                 return '<tr><td class="mono">' + escapeHtml(n.user_id) +
                     (n.username ? ' <span class="muted">@' + escapeHtml(n.username) + '</span>' : '') + '</td>' +
-                    '<td>' + (n.is_vip ? '<span class="badge badge-ok">VIP</span>' : '<span class="badge badge-idle">Free</span>') + '</td>' +
+                    '<td><span class="badge ' + badge + '">' + escapeHtml(tariff) + '</span></td>' +
+                    '<td class="mono">' + escapeHtml(n.balance_rub || 0) + '</td>' +
+                    '<td class="mono">' + escapeHtml(n.partner_balance_rub || 0) + '</td>' +
                     '<td>' + escapeHtml(n.referral_count || 0) + '</td>' +
                     '<td class="mono muted">' + escapeHtml(n.referred_by != null ? n.referred_by : '—') + '</td></tr>';
             }).join('') + '</tbody></table>';
@@ -113,10 +117,11 @@
         var el = document.getElementById('quotas-panel');
         if (!q) { el.innerHTML = '<span class="muted">—</span>'; return; }
         document.getElementById('quotas-meta').textContent =
-            'VIP ' + (q.vip || 0) + ' · Free ' + (q.free || 0);
+            'MAX ' + (q.max || 0) + ' · VIP ' + (q.vip || 0) + ' · Free ' + (q.free || 0);
         var sums = q.sums || {};
         var html =
             '<div style="margin-bottom:0.5rem;">' +
+            '<span class="badge badge-ok">MAX ' + escapeHtml(q.max || 0) + '</span> ' +
             '<span class="badge badge-ok">VIP ' + escapeHtml(q.vip || 0) + '</span> ' +
             '<span class="badge badge-idle">Free ' + escapeHtml(q.free || 0) + '</span></div>' +
             barRow('images today', sums.images || 0, Math.max(sums.images || 0, 1), sums.images || 0) +
@@ -137,7 +142,7 @@
     }
 
     function fetchAnalytics() {
-        fetch('/api/analytics?limit=200')
+        adminFetch('/api/analytics?limit=200')
             .then(function(r) { return r.json(); })
             .then(function(d) {
                 renderPartners(d.partners);

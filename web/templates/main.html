@@ -290,7 +290,7 @@
     }
 
     function fetchOverview() {
-        fetch('/api/overview?limit=50')
+        adminFetch('/api/overview?limit=50')
             .then(function(r) { return r.json(); })
             .then(function(d) {
                 lastOverview = d;
@@ -307,7 +307,7 @@
     }
 
     function fetchLogs() {
-        fetch('/api/logs?lines=400')
+        adminFetch('/api/logs?lines=400')
             .then(function(r) { return r.json(); })
             .then(function(d) {
                 var botPre = document.getElementById('bot-log');
@@ -329,7 +329,7 @@
         var msg = document.getElementById('restart-msg');
         btn.disabled = true;
         msg.textContent = '';
-        fetch('/api/bot/restart', { method: 'POST' })
+        adminFetch('/api/bot/restart', { method: 'POST' })
             .then(function(r) { return r.json().then(function(d) { return { ok: r.ok, body: d }; }); })
             .then(function(o) {
                 msg.textContent = o.ok ? (o.body.message || 'OK') : (o.body.detail || 'Error');

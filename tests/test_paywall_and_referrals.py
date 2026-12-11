@@ -26,6 +26,10 @@ def paywall_env(monkeypatch):
     monkeypatch.setenv("PAYWALL_REF_BONUS_SMART", "2")
     monkeypatch.setenv("PAYWALL_REF_BONUS_MAX", "1")
     monkeypatch.setenv("PAYWALL_REF_BONUS_IMAGES", "2")
+    monkeypatch.setenv("PAYWALL_VIP_MULT", "5")
+    monkeypatch.setenv("PAYWALL_MAX_MULT", "20")
+    monkeypatch.setenv("PAYWALL_WINDOW_HOURS", "5")
+    monkeypatch.setenv("PAYWALL_MONTH_DAY_FACTOR", "15")
     monkeypatch.setenv("PAYWALL_ADMIN_CODE", "VIP_TEST_KEY")
     monkeypatch.setenv("OBSIDIAN_ADMIN_CODE", "OBS_TEST_KEY")
     assert paywall_enabled() is True
@@ -35,7 +39,13 @@ def paywall_env(monkeypatch):
 def tmp_profiles(monkeypatch, tmp_path, paywall_env):
     path = tmp_path / "user_profiles.json"
     monkeypatch.setattr(user_profile, "USER_PROFILES_FILE", path)
-    store = user_profile.UserProfilesStore(redis_url=None)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setattr(
+        "infrastructure.postgres_db.postgres_enabled",
+        lambda: False,
+        raising=False,
+    )
+    store = user_profile.UserProfilesStore(redis_url=None, backend="file")
     user_profile.reset_profile_store(store)
     yield path
     user_profile.reset_profile_store(None)
@@ -45,13 +55,14 @@ def tmp_profiles(monkeypatch, tmp_path, paywall_env):
 def tmp_auth_file(monkeypatch, tmp_path):
     path = tmp_path / "authorized_users.json"
     monkeypatch.setattr(auth, "AUTHORIZED_USERS_FILE", path)
-    store = auth.AuthorizedUsersStore(redis_url=None)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    store = auth.AuthorizedUsersStore(redis_url=None, backend="file")
     auth.reset_authorized_store(store)
     yield path
     auth.reset_authorized_store(None)
 
 
-def test_effective_limits_base_and_referral_bonus(tmp_profiles):
+def test_effective_limits_base_no_daily_referral_bonus(tmp_profiles):
     prof = user_profile.get_or_create_profile(100)
     limits = user_profile.effective_limits(prof)
     assert limits == {
@@ -62,11 +73,12 @@ def test_effective_limits_base_and_referral_bonus(tmp_profiles):
     }
     user_profile.apply_referral(200, 100)
     prof = user_profile.get_or_create_profile(100)
+    # referral no longer adds daily limits; one-time boost on trial
     limits = user_profile.effective_limits(prof)
-    assert limits["smart_chat"] == 7
-    assert limits["max_chat"] == 4
-    assert limits["images"] == 7
-    assert limits["reminders"] == 10
+    assert limits["smart_chat"] == 5
+    user_profile.mark_referral_trial(200)
+    prof = user_profile.get_or_create_profile(100)
+    assert prof["quota_state"]["bonus_pool"]["smart_chat"] == 2
 
 
 def test_apply_referral_guards(tmp_profiles):
@@ -95,7 +107,8 @@ def test_vip_admin_code(tmp_profiles, tmp_auth_file):
     prof = user_profile.get_or_create_profile(7)
     assert prof["is_vip"] is True
     limits = user_profile.effective_limits(prof)
-    assert all(v is None for v in limits.values())
+    assert limits["smart_chat"] == 25
+    assert all(v is not None for v in limits.values())
 
 
 def test_obsidian_admin_code_unlocks_auth(tmp_profiles, tmp_auth_file):
@@ -120,10 +133,26 @@ def test_toggle_debug_requires_elite(tmp_profiles):
 
 
 def test_consume_and_check_quota(tmp_profiles):
-    for _ in range(5):
+    from domain.user_profile import _empty_window_5h
+
+    ok, _ = user_profile.check_quota(11, "images")
+    assert ok is True
+    user_profile.consume_quota(11, "images")
+    ok, err = user_profile.check_quota(11, "images")
+    assert ok is False
+    assert err
+    ok, _ = user_profile.reset_window_5h(11, paid=False)
+    assert ok is True
+    for _ in range(4):
+        prof = user_profile.get_or_create_profile(11)
+        prof["quota_state"]["window_5h"] = _empty_window_5h()
+        user_profile.get_profile_store().put(prof)
         ok, _ = user_profile.check_quota(11, "images")
         assert ok is True
         user_profile.consume_quota(11, "images")
+    prof = user_profile.get_or_create_profile(11)
+    prof["quota_state"]["window_5h"] = _empty_window_5h()
+    user_profile.get_profile_store().put(prof)
     ok, err = user_profile.check_quota(11, "images")
     assert ok is False
     assert err
@@ -133,13 +162,21 @@ def test_image_tool_quota(tmp_profiles, monkeypatch):
     tools = {t.name: t for t in build_image_tools(chat_max=False, user_id=12)}
     gen = tools["generate_image_qwen"]
     fake = {"ok": True, "media_attachments": ["/tmp/x.png"]}
+    from domain.user_profile import _empty_window_5h
+
     with patch(
         "infrastructure.tools_image.generate_image_via_swap",
         return_value=fake,
     ):
         for i in range(5):
+            prof = user_profile.get_or_create_profile(12)
+            prof["quota_state"]["window_5h"] = _empty_window_5h()
+            user_profile.get_profile_store().put(prof)
             out = json.loads(gen.invoke({"prompt": f"p{i}"}))
             assert out.get("ok") is True
+        prof = user_profile.get_or_create_profile(12)
+        prof["quota_state"]["window_5h"] = _empty_window_5h()
+        user_profile.get_profile_store().put(prof)
         blocked = json.loads(gen.invoke({"prompt": "one more"}))
     assert blocked.get("ok") is False
     assert "лимит" in (blocked.get("error") or "").lower()
@@ -151,11 +188,19 @@ def test_reminder_tool_quota(tmp_profiles, tmp_path):
     ctx = InternalToolsContext(user_id=13, chat_id=1, backend=rem_dir)
     tools = {t.name: t for t in build_internal_tools(ctx)}
     trigger = "2099-12-31T12:00:00+03:00"
+    from domain.user_profile import _empty_window_5h
+
     for n in range(10):
+        prof = user_profile.get_or_create_profile(13)
+        prof["quota_state"]["window_5h"] = _empty_window_5h()
+        user_profile.get_profile_store().put(prof)
         out = json.loads(
             tools["create_timer"].invoke({"seconds": 60, "message": f"t{n}"})
         )
         assert out.get("ok") is True
+    prof = user_profile.get_or_create_profile(13)
+    prof["quota_state"]["window_5h"] = _empty_window_5h()
+    user_profile.get_profile_store().put(prof)
     blocked = json.loads(
         tools["create_timer"].invoke({"seconds": 60, "message": "overflow"})
     )
@@ -188,4 +233,4 @@ def test_tariff_and_ref_link_helpers(tmp_profiles):
     user_profile.redeem_code(42, "VIP_TEST_KEY")
     prof = user_profile.get_or_create_profile(42)
     assert user_profile.tariff_label(prof, short=True) == "VIP"
-    assert user_profile.format_limits_compact(prof) == "∞"
+    assert user_profile.format_limits_compact(prof) == "25/25·15/15·25/25"

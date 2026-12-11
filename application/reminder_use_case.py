@@ -55,15 +55,21 @@ def max_notification_stages(kind: str) -> int:
 def notifications_complete(rem: dict) -> bool:
     kind = reminder_kind(rem)
     sent = rem.get("sent_stages") or []
+    if kind == KIND_TIMER:
+        return STAGE_AT_TIME in sent or len(sent) >= max_notification_stages(kind)
+    if STAGE_10MIN_AFTER in sent:
+        return True
     return len(sent) >= max_notification_stages(kind)
 
 
 def _parse_trigger(trigger_at: str) -> datetime | None:
     try:
-        s = (trigger_at or "").replace("Z", "").strip()
+        s = (trigger_at or "").strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
         trigger_dt = datetime.fromisoformat(s)
         if trigger_dt.tzinfo:
-            trigger_dt = trigger_dt.replace(tzinfo=None)
+            return trigger_dt.astimezone(MOSCOW).replace(tzinfo=None)
         return trigger_dt
     except (ValueError, TypeError):
         return None
@@ -89,12 +95,8 @@ def ensure_future_trigger(
         raise ValueError(
             f"trigger_at must be in the future (Europe/Moscow); got {trigger_at}, now={base.isoformat()}"
         )
-    # Preserve timezone offset if original had one; else attach Moscow offset.
-    raw = (trigger_at or "").strip()
-    if "+" in raw[10:] or raw.endswith("Z"):
-        return raw.replace("Z", "+00:00") if raw.endswith("Z") else raw
-    aware = parsed.replace(tzinfo=MOSCOW)
-    return aware.replace(microsecond=0).isoformat()
+    # Always store Moscow wall time without tz so due_stage comparisons stay consistent.
+    return parsed.replace(microsecond=0).isoformat()
 
 
 def _now_naive(now: datetime) -> datetime:
@@ -343,9 +345,11 @@ def list_user_reminders(backend, user_id: int | None = None, *, active_only: boo
     return [r for r in rows if not r.get("stopped") and not notifications_complete(r)]
 
 
-def cancel_reminder(backend, reminder_id: str) -> bool:
+def cancel_reminder(backend, reminder_id: str, *, user_id: int | None = None) -> bool:
     data = reminder_repo.load_reminder(backend, reminder_id)
     if data is None:
+        return False
+    if user_id is not None and int(data.get("user_id") or 0) != int(user_id):
         return False
     reminder_repo.update_reminder(backend, reminder_id, {"stopped": True})
     return True
@@ -357,9 +361,12 @@ def reschedule_reminder(
     trigger_at: str,
     *,
     now: datetime | None = None,
+    user_id: int | None = None,
 ) -> dict[str, Any]:
     data = reminder_repo.load_reminder(backend, reminder_id)
     if data is None:
+        raise ValueError(f"reminder not found: {reminder_id}")
+    if user_id is not None and int(data.get("user_id") or 0) != int(user_id):
         raise ValueError(f"reminder not found: {reminder_id}")
     normalized = ensure_future_trigger(trigger_at, now=now)
     reminder_repo.update_reminder(

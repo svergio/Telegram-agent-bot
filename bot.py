@@ -87,6 +87,10 @@ def main():
         await application.bot.delete_my_commands()
         await application.bot.set_my_commands(commands, scope=BotCommandScopeDefault())
         await application.bot.set_my_commands(commands, scope=BotCommandScopeAllPrivateChats())
+        try:
+            await telegram_handlers.recover_pending_turns_after_restart(application)
+        except Exception:
+            logger.exception("pending turn recovery failed")
 
     app = (
         Application.builder()

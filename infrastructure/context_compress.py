@@ -317,6 +317,49 @@ def compress_lc_messages(
     return cleaned, before, after
 
 
+def _assistant_tool_call_ids(msg: dict[str, Any]) -> set[str]:
+    ids: set[str] = set()
+    for call in msg.get("tool_calls") or []:
+        if isinstance(call, dict):
+            cid = str(call.get("id") or "").strip()
+            if cid:
+                ids.add(cid)
+    return ids
+
+
+def _drop_message_group(out: list[dict[str, Any]], start_idx: int) -> list[dict[str, Any]]:
+    """Drop assistant+tool group or a lone message without breaking tool_call pairing."""
+    if start_idx < 0 or start_idx >= len(out):
+        return out
+    msg = out[start_idx]
+    if not isinstance(msg, dict):
+        out.pop(start_idx)
+        return out
+    if msg.get("role") == "assistant" and msg.get("tool_calls"):
+        keep_ids = _assistant_tool_call_ids(msg)
+        end = start_idx + 1
+        while end < len(out):
+            nxt = out[end]
+            if not isinstance(nxt, dict) or nxt.get("role") != "tool":
+                break
+            tid = str(nxt.get("tool_call_id") or "").strip()
+            if keep_ids and tid and tid not in keep_ids:
+                break
+            end += 1
+        del out[start_idx:end]
+        return out
+    if msg.get("role") == "tool":
+        # Drop orphan tool rows; also drop the preceding assistant tool_calls if present.
+        if start_idx > 0:
+            prev = out[start_idx - 1]
+            if isinstance(prev, dict) and prev.get("role") == "assistant" and prev.get("tool_calls"):
+                return _drop_message_group(out, start_idx - 1)
+        out.pop(start_idx)
+        return out
+    out.pop(start_idx)
+    return out
+
+
 def _drop_oldest_until(
     messages: list[dict[str, Any]],
     *,
@@ -328,16 +371,23 @@ def _drop_oldest_until(
     protect = max(1, int(protect_recent))
     out = list(messages)
     while len(out) > protect and _openai_message_chars(out) > target_chars:
-        # Prefer dropping old tool rows first, then oldest message.
-        drop_idx = None
         cutoff = max(0, len(out) - protect)
+        drop_idx = 0
         for i in range(cutoff):
-            if isinstance(out[i], dict) and out[i].get("role") == "tool":
+            m = out[i]
+            if isinstance(m, dict) and (
+                m.get("role") == "tool" or (m.get("role") == "assistant" and m.get("tool_calls"))
+            ):
                 drop_idx = i
                 break
-        if drop_idx is None:
-            drop_idx = 0
-        out.pop(drop_idx)
+        before = len(out)
+        out = _drop_message_group(out, drop_idx)
+        if len(out) >= before:
+            # Safety: force progress if grouping failed.
+            if out:
+                out.pop(0)
+            else:
+                break
     return out
 
 

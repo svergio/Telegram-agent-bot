@@ -147,7 +147,7 @@
     }
 
     function fetchAnalytics() {
-        fetch('/api/analytics?limit=200')
+        adminFetch('/api/analytics?limit=200')
             .then(function(r) { return r.json(); })
             .then(function(d) {
                 renderTools(d.tools);

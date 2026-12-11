@@ -282,6 +282,7 @@
         <a class="nav-link" href="/usage" data-nav="/usage">Usage</a>
         <a class="nav-link" href="/users" data-nav="/users">Users</a>
         <a class="nav-link" href="/jobs" data-nav="/jobs">Jobs</a>
+        <a class="nav-link" href="/calendar" data-nav="/calendar">Calendar</a>
     </nav>
     <main>
     {% block content %}{% endblock %}
@@ -292,6 +293,27 @@
         document.querySelectorAll('.topnav a.nav-link').forEach(function(a) {
             if (a.getAttribute('data-nav') === path) a.classList.add('active');
         });
+        var params = new URLSearchParams(location.search);
+        var qToken = params.get('token');
+        if (qToken) {
+            try { localStorage.setItem('admin_token', qToken); } catch (e) {}
+        }
+        function adminToken() {
+            try {
+                return localStorage.getItem('admin_token') || '';
+            } catch (e) {
+                return '';
+            }
+        }
+        window.adminFetch = function(url, opts) {
+            opts = opts || {};
+            var headers = Object.assign({}, opts.headers || {});
+            var tok = adminToken();
+            if (tok) headers['X-Admin-Token'] = tok;
+            opts.headers = headers;
+            opts.credentials = opts.credentials || 'same-origin';
+            return fetch(url, opts);
+        };
     })();
     </script>
     {% block script %}{% endblock %}

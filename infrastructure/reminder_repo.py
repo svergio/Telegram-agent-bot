@@ -1,10 +1,19 @@
 import json
+import re
 import shutil
 import uuid
 from pathlib import Path
 from typing import Any
 
 REDIS_IDS_KEY = "reminder_ids"
+_SAFE_REMINDER_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+def _safe_reminder_id(reminder_id: str) -> str:
+    rid = (reminder_id or "").strip()
+    if not _SAFE_REMINDER_ID.fullmatch(rid):
+        raise ValueError("invalid reminder_id")
+    return rid
 
 
 class PostgresReminderBackend:
@@ -142,7 +151,8 @@ def _normalize_reminder(data: dict) -> dict:
 
 
 def _file_load(reminders_dir: Path, reminder_id: str) -> dict | None:
-    path = reminders_dir / reminder_id / "reminder.json"
+    rid = _safe_reminder_id(reminder_id)
+    path = reminders_dir / rid / "reminder.json"
     if not path.is_file():
         return None
     return _normalize_reminder(json.loads(path.read_text(encoding="utf-8")))
@@ -171,18 +181,19 @@ def _file_list(reminders_dir: Path, user_id: int | None = None) -> list[dict]:
 
 
 def _file_update(reminders_dir: Path, reminder_id: str, updates: dict) -> None:
-    data = _file_load(reminders_dir, reminder_id)
+    rid = _safe_reminder_id(reminder_id)
+    data = _file_load(reminders_dir, rid)
     if data is None:
         return
     data.update(updates)
-    path = reminders_dir / reminder_id / "reminder.json"
+    path = reminders_dir / rid / "reminder.json"
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def _file_save(reminders_dir: Path, reminder: dict, prompt_info: dict) -> str:
     reminders_dir.mkdir(parents=True, exist_ok=True)
     reminder = _normalize_reminder(reminder)
-    rid = reminder.get("id") or str(uuid.uuid4())
+    rid = _safe_reminder_id(reminder.get("id") or str(uuid.uuid4()))
     reminder["id"] = rid
     folder = reminders_dir / rid
     folder.mkdir(parents=True, exist_ok=True)
@@ -196,13 +207,15 @@ def _file_save(reminders_dir: Path, reminder: dict, prompt_info: dict) -> str:
 
 
 def _file_save_voice(reminders_dir: Path, reminder_id: str, voice_bytes: bytes) -> None:
-    folder = reminders_dir / reminder_id
+    rid = _safe_reminder_id(reminder_id)
+    folder = reminders_dir / rid
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "voice.ogg").write_bytes(voice_bytes)
 
 
 def _file_delete(reminders_dir: Path, reminder_id: str) -> None:
-    folder = reminders_dir / reminder_id
+    rid = _safe_reminder_id(reminder_id)
+    folder = reminders_dir / rid
     if folder.is_dir():
         shutil.rmtree(folder)
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextvars
 import json
 import threading
 import uuid
@@ -7,19 +8,22 @@ from typing import Any, Callable  # noqa: F401 — Any used in signatures
 
 _LOCK = threading.Lock()
 _PLANS: dict[str, dict[str, Any]] = {}
-_ON_CHANGE: Callable[[dict[str, Any]], None] | None = None
+_ON_CHANGE: contextvars.ContextVar[Callable[[dict[str, Any]], None] | None] = contextvars.ContextVar(
+    "plan_on_change",
+    default=None,
+)
 
 
 def set_plan_change_hook(hook: Callable[[dict[str, Any]], None] | None) -> None:
-    global _ON_CHANGE
-    _ON_CHANGE = hook
+    _ON_CHANGE.set(hook)
 
 
 def _notify(plan: dict[str, Any]) -> None:
-    if _ON_CHANGE is None:
+    hook = _ON_CHANGE.get()
+    if hook is None:
         return
     try:
-        _ON_CHANGE(dict(plan))
+        hook(dict(plan))
     except Exception:
         pass
 

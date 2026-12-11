@@ -113,15 +113,56 @@ def _prompt_for_agent(prompt: str) -> str:
     ).strip()
 
 
-def _describe_saved_image(path: str, *, chat_max: bool, question: str = "") -> dict[str, Any]:
+def _path_inside(root: Path, candidate: Path) -> bool:
+    try:
+        candidate.resolve().relative_to(root.resolve())
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+def _inspect_allowed_roots(user_id: int) -> list[Path]:
+    roots: list[Path] = []
+    try:
+        from infrastructure.tools_external import _MEDIA_TEMP_DIR
+
+        roots.append(_MEDIA_TEMP_DIR)
+    except Exception:
+        pass
+    try:
+        from config import media_dir
+
+        roots.append(media_dir())
+    except Exception:
+        pass
+    if user_id > 0:
+        try:
+            from infrastructure.tools_workspace import workspace_root
+
+            roots.append(workspace_root(user_id))
+        except Exception:
+            pass
+    return roots
+
+
+def _describe_saved_image(
+    path: str,
+    *,
+    chat_max: bool,
+    question: str = "",
+    user_id: int = 0,
+) -> dict[str, Any]:
     """Chat/decision model with mmproj looks at the file; keeps chat in VRAM (no VL rotate)."""
     data: bytes | None = None
     source_name = path
+    uid = int(user_id or 0)
     if (path or "").startswith("pg://media/"):
+        if uid <= 0:
+            return {"ok": False, "error": "pg media requires user_id"}
         try:
             from infrastructure.postgres_db import load_media_blob
 
-            blob = load_media_blob(path, is_admin=True)
+            blob = load_media_blob(path, user_id=uid, is_admin=False)
             if not blob:
                 return {"ok": False, "error": f"pg media not found: {path}"}
             data = blob["data"]
@@ -130,8 +171,11 @@ def _describe_saved_image(path: str, *, chat_max: bool, question: str = "") -> d
             return {"ok": False, "error": f"pg media read failed: {exc}"}
     else:
         p = Path(path)
-        if not p.is_file():
+        if p.is_symlink() or not p.is_file():
             return {"ok": False, "error": f"file not found: {path}"}
+        allowed = _inspect_allowed_roots(uid)
+        if not any(_path_inside(root, p) for root in allowed):
+            return {"ok": False, "error": "path outside allowed media roots"}
         try:
             data = p.read_bytes()
         except OSError as exc:
@@ -181,6 +225,7 @@ def generate_image_via_swap(
     chat_max: bool = False,
     negative_prompt: str | None = None,
     user_request: str = "",
+    user_id: int = 0,
 ) -> dict[str, Any]:
     mid = (model or "").strip()
     text = (prompt or "").strip()
@@ -276,7 +321,7 @@ def generate_image_via_swap(
             "elapsed_ms": elapsed,
             "raw_keys": list(payload.keys()) if isinstance(payload, dict) else [],
         }
-    seen = _describe_saved_image(path, chat_max=chat_max)
+    seen = _describe_saved_image(path, chat_max=chat_max, user_id=int(user_id or 0))
     out: dict[str, Any] = {
         "ok": True,
         "model": mid,
@@ -331,14 +376,18 @@ def build_image_tools(*, chat_max: bool = False, user_id: int = 0) -> list:
         blocked = _quota_block()
         if blocked:
             return json.dumps({"ok": False, "error": blocked}, ensure_ascii=False)
-        if uid > 0:
-            consume_quota(uid, "images")
+        prompt_s = (prompt or "").strip()
+        if not prompt_s:
+            return json.dumps({"ok": False, "error": "prompt required"}, ensure_ascii=False)
         out = generate_image_via_swap(
             model=image_model_qwen(),
-            prompt=prompt,
+            prompt=prompt_s,
             size=(size or "1024x1024").strip() or "1024x1024",
             chat_max=chat_max_flag,
+            user_id=uid,
         )
+        if uid > 0 and isinstance(out, dict) and out.get("ok"):
+            consume_quota(uid, "images")
         return json.dumps(out, ensure_ascii=False)
 
     @tool
@@ -351,6 +400,7 @@ def build_image_tools(*, chat_max: bool = False, user_id: int = 0) -> list:
                 (path or "").strip(),
                 chat_max=chat_max_flag,
                 question=question,
+                user_id=uid,
             ),
             ensure_ascii=False,
         )
@@ -377,8 +427,6 @@ def build_image_tools(*, chat_max: bool = False, user_id: int = 0) -> list:
         quota_msg = _quota_block()
         if quota_msg:
             return json.dumps({"ok": False, "error": quota_msg}, ensure_ascii=False)
-        if uid > 0:
-            consume_quota(uid, "images")
         neg = (negative_prompt or "").strip() or _DEFAULT_ANIME_NEGATIVE
         if "signature" not in neg.lower():
             neg = f"{neg}, signature, watermark, text, artist name, username"
@@ -388,7 +436,10 @@ def build_image_tools(*, chat_max: bool = False, user_id: int = 0) -> list:
             size=(size or "832x1216").strip() or "832x1216",
             chat_max=chat_max_flag,
             negative_prompt=neg,
+            user_id=uid,
         )
+        if uid > 0 and isinstance(out, dict) and out.get("ok"):
+            consume_quota(uid, "images")
         return json.dumps(out, ensure_ascii=False)
 
     tools.append(generate_image_anime)

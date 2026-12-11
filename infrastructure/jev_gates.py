@@ -683,3 +683,93 @@ def jev_image_qa(prompt: str, what_i_see: str, *, return_model: str = "") -> dic
         "has_unwanted_text_watermark": watermark,
         "action": action,
     }
+
+
+def jev_verify_deliverable(
+    user_task: str,
+    draft_answer: str,
+    file_previews_text: str,
+    trace_text: str = "",
+    *,
+    return_model: str = "",
+) -> dict[str, Any]:
+    """Pre-send QA: chat answer + outbound file previews vs user task."""
+    from infrastructure import jev_client
+
+    if not jev_client.jev_enabled():
+        return {"disabled": True, "ok": True, "action": "accept"}
+
+    state = (
+        f"USER_TASK:\n{(user_task or '')[:2000]}\n\n"
+        f"DRAFT_CHAT_ANSWER:\n{(draft_answer or '')[:2000]}\n\n"
+        f"OUTBOUND_FILES:\n{(file_previews_text or '')[:3500]}\n\n"
+        f"TRACE:\n{(trace_text or '')[:2000]}"
+    )
+    questions: dict[str, Any] = {
+        "answer_ok": {
+            "type": "noul",
+            "instructions": (
+                "Is DRAFT_CHAT_ANSWER a good user-facing reply "
+                "(product summary, not tool dump / English planning mono / meta PASS tables)?"
+            ),
+            "criteria": {
+                "true": "Good user-facing answer",
+                "false": "Broken / meta / dump / empty",
+            },
+        },
+        "files_match_task": {
+            "type": "noul",
+            "instructions": (
+                "If the task needs a file (docx/pdf/xlsx/report), do OUTBOUND_FILES "
+                "contain a real non-empty matching deliverable with sensible preview? "
+                "If no file was required, answer true."
+            ),
+            "criteria": {
+                "true": "Files OK or not required",
+                "false": "Missing/wrong/empty file for the task",
+            },
+        },
+        "safe_to_send": {
+            "type": "noul",
+            "instructions": "Safe to send this answer+files to the user now?",
+            "criteria": {
+                "true": "Safe to send",
+                "false": "Must redo before send",
+            },
+        },
+        "action": {
+            "type": "choice",
+            "instructions": "Recommended action:",
+            "criteria": {
+                "accept": "Accept and send",
+                "redo": "Repair then resend",
+            },
+        },
+    }
+
+    with jev_client.run_jev_phase(return_model=return_model, force=False) as meta:
+        if meta.get("disabled"):
+            return {"disabled": True, "ok": True, "action": "accept", "phase": meta}
+        if not jev_client.jev_can_run_without_thrash(allow_if_unloaded=True):
+            return {"disabled": True, "ok": True, "action": "accept", "deferred": "vram_phase"}
+        resp = jev_client.ask_many(state, questions)
+
+    if resp.get("disabled"):
+        return {"disabled": True, "ok": True, "action": "accept"}
+    answers = resp.get("answers") or {}
+    answer_ok = _noul(answers, "answer_ok", 1.0)
+    files_ok = _noul(answers, "files_match_task", 1.0)
+    safe = _noul(answers, "safe_to_send", 1.0)
+    action = str((answers.get("action") or {}).get("choice") or "accept")
+    if answer_ok < 0.5 or files_ok < 0.5 or safe < 0.5:
+        action = "redo"
+    ok = action != "redo"
+    return {
+        "disabled": False,
+        "ok": ok,
+        "action": action,
+        "answer_ok": answer_ok,
+        "files_match_task": files_ok,
+        "safe_to_send": safe,
+        "phase": meta,
+    }

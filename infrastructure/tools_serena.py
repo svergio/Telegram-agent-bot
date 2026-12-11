@@ -1,0 +1,115 @@
+from __future__ import annotations
+
+import logging
+import subprocess
+from pathlib import Path
+from typing import Any
+
+from config import env
+
+log = logging.getLogger(__name__)
+
+_OUT_MAX = 12_000
+_DEFAULT_TIMEOUT = 90
+_ONESHOT = "/opt/serena_oneshot.py"
+
+
+def _serena_enabled() -> bool:
+    raw = (env("SERENA_ENABLED") or "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def serena_repl(user_id: str | int, code: str, *, data_dir: Path | None = None) -> str:
+    src = (code or "").strip()
+    if not src:
+        return "TOOL_ERROR serena_repl: empty code"
+    if len(src) > 20_000:
+        return "TOOL_ERROR serena_repl: code too large"
+    if not _serena_enabled():
+        return "TOOL_ERROR serena disabled"
+
+    from infrastructure.tools_workspace import (
+        _container_workdir,
+        _docker_bin,
+        _sandbox_container_name,
+        _sandbox_ready,
+        ensure_workspace,
+    )
+
+    ensure_workspace(user_id, data_dir=data_dir)
+    if not _sandbox_ready():
+        return "TOOL_ERROR sandbox unavailable"
+    docker = _docker_bin()
+    if not docker:
+        return "TOOL_ERROR docker unavailable"
+
+    wd = _container_workdir(user_id)
+    name = _sandbox_container_name()
+    timeout = int(env("SERENA_TIMEOUT") or _DEFAULT_TIMEOUT)
+    cmd = [
+        docker,
+        "exec",
+        "-i",
+        "-w",
+        wd,
+        "-e",
+        "HOME=/home/sandbox",
+        "-e",
+        "UV_CACHE_DIR=/opt/uv-cache",
+        "-e",
+        "XDG_CACHE_HOME=/opt/uv-cache",
+        name,
+        "/opt/uv-tools/serena-agent/bin/python",
+        _ONESHOT,
+        wd,
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=src,
+            capture_output=True,
+            text=True,
+            timeout=max(30, timeout),
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return "TOOL_ERROR serena_repl: timeout"
+    except OSError as exc:
+        return f"TOOL_ERROR serena_repl: {exc}"
+
+    out = (proc.stdout or "").strip()
+    err = (proc.stderr or "").strip()
+    if proc.returncode != 0 and not out:
+        return f"TOOL_ERROR serena_repl: {(err or 'failed')[:800]}"
+    if err and "Failed to send usage" not in err:
+        log.debug("serena stderr: %s", err[:400])
+    return (out or err or "(empty)")[:_OUT_MAX]
+
+
+def build_serena_tools(
+    user_id: int,
+    *,
+    data_dir: Path | None = None,
+) -> list[Any]:
+    if not _serena_enabled():
+        return []
+    try:
+        from langchain_core.tools import tool
+    except ImportError:
+        from infrastructure.tools_external import tool  # type: ignore
+
+    uid = int(user_id)
+    ddir = data_dir
+
+    @tool("serena_repl")
+    def serena_repl_(code: str) -> str:
+        """Serena IDE REPL inside the code sandbox: symbol find/rename/edit for workspace code/docs.
+        Prefer this over blind workspace_edit for multi-file Python/JS refactors.
+        Use progressive disclosure: print(s.info('lsp.find_symbol')) then call APIs.
+        Project root is the user workspace. Do NOT use for office binary builds (docx/pdf)."""
+        try:
+            return serena_repl(uid, code, data_dir=ddir)
+        except Exception as exc:  # noqa: BLE001
+            return f"TOOL_ERROR serena_repl: {exc}"
+
+    return [serena_repl_]
