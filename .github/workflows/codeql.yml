@@ -2,9 +2,9 @@ name: CodeQL
 
 on:
   push:
-    branches: [main, test]
+    branches: [paywall-main, paywall-test, personal-main, personal-test]
   pull_request:
-    branches: [main, test]
+    branches: [paywall-main, paywall-test, personal-main, personal-test]
   schedule:
     - cron: "17 5 * * 1"
 

@@ -40,6 +40,8 @@ CREATE TABLE IF NOT EXISTS user_profiles (
   referred_by BIGINT,
   referrals JSONB NOT NULL DEFAULT '[]'::jsonb,
   daily_usage JSONB NOT NULL DEFAULT '{}'::jsonb,
+  tos_accepted_at TIMESTAMPTZ,
+  tos_version TEXT NOT NULL DEFAULT '',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -277,6 +279,14 @@ def init_schema() -> None:
     with _admin_connect() as conn:
         with conn.cursor() as cur:
             cur.execute(SCHEMA_SQL)
+            cur.execute(
+                """
+                ALTER TABLE user_profiles
+                  ADD COLUMN IF NOT EXISTS tos_accepted_at TIMESTAMPTZ;
+                ALTER TABLE user_profiles
+                  ADD COLUMN IF NOT EXISTS tos_version TEXT NOT NULL DEFAULT '';
+                """
+            )
             # voice_prompts has no user_id — allow app role full access without RLS
             cur.execute(
                 """

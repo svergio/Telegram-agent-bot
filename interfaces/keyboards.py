@@ -40,6 +40,9 @@ CB_PROFILE_REF = "profile:ref"
 CB_PROFILE_REF_GEN = "profile:ref_gen"
 CB_PROFILE_CTX = "profile:ctx"
 CB_PROFILE_BACK = "profile:back"
+CB_PROFILE_TERMS = "profile:terms"
+CB_TOS_ACCEPT = "tos:accept"
+CB_TOS_READ = "tos:read"
 
 BTN_MODE_1 = "1. Напоминания"
 BTN_MODE_2 = "2. Obsidian"
@@ -446,42 +449,78 @@ def profile_inline_keyboard(
     tariff_short: str = "FREE",
     limits_compact: str = "",
     is_vip: bool = False,
+    show_paywall: bool = True,
 ) -> InlineKeyboardMarkup:
-    pay_label = "Продлить подписку" if is_vip else "Оплатить подписку / PRO"
-    tariff_btn = (
-        "Тариф: VIP БЕЗЛИМИТ"
-        if is_vip or tariff_short in {"VIP", "OPEN"}
-        else _clip_btn(f"Тариф: {tariff_short} · Лимиты {limits_compact or '—'}")
-    )
-    rows: list[list[InlineKeyboardButton]] = [
-        [
-            InlineKeyboardButton(
-                pay_label,
-                callback_data=CB_PROFILE_PAY,
-                style=KeyboardButtonStyle.SUCCESS,
-            )
-        ],
-        [InlineKeyboardButton(tariff_btn, callback_data=CB_PROFILE_PAY)],
+    rows: list[list[InlineKeyboardButton]] = []
+    if show_paywall:
+        pay_label = "Продлить подписку" if is_vip else "Оплатить подписку / PRO"
+        tariff_btn = (
+            "Тариф: VIP БЕЗЛИМИТ"
+            if is_vip or tariff_short in {"VIP", "OPEN"}
+            else _clip_btn(f"Тариф: {tariff_short} · Лимиты {limits_compact or '—'}")
+        )
+        rows.extend(
+            [
+                [
+                    InlineKeyboardButton(
+                        pay_label,
+                        callback_data=CB_PROFILE_PAY,
+                        style=KeyboardButtonStyle.SUCCESS,
+                    )
+                ],
+                [InlineKeyboardButton(tariff_btn, callback_data=CB_PROFILE_PAY)],
+            ]
+        )
+    rows.append(
         [
             InlineKeyboardButton(
                 f"Мои напоминания ({rem_count})",
                 callback_data=CB_PROFILE_REMS,
             ),
             InlineKeyboardButton("Память диалогов", callback_data=CB_PROFILE_CTX),
-        ],
-        [
-            InlineKeyboardButton(
-                "Партнёрская программа",
-                callback_data=CB_PROFILE_REF,
-                style=KeyboardButtonStyle.PRIMARY,
-            )
-        ],
-    ]
+        ]
+    )
+    if show_paywall:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "Партнёрская программа",
+                    callback_data=CB_PROFILE_REF,
+                    style=KeyboardButtonStyle.PRIMARY,
+                )
+            ]
+        )
+        rows.append([InlineKeyboardButton("Условия и ПДн", callback_data=CB_PROFILE_TERMS)])
     if show_debug:
         label = f"Подробный статус: {'ВКЛ' if debug_on else 'ВЫКЛ'}"
         style = KeyboardButtonStyle.PRIMARY if debug_on else None
         rows.append([InlineKeyboardButton(label, callback_data=CB_PROFILE_DEBUG, style=style)])
     rows.append([InlineKeyboardButton("Обновить кабинет", callback_data=CB_PROFILE_REFRESH)])
+    return InlineKeyboardMarkup(rows)
+
+
+def tos_consent_keyboard(
+    *,
+    terms_url: str = "",
+    privacy_url: str = "",
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                "Принимаю условия оферты и политики ПДн",
+                callback_data=CB_TOS_ACCEPT,
+                style=KeyboardButtonStyle.SUCCESS,
+            )
+        ],
+    ]
+    link_row: list[InlineKeyboardButton] = []
+    if terms_url:
+        link_row.append(InlineKeyboardButton("Оферта (ссылка)", url=terms_url))
+    if privacy_url:
+        link_row.append(InlineKeyboardButton("ПДн (ссылка)", url=privacy_url))
+    if link_row:
+        rows.append(link_row)
+    rows.append([InlineKeyboardButton("Читать кратко в боте", callback_data=CB_TOS_READ)])
     return InlineKeyboardMarkup(rows)
 
 

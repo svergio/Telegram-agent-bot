@@ -545,6 +545,29 @@ def paywall_enabled() -> bool:
     return _env_bool("PAYWALL_ENABLED", "1")
 
 
+def tos_required() -> bool:
+    raw = env("TOS_REQUIRED", "").strip().lower()
+    if raw:
+        return raw not in {"0", "false", "no", "off"}
+    return paywall_enabled()
+
+
+def tos_version() -> str:
+    return env("TOS_VERSION", "2026-12").strip() or "2026-12"
+
+
+def legal_contact() -> str:
+    return env("LEGAL_CONTACT", "").strip()
+
+
+def terms_url() -> str:
+    return env("TERMS_URL", "").strip()
+
+
+def privacy_url() -> str:
+    return env("PRIVACY_URL", "").strip()
+
+
 def paywall_admin_code() -> str:
     explicit = env("PAYWALL_ADMIN_CODE")
     if explicit:

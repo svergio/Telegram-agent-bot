@@ -24,6 +24,7 @@ from application.mode_orchestrator import (
 )
 from domain import auth
 from domain.user_profile import (
+    accept_tos,
     apply_referral,
     check_quota,
     consume_quota,
@@ -31,6 +32,7 @@ from domain.user_profile import (
     format_limits_compact,
     format_quota_badge,
     get_or_create_profile,
+    has_accepted_tos,
     quota_exhausted_message,
     redeem_code,
     referral_link,
@@ -40,13 +42,18 @@ from domain.user_profile import (
 )
 from config import (
     chat_model,
+    legal_contact,
     payment_url,
     paywall_enabled,
     paywall_ref_bonus_images,
     paywall_ref_bonus_max,
     paywall_ref_bonus_smart,
+    privacy_url,
     product_name,
     profile_banner_path,
+    terms_url,
+    tos_required,
+    tos_version,
 )
 from telegram.constants import ParseMode
 from infrastructure import note_draft_repo, reminder_repo
@@ -89,6 +96,9 @@ from interfaces.keyboards import (
     CB_PROFILE_REFRESH,
     CB_PROFILE_REMS,
     CB_PROFILE_RESET,
+    CB_PROFILE_TERMS,
+    CB_TOS_ACCEPT,
+    CB_TOS_READ,
     CB_REM_ACCEPT,
     CB_REM_CANCEL,
     CB_REM_LIST_CANCEL,
@@ -122,6 +132,7 @@ from interfaces.keyboards import (
     paywall_inline_keyboard,
     profile_inline_keyboard,
     referral_inline_keyboard,
+    tos_consent_keyboard,
     reminder_confirm_keyboard,
     reminders_list_keyboard,
     reminders_reply_keyboard,
@@ -498,8 +509,93 @@ def _build_profile_card(
         tariff_short=tariff_label(prof, short=True),
         limits_compact=format_limits_compact(prof),
         is_vip=bool(prof.get("is_vip")) or not paywall_enabled(),
+        show_paywall=paywall_enabled(),
     )
     return text, markup
+
+
+def _tos_summary_html() -> str:
+    brand = _html_escape(product_name())
+    ver = _html_escape(tos_version())
+    contact = _html_escape(legal_contact() or "через Оператора экземпляра")
+    t_url = terms_url().strip()
+    p_url = privacy_url().strip()
+    lines = [
+        f"<b>{brand} — условия (v{ver})</b>",
+        "<i>Публичная оферта и политика ПДн. Ответы ИИ справочные, не профконсультация. MAX — 18+.</i>",
+        "",
+        "• дневные квоты Free / безлимит VIP",
+        "• партнёрский буст к лимитам (не денежный)",
+        "• запрет противоправного использования",
+        "• обработка user_id, сообщений, медиа, квот",
+        "",
+        f"Контакт Оператора: {contact}",
+    ]
+    if t_url:
+        lines.append(f'Оферта: <a href="{_html_escape(t_url)}">{_html_escape(t_url)}</a>')
+    if p_url:
+        lines.append(f'ПДн: <a href="{_html_escape(p_url)}">{_html_escape(p_url)}</a>')
+    else:
+        lines.append("Полный текст: TERMS.md / PRIVACY.md у Оператора.")
+    return "\n".join(lines)
+
+
+def _build_tos_screen(user_id: int) -> tuple[str, Any]:
+    prof = get_or_create_profile(int(user_id))
+    status = "не принято"
+    if prof.get("tos_accepted_at") and str(prof.get("tos_version") or "") == tos_version():
+        status = f"принято {_html_escape(str(prof.get('tos_accepted_at')))} (v{_html_escape(tos_version())})"
+    elif prof.get("tos_accepted_at"):
+        status = (
+            f"устарело (было v{_html_escape(str(prof.get('tos_version') or '—'))}, "
+            f"нужна v{_html_escape(tos_version())})"
+        )
+    text = (
+        f"{_tos_summary_html()}\n\n"
+        f"<b>Статус согласия:</b> {status}\n\n"
+        "<i>Чтобы пользоваться ботом, примите условия оферты и политики ПДн.</i>"
+    )
+    return text, tos_consent_keyboard(terms_url=terms_url(), privacy_url=privacy_url())
+
+
+async def _send_tos_screen(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    edit_message: Any = None,
+) -> None:
+    user = update.effective_user
+    if not user:
+        return
+    text, markup = _build_tos_screen(user.id)
+    if edit_message is not None:
+        try:
+            await edit_message.edit_text(text, reply_markup=markup, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+            return
+        except Exception:
+            pass
+    chat = update.effective_chat
+    if chat:
+        await context.bot.send_message(
+            chat_id=chat.id,
+            text=text,
+            reply_markup=markup,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+
+
+async def _require_tos(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """Return True if the user is blocked pending ToS acceptance."""
+    if not tos_required():
+        return False
+    user = update.effective_user
+    if not user:
+        return True
+    if has_accepted_tos(user.id):
+        return False
+    await _send_tos_screen(update, context)
+    return True
 
 
 def _build_paywall_screen(user_id: int) -> tuple[str, Any]:
@@ -1094,13 +1190,19 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if user_id:
         get_or_create_profile(user_id, _username_of(update))
     brand = product_name()
-    prefix = (
-        f"<b>Добро пожаловать в {_html_escape(brand)}</b>\n"
-        "<i>Персональный ИИ: умный чат, глубокий поиск, проверка кода и заметки.</i>\n"
-        "Откройте Профиль, чтобы оформить подписку или подключить партнёрскую программу."
-    )
+    if paywall_enabled():
+        prefix = (
+            f"<b>Добро пожаловать в {_html_escape(brand)}</b>\n"
+            "<i>Персональный ИИ: умный чат, глубокий поиск, проверка кода и заметки.</i>\n"
+            "Откройте Профиль, чтобы оформить подписку или подключить партнёрскую программу."
+        )
+    else:
+        prefix = (
+            f"<b>Добро пожаловать в {_html_escape(brand)}</b>\n"
+            "<i>Персональный ИИ: умный чат, глубокий поиск, проверка кода и заметки.</i>"
+        )
     args = list(getattr(context, "args", None) or [])
-    if args and user_id:
+    if args and user_id and paywall_enabled():
         raw = str(args[0] or "").strip()
         if raw.startswith("ref_"):
             try:
@@ -1129,16 +1231,30 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                     logger.exception("failed to notify referrer %s", referrer_id)
             elif referrer_id:
                 prefix = "Партнёрская ссылка уже была учтена или недействительна.\n\n" + prefix
+    if user_id and await _require_tos(update, context):
+        return
     await _send_mode_menu(update, context, prefix=prefix)
 
 
 async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if await _require_tos(update, context):
+        return
     context.user_data.pop("ui_mode", None)
     await _send_mode_menu(update, context)
 
 
 async def profile_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if await _require_tos(update, context):
+        return
     await _send_profile_card(update, context)
+
+
+async def terms_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not user:
+        return
+    get_or_create_profile(user.id, _username_of(update))
+    await _send_tos_screen(update, context)
 
 
 async def aunt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2074,6 +2190,8 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
     if await _try_registration(update, context, text):
         return
+    if await _require_tos(update, context):
+        return
 
     ud = context.user_data
     if ud.get("state") == "waiting_access_key":
@@ -2281,6 +2399,8 @@ async def log_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.message.photo:
         return
+    if await _require_tos(update, context):
+        return
     photo = update.message.photo[-1]
     caption = (update.message.caption or "").strip()
     file_id = photo.file_id
@@ -2322,6 +2442,8 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Mode 4/MAX: save Telegram documents into workspace inbox/ for the agent."""
     if not update.message or not update.message.document or not update.effective_user:
+        return
+    if await _require_tos(update, context):
         return
     ui_mode = get_ui_mode(context.user_data)
     if ui_mode != 4:
@@ -2375,6 +2497,8 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 async def video_note_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.message.video_note:
+        return
+    if await _require_tos(update, context):
         return
     note = update.message.video_note
     file_id = note.file_id
@@ -2497,6 +2621,8 @@ async def video_note_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
 async def voice_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     _log_update(update)
     if not update.message or not update.message.voice:
+        return
+    if await _require_tos(update, context):
         return
     try:
         await _voice_handler_impl(update, context)
@@ -2651,6 +2777,30 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     by_msg = ud.get("transcription_by_msg") or {}
     repo = context.bot_data["voice_prompt_repo"]
     data = q.data or ""
+
+    if data == CB_TOS_ACCEPT:
+        user = update.effective_user
+        if user:
+            accept_tos(user.id)
+            try:
+                await q.edit_message_text(
+                    f"Согласие принято (v{_html_escape(tos_version())}). Можно пользоваться ботом.",
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception:
+                pass
+            await _send_mode_menu(update, context, prefix="Условия приняты. Выберите режим:")
+        return
+
+    if data == CB_TOS_READ or data == CB_PROFILE_TERMS:
+        await _send_tos_screen(update, context, edit_message=q.message)
+        return
+
+    if data not in {CB_TOS_ACCEPT, CB_TOS_READ, CB_PROFILE_TERMS}:
+        user = update.effective_user
+        if user and tos_required() and not has_accepted_tos(user.id):
+            await _send_tos_screen(update, context, edit_message=q.message)
+            return
 
     if data.startswith(CB_UI_MODE):
         try:

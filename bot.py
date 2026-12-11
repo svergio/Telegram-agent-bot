@@ -81,6 +81,7 @@ def main():
             BotCommand("start", f"Запустить {brand}"),
             BotCommand("profile", "Личный кабинет и подписка"),
             BotCommand("menu", "Переключить режим работы"),
+            BotCommand("terms", "Оферта и политика ПДн"),
             BotCommand("stop", "Остановить текущее действие"),
         ]
         await application.bot.delete_my_commands()
@@ -105,6 +106,7 @@ def main():
     app.add_handler(CommandHandler("start", telegram_handlers.start))
     app.add_handler(CommandHandler("menu", telegram_handlers.menu_command))
     app.add_handler(CommandHandler("profile", telegram_handlers.profile_command))
+    app.add_handler(CommandHandler("terms", telegram_handlers.terms_command))
     app.add_handler(CommandHandler("aunt", telegram_handlers.aunt))
     app.add_handler(CommandHandler("stop", telegram_handlers.stop))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, telegram_handlers.text_handler), group=0)

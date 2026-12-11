@@ -55,6 +55,8 @@ def _default_profile(user_id: int, username: str = "") -> dict[str, Any]:
         "referred_by": None,
         "referrals": [],
         "daily_usage": _empty_daily_usage(),
+        "tos_accepted_at": None,
+        "tos_version": "",
     }
 
 
@@ -94,6 +96,12 @@ def _normalize_profile(raw: dict[str, Any], user_id: int) -> dict[str, Any]:
     merged["obsidian_unlocked"] = bool(raw.get("obsidian_unlocked"))
     merged["debug_tools_enabled"] = bool(raw.get("debug_tools_enabled"))
     merged["ref_link_created"] = bool(raw.get("ref_link_created"))
+    tos_at = raw.get("tos_accepted_at")
+    if tos_at is None or tos_at == "":
+        merged["tos_accepted_at"] = None
+    else:
+        merged["tos_accepted_at"] = str(tos_at)
+    merged["tos_version"] = str(raw.get("tos_version") or "").strip()
     return merged
 
 
@@ -147,6 +155,11 @@ def _use_postgres(backend: str | None) -> bool:
 
 def _row_to_profile(row: Any) -> dict[str, Any]:
     uid = int(row[0])
+    tos_at = row[9] if len(row) > 11 else None
+    tos_ver = row[10] if len(row) > 11 else ""
+    created = row[11] if len(row) > 11 else row[9]
+    if hasattr(tos_at, "isoformat"):
+        tos_at = tos_at.isoformat()
     raw = {
         "user_id": uid,
         "username": row[1] or "",
@@ -157,7 +170,9 @@ def _row_to_profile(row: Any) -> dict[str, Any]:
         "referred_by": row[6],
         "referrals": row[7] if isinstance(row[7], list) else [],
         "daily_usage": row[8] if isinstance(row[8], dict) else {},
-        "created_at": str(row[9] or ""),
+        "tos_accepted_at": tos_at,
+        "tos_version": tos_ver or "",
+        "created_at": str(created or ""),
     }
     return _normalize_profile(raw, uid)
 
@@ -225,7 +240,8 @@ class UserProfilesStore:
                 cur.execute(
                     """
                     SELECT user_id, username, is_vip, obsidian_unlocked, debug_tools_enabled,
-                           ref_link_created, referred_by, referrals, daily_usage, created_at
+                           ref_link_created, referred_by, referrals, daily_usage,
+                           tos_accepted_at, tos_version, created_at
                     FROM user_profiles
                     """
                 )
@@ -243,7 +259,8 @@ class UserProfilesStore:
                 cur.execute(
                     """
                     SELECT user_id, username, is_vip, obsidian_unlocked, debug_tools_enabled,
-                           ref_link_created, referred_by, referrals, daily_usage, created_at
+                           ref_link_created, referred_by, referrals, daily_usage,
+                           tos_accepted_at, tos_version, created_at
                     FROM user_profiles WHERE user_id = %s
                     """,
                     (uid,),
@@ -264,9 +281,11 @@ class UserProfilesStore:
                     """
                     INSERT INTO user_profiles (
                       user_id, username, is_vip, obsidian_unlocked, debug_tools_enabled,
-                      ref_link_created, referred_by, referrals, daily_usage, created_at, updated_at
+                      ref_link_created, referred_by, referrals, daily_usage,
+                      tos_accepted_at, tos_version, created_at, updated_at
                     ) VALUES (
                       %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb,
+                      %s::timestamptz, %s,
                       COALESCE(%s::timestamptz, NOW()), NOW()
                     )
                     ON CONFLICT (user_id) DO UPDATE SET
@@ -278,6 +297,8 @@ class UserProfilesStore:
                       referred_by = EXCLUDED.referred_by,
                       referrals = EXCLUDED.referrals,
                       daily_usage = EXCLUDED.daily_usage,
+                      tos_accepted_at = EXCLUDED.tos_accepted_at,
+                      tos_version = EXCLUDED.tos_version,
                       updated_at = NOW()
                     """,
                     (
@@ -290,6 +311,8 @@ class UserProfilesStore:
                         normalized.get("referred_by"),
                         json.dumps(list(normalized.get("referrals") or []), ensure_ascii=False),
                         json.dumps(normalized.get("daily_usage") or {}, ensure_ascii=False),
+                        normalized.get("tos_accepted_at") or None,
+                        normalized.get("tos_version") or "",
                         normalized.get("created_at") or None,
                     ),
                 )
@@ -383,6 +406,31 @@ def apply_referral(new_user_id: int, referrer_id: int) -> bool:
     store.put(ref_prof)
     store.put(new_prof)
     return True
+
+
+def has_accepted_tos(user_id: int, *, version: str | None = None) -> bool:
+    from config import tos_required, tos_version
+
+    if not tos_required():
+        return True
+    need = (version if version is not None else tos_version()).strip()
+    prof = get_or_create_profile(int(user_id))
+    accepted_at = prof.get("tos_accepted_at")
+    if not accepted_at:
+        return False
+    return str(prof.get("tos_version") or "").strip() == need
+
+
+def accept_tos(user_id: int, version: str | None = None) -> dict[str, Any]:
+    from config import tos_version
+
+    ver = (version if version is not None else tos_version()).strip() or tos_version()
+    store = get_profile_store()
+    prof = get_or_create_profile(int(user_id))
+    now = datetime.now(_MSK).isoformat()
+    prof["tos_accepted_at"] = now
+    prof["tos_version"] = ver
+    return store.put(prof)
 
 
 def _base_limits() -> dict[str, int]:
