@@ -29,6 +29,10 @@ def handle_protected_mode_entry(user_id: int, ui_mode: int) -> tuple[bool, str |
 def handle_registration_message(user_id: int, text: str) -> tuple[bool, str]:
     if auth.is_waiting_registration(user_id):
         return auth.check_registration_code(user_id, text)
+    # Opportunistic invite redeem: skip UI button labels / chat (non-ASCII or long).
+    attempt = (text or "").strip()
+    if not attempt or len(attempt) > 128 or any(ord(c) > 127 for c in attempt):
+        return False, ""
     ok, msg = auth.try_register_with_code(user_id, text)
     if ok:
         return ok, msg

@@ -48,7 +48,8 @@ def code_matches(attempt: str, *, expected_plain: str = "", expected_hash: str =
     plain = (expected_plain or "").strip()
     if not plain:
         return False
-    return hmac.compare_digest(attempt, plain)
+    # hmac.compare_digest(str, str) rejects non-ASCII (menu buttons / Russian chat).
+    return hmac.compare_digest(attempt.encode("utf-8"), plain.encode("utf-8"))
 
 
 def _load_file_ids() -> set[int]:
