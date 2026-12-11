@@ -117,6 +117,7 @@ def test_browser_screenshot_writes_png(tmp_path: Path, monkeypatch: pytest.Monke
     from infrastructure import tools_external as ext
 
     monkeypatch.setenv("TELEGRAM_BOT_MEDIA_DIR", str(tmp_path))
+    monkeypatch.setenv("TELEGRAM_BOT_MEDIA_FORCE_FILE", "1")
     tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
     mcp_text = json.dumps({"outputs": [{"data": {"image/png": tiny_png_b64}}]})
 
@@ -135,6 +136,7 @@ def test_jupyter_exec_extracts_plot_png(tmp_path: Path, monkeypatch: pytest.Monk
     from infrastructure import tools_external as ext
 
     monkeypatch.setenv("TELEGRAM_BOT_MEDIA_DIR", str(tmp_path))
+    monkeypatch.setenv("TELEGRAM_BOT_MEDIA_FORCE_FILE", "1")
     tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
     mcp_text = json.dumps({"content": [{"output_type": "display_data", "data": {"image/png": tiny_png_b64}}]})
 
@@ -151,6 +153,7 @@ def test_jupyter_exec_extracts_telegram_plot_b64(tmp_path: Path, monkeypatch: py
     from infrastructure import tools_external as ext
 
     monkeypatch.setenv("TELEGRAM_BOT_MEDIA_DIR", str(tmp_path))
+    monkeypatch.setenv("TELEGRAM_BOT_MEDIA_FORCE_FILE", "1")
     tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
     mcp_text = f"TELEGRAM_PLOT_B64:{tiny_png_b64}\ndone\n"
 

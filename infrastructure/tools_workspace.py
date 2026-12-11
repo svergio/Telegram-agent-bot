@@ -605,9 +605,10 @@ def _write_text_file(
         rel = dest.name
     # Host path is source of truth (bind-mount for real deploys; tmp_path in tests).
     # CODE_SANDBOX_REQUIRE gates run/bash, not host text writes.
+    # Mirror only if container already up — never auto-start docker from a text write.
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(raw)
-    if _sandbox_ready():
+    if _sandbox_container_running():
         _sandbox_write_bytes(user_id, rel, raw)
 
 

@@ -31,6 +31,8 @@ jobs:
           REGISTRATION_CODE: "ci-dummy-code"
           ALLOW_PLAIN_INVITE: "1"
           CODE_SANDBOX_REQUIRE: "0"
+          CODE_SANDBOX_AUTO_START: "0"
+          TELEGRAM_BOT_MEDIA_FORCE_FILE: "1"
           LOCAL_AUDIO_BACKEND: "none"
           # Force file-backed stores on the runner (no local Redis/Postgres).
           REDIS_URL: ""

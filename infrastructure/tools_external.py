@@ -37,17 +37,15 @@ except ImportError:
 _SSL_INSECURE = ssl._create_unverified_context()
 _USER_AGENT = "telegram-agent-bot/1.0"
 def _media_temp_dir() -> Path:
+    override = (os.getenv("TELEGRAM_BOT_MEDIA_DIR") or "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
     try:
         from config import media_dir
 
         return media_dir()
     except Exception:
-        return Path(
-            env("TELEGRAM_BOT_MEDIA_DIR") or str(PROJECT_ROOT / "data" / "tmp" / "media")
-        )
-
-
-_MEDIA_TEMP_DIR = _media_temp_dir()
+        return (PROJECT_ROOT / "data" / "tmp" / "media").resolve()
 
 _SCRAPE_MODE_TOOL = {
     "get": "make_request",
@@ -144,8 +142,9 @@ def validate_public_http_url(url: str) -> str:
 
 
 def _ensure_media_dir() -> Path:
-    _MEDIA_TEMP_DIR.mkdir(parents=True, exist_ok=True)
-    return _MEDIA_TEMP_DIR
+    out = _media_temp_dir()
+    out.mkdir(parents=True, exist_ok=True)
+    return out
 
 
 def _save_png_bytes(data: bytes, *, prefix: str = "plot", user_id: int | None = None) -> str:
