@@ -603,9 +603,8 @@ def _write_text_file(
         rel = str(dest.resolve().relative_to(root.resolve())).replace("\\", "/")
     except ValueError:
         rel = dest.name
-    if _sandbox_require() and not _sandbox_ready():
-        raise RuntimeError("sandbox unavailable")
     # Host path is source of truth (bind-mount for real deploys; tmp_path in tests).
+    # CODE_SANDBOX_REQUIRE gates run/bash, not host text writes.
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(raw)
     if _sandbox_ready():
