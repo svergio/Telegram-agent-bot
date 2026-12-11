@@ -51,6 +51,7 @@ def test_run_cpp_local(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     if not shutil.which("g++"):
         pytest.skip("g++ not available")
     monkeypatch.setenv("TELEGRAM_BOT_WORKSPACE_DIR", str(tmp_path / "ws"))
+    monkeypatch.setenv("CODE_SANDBOX_REQUIRE", "0")
     monkeypatch.setattr(ws, "_sandbox_ready", lambda: False)
     src = (
         "#include <iostream>\n"
@@ -76,6 +77,7 @@ def test_list_grep_read_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
 def test_run_python(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TELEGRAM_BOT_WORKSPACE_DIR", str(tmp_path / "ws"))
+    monkeypatch.setenv("CODE_SANDBOX_REQUIRE", "0")
     monkeypatch.setattr(ws, "_sandbox_ready", lambda: False)
     ws.workspace_write(7, "sum.py", "print(2+2)\n", data_dir=tmp_path)
     raw = ws.workspace_run(7, "scripts/sum.py", data_dir=tmp_path)
@@ -86,6 +88,7 @@ def test_run_python(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_run_js(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TELEGRAM_BOT_WORKSPACE_DIR", str(tmp_path / "ws"))
+    monkeypatch.setenv("CODE_SANDBOX_REQUIRE", "0")
     monkeypatch.setattr(ws, "_sandbox_ready", lambda: False)
     ws.workspace_write(7, "sum.js", "console.log(2+2)\n", data_dir=tmp_path)
     raw = ws.workspace_run(7, "scripts/sum.js", data_dir=tmp_path)

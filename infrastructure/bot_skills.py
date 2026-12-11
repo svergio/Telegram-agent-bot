@@ -11,16 +11,22 @@ try:
     from langchain_core.tools import tool
 except ImportError:
 
-    def tool(func):  # type: ignore[misc]
-        func.name = func.__name__
-        func.description = (func.__doc__ or "").strip()
+    def tool(name_or_func=None, *args, **kwargs):  # type: ignore[misc]
+        def decorator(func):
+            name = name_or_func if isinstance(name_or_func, str) else func.__name__
+            func.name = name
+            func.description = (func.__doc__ or "").strip()
 
-        def invoke(args: dict | None = None, config=None):
-            args = args or {}
-            return func(**args)
+            def invoke(invoke_args: dict | None = None, config=None):
+                invoke_args = invoke_args or {}
+                return func(**invoke_args)
 
-        func.invoke = invoke
-        return func
+            func.invoke = invoke
+            return func
+
+        if callable(name_or_func):
+            return decorator(name_or_func)
+        return decorator
 
 _FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
 _NAME_RE = re.compile(r"(?m)^name:\s*[\"']?([^\"'\n]+)[\"']?\s*$")

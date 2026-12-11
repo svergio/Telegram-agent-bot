@@ -53,12 +53,15 @@ _WRITE_EXTS = {
     ".h",
     ".hpp",
 }
+_BINARY_DELIVER_EXTS = {".pdf", ".docx", ".xlsx"}
 _RUN_EXTS = {".py", ".js", ".mjs", ".ts"}
 _CXX_EXTS = {".c", ".cc", ".cpp", ".cxx"}
+_LOCAL_ENV_WHITELIST = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "PYTHONPATH", "NODE_PATH")
 _GC_MAX_AGE_SEC = 7 * 24 * 3600
 _READ_MAX = 50_000
 _OUT_MAX = 12_000
 _DOWNLOAD_MAX = 20 * 1024 * 1024
+_ATTACH_MAX_BYTES = 45 * 1024 * 1024
 _GREP_MAX_HITS = 40
 _GREP_MAX_FILE = 2_000_000
 _RUN_TIMEOUT_DEFAULT = 30
@@ -157,6 +160,26 @@ def _sandbox_ready() -> bool:
     return _ensure_sandbox_container()
 
 
+def _sandbox_require() -> bool:
+    raw = (env("CODE_SANDBOX_REQUIRE") or "").strip().lower()
+    if raw:
+        return raw not in ("0", "false", "no", "off")
+    try:
+        from config import paywall_enabled
+
+        if paywall_enabled():
+            return True
+    except Exception:
+        pass
+    edition = (env("BOT_EDITION") or "").strip().lower()
+    return edition == "paywall"
+
+
+def _sandbox_unavailable_error() -> str:
+    log.info("workspace backend=denied")
+    return "TOOL_ERROR sandbox unavailable"
+
+
 def _container_workdir(user_id: str | int) -> str:
     return f"/workspace/{_workspace_uid(user_id)}"
 
@@ -171,7 +194,18 @@ def _sandbox_env_shell_prefix(user_id: str | int) -> str:
 
 def _local_env(user_id: str | int, *, data_dir: Path | None = None) -> dict[str, str]:
     root = ensure_workspace(user_id, data_dir=data_dir)
-    merged = dict(os.environ)
+    merged: dict[str, str] = {}
+    for key in _LOCAL_ENV_WHITELIST:
+        val = os.environ.get(key)
+        if val:
+            merged[key] = val
+    if "PATH" not in merged:
+        merged["PATH"] = "/usr/bin:/bin"
+    if "HOME" not in merged:
+        merged["HOME"] = str(root)
+    if "TMPDIR" not in merged:
+        merged["TMPDIR"] = str(root / ".tmp")
+        (root / ".tmp").mkdir(parents=True, exist_ok=True)
     pylibs = root / ".pylibs"
     node_modules = root / "node_modules"
     if pylibs.is_dir():
@@ -186,6 +220,54 @@ def _local_env(user_id: str | int, *, data_dir: Path | None = None) -> dict[str,
     if venv_bin.is_dir():
         merged["PATH"] = f"{venv_bin}{os.pathsep}{merged.get('PATH', '')}"
     return merged
+
+
+def _snapshot_downloads(root: Path) -> dict[str, int]:
+    dl = root / "downloads"
+    out: dict[str, int] = {}
+    if not dl.is_dir():
+        return out
+    for path in dl.rglob("*"):
+        if not path.is_file():
+            continue
+        try:
+            out[str(path.resolve())] = path.stat().st_mtime_ns
+        except OSError:
+            continue
+    return out
+
+
+def _changed_download_paths(root: Path, before: dict[str, int]) -> list[str]:
+    after = _snapshot_downloads(root)
+    paths: list[str] = []
+    for path_str, mtime_ns in after.items():
+        if before.get(path_str) == mtime_ns:
+            continue
+        try:
+            size = Path(path_str).stat().st_size
+        except OSError:
+            continue
+        if size <= 0 or size > _ATTACH_MAX_BYTES:
+            continue
+        paths.append(path_str)
+    return paths
+
+
+def _merge_media_attachments(result_json: str, paths: list[str]) -> str:
+    if not paths:
+        return result_json
+    try:
+        data = json.loads(result_json)
+    except json.JSONDecodeError:
+        return result_json
+    if not isinstance(data, dict):
+        return result_json
+    existing = [str(p) for p in (data.get("media_attachments") or []) if str(p).strip()]
+    for path in paths:
+        if path not in existing:
+            existing.append(path)
+    data["media_attachments"] = existing
+    return json.dumps(data, ensure_ascii=False)
 
 
 def _docker_exec_bash(
@@ -424,9 +506,15 @@ def workspace_write(
 ) -> str:
     raw = (filename or "").strip().replace("\\", "/")
     root = ensure_workspace(user_id, data_dir=data_dir)
-    # Honor downloads/… for user-facing files; everything else → scripts/.
     if raw.startswith("downloads/"):
-        name = _safe_name(Path(raw).name, allowed_exts=_WRITE_EXTS | {".pdf", ".docx", ".xlsx"})
+        ext = Path(raw).suffix.lower()
+        if ext in _BINARY_DELIVER_EXTS:
+            return (
+                f"TOOL_ERROR cannot text-write binary {ext}; "
+                "use office-docs + scripts/ + workspace_run "
+                "(write real bytes under downloads/)"
+            )
+        name = _safe_name(Path(raw).name, allowed_exts=_WRITE_EXTS)
         dest = root / "downloads" / name
         rel = f"downloads/{name}"
         deliver = True
@@ -440,7 +528,6 @@ def workspace_write(
     rebuild_index(user_id, data_dir=data_dir)
     payload: dict[str, Any] = {"ok": True, "path": rel, "bytes": dest.stat().st_size}
     if deliver:
-        # Auto-attach so Telegram gets the file even if model skips workspace_send.
         payload["media_attachments"] = [str(dest.resolve())]
         payload["hint"] = "file will be sent to the user; optional workspace_send for explicit resend"
     return json.dumps(payload, ensure_ascii=False)
@@ -659,9 +746,16 @@ def workspace_run(
     if extra:
         raise ValueError("args not supported yet; bake arguments into the script")
 
+    before = _snapshot_downloads(root)
     if _sandbox_ready():
-        return _run_script_sandbox(user_id, rel, timeout=timeout, ext=ext)
-    return _run_script_local(user_id, target, root, timeout=timeout, data_dir=data_dir)
+        log.info("workspace backend=docker path=%s", rel)
+        result = _run_script_sandbox(user_id, rel, timeout=timeout, ext=ext)
+        return _merge_media_attachments(result, _changed_download_paths(root, before))
+    if _sandbox_require():
+        return _sandbox_unavailable_error()
+    log.info("workspace backend=local path=%s", rel)
+    result = _run_script_local(user_id, target, root, timeout=timeout, data_dir=data_dir)
+    return _merge_media_attachments(result, _changed_download_paths(root, before))
 
 
 def workspace_bash(
@@ -676,8 +770,11 @@ def workspace_bash(
     if not cmd:
         return "TOOL_ERROR empty command"
     timeout = _clip_bash_timeout(timeout_sec, chat_max=chat_max)
+    root = ensure_workspace(user_id, data_dir=data_dir)
+    before = _snapshot_downloads(root)
 
     if _sandbox_ready():
+        log.info("workspace backend=docker")
         body = cmd
         try:
             proc = _docker_exec_bash(user_id, body, timeout=timeout)
@@ -691,9 +788,13 @@ def workspace_bash(
                 {"ok": False, "error": "docker exec failed", "backend": "docker"},
                 ensure_ascii=False,
             )
-        return _format_exec_result(proc, path="", timeout=timeout, backend="docker")
+        result = _format_exec_result(proc, path="", timeout=timeout, backend="docker")
+        return _merge_media_attachments(result, _changed_download_paths(root, before))
 
-    root = ensure_workspace(user_id, data_dir=data_dir)
+    if _sandbox_require():
+        return _sandbox_unavailable_error()
+
+    log.info("workspace backend=local")
     env_local = _local_env(user_id, data_dir=data_dir)
     try:
         proc = subprocess.run(
@@ -710,7 +811,8 @@ def workspace_bash(
             {"ok": False, "error": f"timeout after {timeout}s", "backend": "local"},
             ensure_ascii=False,
         )
-    return _format_exec_result(proc, path="", timeout=timeout, backend="local")
+    result = _format_exec_result(proc, path="", timeout=timeout, backend="local")
+    return _merge_media_attachments(result, _changed_download_paths(root, before))
 
 
 def _parse_packages(packages: str) -> list[str]:
@@ -739,6 +841,7 @@ def workspace_install(
     quoted = " ".join(shlex.quote(p) for p in pkgs)
 
     if _sandbox_ready():
+        log.info("workspace backend=docker action=install")
         wd = _container_workdir(user_id)
         if mgr == "pip":
             body = (
@@ -757,6 +860,10 @@ def workspace_install(
             return json.dumps({"ok": False, "error": "docker exec failed", "backend": "docker"}, ensure_ascii=False)
         return _format_exec_result(proc, backend="docker")
 
+    if _sandbox_require():
+        return _sandbox_unavailable_error()
+
+    log.info("workspace backend=local action=install")
     root = ensure_workspace(user_id, data_dir=data_dir)
     env_local = _local_env(user_id, data_dir=data_dir)
     if mgr == "pip":
@@ -889,8 +996,8 @@ def build_workspace_tools(
 
     @tool("workspace_write")
     def workspace_write_(filename: str, content: str) -> str:
-        """Write file. Use downloads/name.ext for user deliverables (auto-sent to Telegram).
-        scripts/name.ext for code. Follow sandbox-coding / office-docs. Not for binary pdf/xlsx/docx bytes."""
+        """Write text file. downloads/name.ext for user deliverables (auto-sent).
+        scripts/name.ext for code. Rejects .pdf/.docx/.xlsx — use office-docs + workspace_run."""
         try:
             return workspace_write(uid, filename, content, data_dir=ddir)
         except Exception as exc:  # noqa: BLE001

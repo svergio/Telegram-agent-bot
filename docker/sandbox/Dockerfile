@@ -19,7 +19,12 @@ RUN pip install --no-cache-dir \
     pandas \
     matplotlib \
     numpy \
-    pydantic
+    pydantic \
+    openpyxl \
+    python-docx \
+    pypdf \
+    reportlab \
+    fpdf2
 
 RUN useradd -m -u 1000 -s /bin/bash sandbox
 

@@ -200,3 +200,34 @@ def test_build_external_tools_registers_expected_names() -> None:
 
     names = {t.name for t in build_external_tools()}
     assert names == set(default_external_tool_names())
+
+
+def test_html_to_text_strips_script_and_style() -> None:
+    from infrastructure.tools_external import html_to_text
+
+    raw = (
+        "<html><head><style>body{color:red}</style>"
+        "<script>alert('x')</script></head>"
+        "<body><p>Hello <b>world</b></p>"
+        "<script>evil()</script><noscript>hidden</noscript>"
+        "</body></html>"
+    )
+    text = html_to_text(raw)
+    assert "Hello" in text
+    assert "world" in text
+    assert "alert" not in text
+    assert "evil" not in text
+    assert "color:red" not in text
+    assert "hidden" not in text
+
+
+def test_tool_fetch_url_uses_html_parser(monkeypatch: pytest.MonkeyPatch) -> None:
+    from infrastructure import tools_external as ext
+
+    html = "<html><script>steal()</script><p>Visible text</p></html>"
+
+    monkeypatch.setattr(ext, "_scrapling_fetch", lambda *a, **k: None)
+    monkeypatch.setattr(ext, "_http_get_text", lambda *a, **k: html)
+    out = ext.tool_fetch_url("https://example.com/page")
+    assert "Visible text" in out
+    assert "steal" not in out

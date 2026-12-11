@@ -10,6 +10,7 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable
 
@@ -554,9 +555,42 @@ def html_lib_unescape(text: str) -> str:
     return html.unescape(text)
 
 
+class _HTMLTextExtractor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._chunks: list[str] = []
+        self._skip_depth = 0
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        if tag in ("script", "style", "noscript"):
+            self._skip_depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in ("script", "style", "noscript") and self._skip_depth:
+            self._skip_depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth:
+            return
+        if data and data.strip():
+            self._chunks.append(data)
+
+    def text(self) -> str:
+        return re.sub(r"\s+", " ", " ".join(self._chunks)).strip()
+
+
+def html_to_text(raw: str) -> str:
+    parser = _HTMLTextExtractor()
+    try:
+        parser.feed(raw or "")
+        parser.close()
+    except Exception:
+        return re.sub(r"\s+", " ", raw or "").strip()
+    return parser.text()
+
+
 def _strip_tags(fragment: str) -> str:
-    text = re.sub(r"(?is)<[^>]+>", " ", fragment or "")
-    return re.sub(r"\s+", " ", text).strip()
+    return html_to_text(fragment or "")
 
 
 def tool_fetch_url(url: str, max_chars: int = 8000) -> str:
@@ -568,10 +602,7 @@ def tool_fetch_url(url: str, max_chars: int = 8000) -> str:
     if scraped is not None:
         return scraped
     raw = _http_get_text(url_s, timeout=45.0, max_bytes=512_000)
-    text = re.sub(r"(?is)<script[^>]*>.*?</script>", " ", raw)
-    text = re.sub(r"(?is)<style[^>]*>.*?</style>", " ", text)
-    text = re.sub(r"(?is)<[^>]+>", " ", text)
-    text = re.sub(r"\s+", " ", text).strip()
+    text = html_to_text(raw)
     if not text:
         text = raw[:max_chars]
     return text[:max_chars]

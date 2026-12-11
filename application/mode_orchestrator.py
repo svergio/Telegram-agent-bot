@@ -183,12 +183,14 @@ def system_prompt_base_for_mode(ui_mode: int, *, chat_max: bool = False) -> str:
             "Python/алгоритм → jupyter_exec (jupyter-python, stateful REPL) или "
             "TDD sandbox-coding (RED→GREEN→REFACTOR, workspace_write+run); "
             "JS → workspace_write+workspace_run по sandbox-coding; "
-            "PDF/Excel/Word → office-docs; "
+            "PDF/Excel/Word/файл-отчёт → office-docs: скрипт в scripts/ + workspace_run, "
+            "реальный бинарник в downloads/ (не workspace_write .pdf/.docx/.xlsx текстом); "
+            "в чат — только краткое резюме 2–4 предложения, не простыня документа; "
             "поиск в сети → web_search (SearXNG) по skill telegram-web-research "
             "(bangs, не цитировать сниппеты без fetch/scrape, cite URL); "
             "OSINT domain/IP/org → openosint (preload) + openosint_run/list_tools, "
             "каждый факт с цитатой tool; passive only; "
-            "не читай бинарники через workspace_read; итог файлов в downloads/ + workspace_send; "
+            "не читай бинарники через workspace_read; файлы из downloads/ уходят юзеру автоматически; "
             "табличная аналитика → duckdb-analytics. "
             "Картинки: default = один generate_image_qwen; не вызывай оба движка без нужды. "
             "Anime только при явных словах (аниме/вайфу/NSFW/«в стиле аниме») — "
@@ -216,8 +218,10 @@ def system_prompt_base_for_mode(ui_mode: int, *, chat_max: bool = False) -> str:
         "+ preload sdcpp-qwen-image / QWEN_PROMPT_PATTERNS; "
         "Python → jupyter_exec (jupyter-python) или TDD sandbox-coding (workspace_*); "
         "JS → workspace_write+workspace_run; "
-        "PDF/Excel/Word → office-docs; "
-        "файл из Telegram в inbox/; ответный файл через downloads/ + workspace_send. "
+        "PDF/Excel/Word/файл-отчёт → office-docs: скрипт в scripts/ + workspace_run, "
+        "реальный бинарник в downloads/ (не workspace_write .pdf/.docx/.xlsx текстом); "
+        "в чат — только краткое резюме 2–4 предложения, не простыня документа; "
+        "файл из Telegram в inbox/; ответный файл через downloads/ (авто-отправка). "
         "OpenOSINT только в MAX. "
         "Аниме/WAI недоступны в этом режиме. "
         "Запрещено писать <tool_call>/<function= в тексте — только native tool call. "
@@ -271,7 +275,7 @@ def _mode4_tools(int_ctx: InternalToolsContext, *, chat_max: bool = False) -> li
     clarify = build_clarify_tools()
     tools = external + extra + images + skills + workspace + clarify + [deep]
     if chat_max:
-        tools = tools + build_openosint_tools()
+        tools = tools + build_openosint_tools(user_id=int_ctx.user_id)
     return tools
 
 

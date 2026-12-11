@@ -128,10 +128,22 @@ def sessions_root(data_dir: Path | None = None) -> Path:
     return root
 
 
+def _assert_under_sessions_root(path: Path, *, data_dir: Path | None = None) -> Path:
+    root = sessions_root(data_dir).resolve()
+    resolved = path.resolve()
+    try:
+        resolved.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"session path escapes sessions root: {path}") from exc
+    return resolved
+
+
 def session_path(user_id: str | int, context_id: str, *, data_dir: Path | None = None) -> Path:
     uid = _sanitize_segment(str(user_id).strip() or "0")
     ctx = _sanitize_segment(context_id)
-    return sessions_root(data_dir) / uid / f"{ctx}.jsonl"
+    path = sessions_root(data_dir) / uid / f"{ctx}.jsonl"
+    _assert_under_sessions_root(path, data_dir=data_dir)
+    return path
 
 
 def _redis_key(user_id: str | int, context_id: str) -> str:
@@ -457,10 +469,11 @@ def load_session_messages(
         return _messages_from_openai(collected)
 
     path = session_path(user_id, context_id, data_dir=data_dir)
+    jailed = _assert_under_sessions_root(path, data_dir=data_dir)
     lines: list[str] = []
-    if path.is_file():
+    if jailed.is_file():
         try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            lines = jailed.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
             lines = []
     if not lines:
@@ -478,13 +491,16 @@ def clear_session(
     # Always wipe file + redis. Also wipe Postgres when enabled — data_dir alone
     # must not leave orphan turns if the live path flipped between backends.
     path = session_path(user_id, context_id, data_dir=data_dir)
-    if path.is_file():
-        path.unlink(missing_ok=True)
+    jailed = _assert_under_sessions_root(path, data_dir=data_dir)
+    if jailed.is_file():
+        jailed.unlink(missing_ok=True)
     # Default layout under PROJECT_ROOT/data even when data_dir was None.
     if data_dir is not None:
         alt = session_path(user_id, context_id, data_dir=None)
-        if alt != path and alt.is_file():
-            alt.unlink(missing_ok=True)
+        if alt != path:
+            alt_jailed = _assert_under_sessions_root(alt, data_dir=None)
+            if alt_jailed.is_file():
+                alt_jailed.unlink(missing_ok=True)
     _redis_clear(user_id, context_id)
     try:
         from infrastructure.postgres_db import db_cursor, postgres_enabled

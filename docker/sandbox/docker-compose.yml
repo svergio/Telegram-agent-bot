@@ -4,6 +4,7 @@ services:
     image: telegram-agent-bot-code-sandbox:latest
     container_name: bot-code-sandbox
     restart: unless-stopped
+    network_mode: "none"
     mem_limit: 2g
     cpus: 2.0
     pids_limit: 256

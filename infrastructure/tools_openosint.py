@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
+import threading
 import urllib.error
 import urllib.request
+from datetime import datetime
+from pathlib import Path
 from typing import Any, Callable
+from zoneinfo import ZoneInfo
 
 from config import env
 
@@ -12,17 +17,25 @@ try:
     from langchain_core.tools import tool
 except ImportError:
 
-    def tool(func):  # type: ignore[misc]
-        func.name = func.__name__
-        func.description = (func.__doc__ or "").strip()
+    def tool(name_or_func=None, *args, **kwargs):  # type: ignore[misc]
+        def decorator(func):
+            name = name_or_func if isinstance(name_or_func, str) else func.__name__
+            func.name = name
+            func.description = (func.__doc__ or "").strip()
 
-        def invoke(args: dict | None = None, config=None):
-            args = args or {}
-            return func(**args)
+            def invoke(invoke_args: dict | None = None, config=None):
+                invoke_args = invoke_args or {}
+                return func(**invoke_args)
 
-        func.invoke = invoke
-        return func
+            func.invoke = invoke
+            return func
 
+        if callable(name_or_func):
+            return decorator(name_or_func)
+        return decorator
+
+
+log = logging.getLogger(__name__)
 
 # Passive HTTP tools exposed by OpenOSINT POST /api/run/{name}. Active/noisy tools
 # (search_email, search_username, scrape_url, …) stay off unless OPENOSINT_ALLOW_ACTIVE=1
@@ -69,6 +82,9 @@ _CLI_BY_TOOL: dict[str, str] = {
 
 _DEFAULT_CONTAINER = "openosint-openosint-1"
 _RESULT_MAX = 12_000
+_MSK = ZoneInfo("Europe/Moscow")
+_LIMIT_LOCK = threading.Lock()
+_DEFAULT_DAILY_LIMIT = 20
 
 
 def openosint_base_url() -> str:
@@ -85,6 +101,141 @@ def openosint_repo_dir() -> str:
     from config import openosint_root_path
 
     return str(openosint_root_path())
+
+
+def openosint_daily_limit() -> int:
+    raw = (env("OPENOSINT_DAILY_LIMIT", str(_DEFAULT_DAILY_LIMIT)) or str(_DEFAULT_DAILY_LIMIT)).strip()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return _DEFAULT_DAILY_LIMIT
+
+
+def _today_msk() -> str:
+    return datetime.now(_MSK).date().isoformat()
+
+
+def _usage_path() -> Path:
+    return Path(__file__).resolve().parent.parent / "data" / "usage" / "openosint_daily.json"
+
+
+def _load_usage() -> dict[str, Any]:
+    path = _usage_path()
+    if not path.is_file():
+        return {"date": _today_msk(), "counts": {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"date": _today_msk(), "counts": {}}
+    if not isinstance(data, dict):
+        return {"date": _today_msk(), "counts": {}}
+    counts = data.get("counts") if isinstance(data.get("counts"), dict) else {}
+    return {"date": str(data.get("date") or _today_msk()), "counts": counts}
+
+
+def _save_usage(data: dict[str, Any]) -> None:
+    path = _usage_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _audit_openosint(
+    user_id: int | None,
+    tool_name: str,
+    target: str,
+    *,
+    allowed: bool,
+    used: int | None = None,
+    limit: int | None = None,
+) -> None:
+    log.info(
+        "openosint_audit user_id=%s tool=%s target_len=%s allowed=%s used=%s limit=%s",
+        user_id,
+        tool_name,
+        len((target or "").strip()),
+        allowed,
+        used,
+        limit,
+    )
+
+
+def check_openosint_quota(user_id: int | None) -> tuple[bool, str | None, int, int]:
+    """Return (ok, error_message, used, limit). Limit 0 / paywall off → unlimited."""
+    from config import paywall_enabled
+
+    limit = openosint_daily_limit() if paywall_enabled() else 0
+    if not paywall_enabled() or limit <= 0 or user_id is None:
+        return True, None, 0, 0
+    uid = str(int(user_id))
+    with _LIMIT_LOCK:
+        data = _load_usage()
+        today = _today_msk()
+        if data.get("date") != today:
+            data = {"date": today, "counts": {}}
+        try:
+            used = int((data.get("counts") or {}).get(uid) or 0)
+        except (TypeError, ValueError):
+            used = 0
+        if used >= limit:
+            return (
+                False,
+                (
+                    f"TOOL_ERROR openosint: daily limit reached ({used}/{limit}). "
+                    "Try again tomorrow or ask the operator."
+                ),
+                used,
+                limit,
+            )
+        return True, None, used, limit
+
+
+def consume_openosint_quota(user_id: int | None) -> int:
+    from config import paywall_enabled
+
+    if not paywall_enabled() or user_id is None:
+        return 0
+    limit = openosint_daily_limit()
+    if limit <= 0:
+        return 0
+    uid = str(int(user_id))
+    with _LIMIT_LOCK:
+        data = _load_usage()
+        today = _today_msk()
+        if data.get("date") != today:
+            data = {"date": today, "counts": {}}
+        counts = data.setdefault("counts", {})
+        try:
+            used = int(counts.get(uid) or 0) + 1
+        except (TypeError, ValueError):
+            used = 1
+        counts[uid] = used
+        _save_usage(data)
+        return used
+
+
+def _gated_run(
+    tool_name: str,
+    target: str,
+    *,
+    timeout: int = 120,
+    user_id: int | None = None,
+) -> str:
+    ok, err, used, limit = check_openosint_quota(user_id)
+    if not ok:
+        _audit_openosint(
+            user_id, tool_name, target, allowed=False, used=used, limit=limit
+        )
+        return err or "TOOL_ERROR openosint: daily limit reached"
+    used_after = consume_openosint_quota(user_id)
+    _audit_openosint(
+        user_id,
+        tool_name,
+        target,
+        allowed=True,
+        used=used_after or used + 1,
+        limit=limit,
+    )
+    return run_openosint(tool_name, target, timeout=timeout)
 
 
 def _clip(text: str, limit: int = _RESULT_MAX) -> str:
@@ -257,8 +408,9 @@ def _wrap(name: str, fn: Callable[..., str]) -> Callable[..., str]:
     return inner
 
 
-def build_openosint_tools() -> list:
+def build_openosint_tools(*, user_id: int | None = None) -> list:
     """MAX-only OpenOSINT tools (passive). Reach Docker web on OPENOSINT_URL."""
+    uid = int(user_id) if user_id is not None else None
 
     @tool
     def openosint_run(tool_name: str, target: str, timeout: int = 120) -> str:
@@ -268,10 +420,11 @@ def build_openosint_tools() -> list:
         search_gdelt_geo, search_footprint, search_github, search_virustotal, …
         target: domain / IP / query. Active tools refused. Down → TOOL_ERROR.
         """
-        return _wrap("openosint_run", run_openosint)(
+        return _wrap("openosint_run", _gated_run)(
             tool_name=tool_name,
             target=target,
             timeout=timeout,
+            user_id=uid,
         )
 
     @tool
@@ -289,6 +442,11 @@ def build_openosint_tools() -> list:
             "passive tools:",
             ", ".join(sorted(PASSIVE_TOOLS)),
         ]
+        from config import paywall_enabled
+
+        if paywall_enabled() and uid is not None:
+            ok_q, _, used, limit = check_openosint_quota(uid)
+            lines.append(f"daily quota: {used}/{limit}" + ("" if ok_q else " (exhausted)"))
         return "\n".join(lines)
 
     return [openosint_run, openosint_list_tools]

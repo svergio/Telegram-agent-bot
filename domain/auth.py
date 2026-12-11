@@ -30,6 +30,17 @@ def registration_code_hash() -> str:
     return (os.getenv("REGISTRATION_CODE_HASH") or "").strip().lower()
 
 
+def allow_plain_invite() -> bool:
+    raw = (os.getenv("ALLOW_PLAIN_INVITE") or "").strip().lower()
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    for key in ("ENV", "APP_ENV", "ENVIRONMENT"):
+        val = (os.getenv(key) or "").strip().lower()
+        if val in {"dev", "development", "local", "test"}:
+            return True
+    return False
+
+
 def _normalize_code_hash(raw: str) -> str:
     value = (raw or "").strip().lower()
     if value.startswith("sha256:"):
@@ -43,10 +54,13 @@ def code_matches(attempt: str, *, expected_plain: str = "", expected_hash: str =
         return False
     digest = hashlib.sha256(attempt.encode("utf-8")).hexdigest()
     hashed = _normalize_code_hash(expected_hash)
+    # Hash-primary: when REGISTRATION_CODE_HASH is set, ignore plaintext env.
     if hashed:
         return hmac.compare_digest(digest, hashed)
     plain = (expected_plain or "").strip()
     if not plain:
+        return False
+    if not allow_plain_invite():
         return False
     # hmac.compare_digest(str, str) rejects non-ASCII (menu buttons / Russian chat).
     return hmac.compare_digest(attempt.encode("utf-8"), plain.encode("utf-8"))
@@ -235,7 +249,9 @@ def is_waiting_registration(user_id: int) -> bool:
 
 
 def _invite_configured() -> bool:
-    return bool(registration_code_hash() or registration_code())
+    if registration_code_hash():
+        return True
+    return bool(registration_code()) and allow_plain_invite()
 
 
 def check_registration_code(user_id: int, code_attempt: str) -> tuple[bool, str]:

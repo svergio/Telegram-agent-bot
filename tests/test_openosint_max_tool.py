@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from application.mode_orchestrator import build_tools_for_mode
@@ -16,6 +17,46 @@ def test_openosint_tools_only_in_max():
     assert "openosint_list_tools" not in normal
     assert "openosint_run" in mx
     assert "openosint_list_tools" in mx
+
+
+def test_openosint_daily_limit_when_paywall(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("PAYWALL_ENABLED", "1")
+    monkeypatch.setenv("OPENOSINT_DAILY_LIMIT", "2")
+    monkeypatch.setattr(oo, "_usage_path", lambda: tmp_path / "openosint_daily.json")
+
+    with patch.object(oo, "run_openosint", return_value="ok-dns"):
+        tools = {t.name: t for t in oo.build_openosint_tools(user_id=42)}
+        assert tools["openosint_run"].invoke(
+            {"tool_name": "search_dns", "target": "a.com"}
+        ) == "ok-dns"
+        assert tools["openosint_run"].invoke(
+            {"tool_name": "search_dns", "target": "b.com"}
+        ) == "ok-dns"
+        blocked = tools["openosint_run"].invoke(
+            {"tool_name": "search_dns", "target": "c.com"}
+        )
+    assert "TOOL_ERROR" in blocked
+    assert "daily limit" in blocked
+
+
+def test_openosint_no_limit_when_paywall_off(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("PAYWALL_ENABLED", "0")
+    monkeypatch.setenv("OPENOSINT_DAILY_LIMIT", "1")
+    monkeypatch.setattr(oo, "_usage_path", lambda: tmp_path / "openosint_daily.json")
+    calls = {"n": 0}
+
+    def fake_run(*_a, **_k):
+        calls["n"] += 1
+        return f"ok-{calls['n']}"
+
+    with patch.object(oo, "run_openosint", side_effect=fake_run):
+        tools = {t.name: t for t in oo.build_openosint_tools(user_id=7)}
+        for _ in range(3):
+            out = tools["openosint_run"].invoke(
+                {"tool_name": "search_dns", "target": "example.com"}
+            )
+            assert out.startswith("ok-")
+    assert calls["n"] == 3
 
 
 def test_passive_allowlist_rejects_active():
@@ -79,7 +120,7 @@ def test_openosint_run_both_paths_down(monkeypatch):
 
 
 def test_openosint_list_tools_names():
-    tools = {t.name: t for t in oo.build_openosint_tools()}
+    tools = {t.name: t for t in oo.build_openosint_tools(user_id=1)}
     assert set(tools) == {"openosint_run", "openosint_list_tools"}
     with patch.object(oo, "openosint_health", return_value={"_http_status": 200, "version": "x"}):
         text = tools["openosint_list_tools"].invoke({})

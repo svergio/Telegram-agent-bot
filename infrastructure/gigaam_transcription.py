@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import ssl
+import subprocess
 import tempfile
 import time
 import urllib.request
@@ -20,6 +22,8 @@ from config import (
     stt_model,
     stt_prompt_default,
 )
+
+logger = logging.getLogger("bot.gigaam")
 
 
 def _ssl_context() -> ssl.SSLContext:
@@ -129,8 +133,26 @@ def _extract_gigaam_text(result: object) -> str:
         return ""
     if isinstance(result, str):
         return result.strip()
+    if isinstance(result, list):
+        parts: list[str] = []
+        for item in result:
+            if isinstance(item, dict):
+                for key in ("transcription", "text"):
+                    val = item.get(key)
+                    if isinstance(val, str) and val.strip():
+                        parts.append(val.strip())
+                        break
+                else:
+                    piece = _extract_gigaam_text(item)
+                    if piece:
+                        parts.append(piece)
+            else:
+                piece = _extract_gigaam_text(item)
+                if piece:
+                    parts.append(piece)
+        return " ".join(parts).strip()
     if isinstance(result, dict):
-        for key in ("e2e", "raw", "text"):
+        for key in ("e2e", "raw", "text", "transcription"):
             val = result.get(key)
             if val is None:
                 continue
@@ -144,6 +166,97 @@ def _extract_gigaam_text(result: object) -> str:
     if isinstance(text, str):
         return text.strip()
     return str(result).strip()
+
+
+def _gigaam_ffmpeg_segment_transcribe(path: Path, model) -> str:
+    """Split with ffmpeg when pydub cannot decode the container."""
+    with tempfile.TemporaryDirectory(prefix="gigaam_seg_") as td:
+        out_pattern = str(Path(td) / "chunk_%03d.wav")
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(path),
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-f",
+            "segment",
+            "-segment_time",
+            "20",
+            "-reset_timestamps",
+            "1",
+            out_pattern,
+        ]
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            timeout=300,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or b"").decode("utf-8", errors="replace")[-400:]
+            raise RuntimeError(f"ffmpeg segment failed: {err}")
+        parts: list[str] = []
+        for chunk in sorted(Path(td).glob("chunk_*.wav")):
+            text = _extract_gigaam_text(model.transcribe(str(chunk)))
+            if text:
+                parts.append(text)
+        return " ".join(parts).strip()
+
+
+def _gigaam_chunked_transcribe_pydub(path: Path, model) -> str:
+    """Fixed windows under GigaAM short-form limit (~25s) without pyannote."""
+    from pydub import AudioSegment
+
+    audio = AudioSegment.from_file(str(path))
+    if audio.channels > 1:
+        audio = audio.set_channels(1)
+    if audio.frame_rate != 16000:
+        audio = audio.set_frame_rate(16000)
+    window_ms = 20_000
+    overlap_ms = 400
+    if len(audio) <= window_ms:
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            chunk_path = Path(tmp.name)
+        try:
+            audio.export(chunk_path, format="wav")
+            return _extract_gigaam_text(model.transcribe(str(chunk_path)))
+        finally:
+            try:
+                os.unlink(chunk_path)
+            except OSError:
+                pass
+    parts: list[str] = []
+    start = 0
+    while start < len(audio):
+        end = min(len(audio), start + window_ms)
+        piece = audio[start:end]
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            chunk_path = Path(tmp.name)
+        try:
+            piece.export(chunk_path, format="wav")
+            text = _extract_gigaam_text(model.transcribe(str(chunk_path)))
+            if text:
+                parts.append(text)
+        finally:
+            try:
+                os.unlink(chunk_path)
+            except OSError:
+                pass
+        if end >= len(audio):
+            break
+        start = max(end - overlap_ms, start + 1)
+    return " ".join(parts).strip()
+
+
+def _gigaam_chunked_transcribe(path: Path, model) -> str:
+    try:
+        return _gigaam_chunked_transcribe_pydub(path, model)
+    except Exception:
+        logger.exception("pydub chunked STT failed path=%s; trying ffmpeg segments", path)
+        return _gigaam_ffmpeg_segment_transcribe(path, model)
 
 
 def _strip_stt_meta(text: str) -> str:
@@ -270,28 +383,27 @@ def _stt_gigaam_file(path: Path, *, model: str) -> str:
     if _GIGAAM_MODEL is None or _GIGAAM_NAME != mid:
         _GIGAAM_MODEL = gigaam.load_model(mid)
         _GIGAAM_NAME = mid
-    result = _GIGAAM_MODEL.transcribe(str(path))
-    text = _extract_gigaam_text(result)
-    if (
-        not text
-        and hasattr(_GIGAAM_MODEL, "transcribe_longform")
-        and _pyannote_available()
-    ):
-        try:
-            long_res = _GIGAAM_MODEL.transcribe_longform(str(path))
-        except ImportError:
-            return _strip_stt_meta(text)
-        if isinstance(long_res, dict):
-            segs: list[str] = []
-            for head in ("e2e", "raw"):
-                block = long_res.get(head)
-                segments = getattr(block, "segments", None) if block is not None else None
-                if segments:
-                    segs = [getattr(s, "text", "") for s in segments]
-                    break
-            text = " ".join(s for s in segs if s).strip()
-        else:
-            text = _extract_gigaam_text(long_res)
+    text = ""
+    try:
+        result = _GIGAAM_MODEL.transcribe(str(path))
+        text = _extract_gigaam_text(result)
+    except ValueError as exc:
+        msg = str(exc).lower()
+        if "too long" not in msg and "longform" not in msg:
+            raise
+        text = ""
+    if not text:
+        if (
+            hasattr(_GIGAAM_MODEL, "transcribe_longform")
+            and _pyannote_available()
+        ):
+            try:
+                long_res = _GIGAAM_MODEL.transcribe_longform(str(path))
+                text = _extract_gigaam_text(long_res)
+            except Exception:
+                text = ""
+        if not text:
+            text = _gigaam_chunked_transcribe(path, _GIGAAM_MODEL)
     return _strip_stt_meta(text)
 
 

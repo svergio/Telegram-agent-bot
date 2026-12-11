@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from telegram import Update
+from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
 from application import auth_use_case, log_use_case, mode_orchestrator, reminder_use_case, voice_use_case
@@ -139,11 +140,64 @@ from interfaces.keyboards import (
     voice_confirm_keyboard,
 )
 from interfaces.message_batcher import MessageBatcher
-from interfaces.tg_format import send_formatted_chunks
+from interfaces.tg_format import is_reply_not_found, send_formatted_chunks
 from interfaces.thinking_ui import ThinkingAnimator
 from interfaces.turn_broker import TurnBroker
 
 logger = logging.getLogger("bot")
+
+
+class _NullAnimator:
+    async def announce(self, *_a, **_k) -> None:
+        return None
+
+    async def on_step(self, *_a, **_k) -> None:
+        return None
+
+    async def start(self) -> None:
+        return None
+
+    async def stop(self, **_k) -> None:
+        return None
+
+
+async def _safe_send_message(
+    bot: Any,
+    chat_id: int,
+    text: str,
+    *,
+    reply_to_message_id: int | None = None,
+    **kwargs: Any,
+) -> Any:
+    try:
+        return await bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            reply_to_message_id=reply_to_message_id,
+            **kwargs,
+        )
+    except BadRequest as exc:
+        if reply_to_message_id is not None and is_reply_not_found(exc):
+            logger.info("reply target missing chat_id=%s; retry without reply_to", chat_id)
+            return await bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                reply_to_message_id=None,
+                **kwargs,
+            )
+        raise
+
+
+def _friendly_media_error(exc: BaseException) -> str:
+    msg = str(exc or "").strip()
+    low = msg.lower()
+    if "too long" in low or "longform" in low:
+        return "Не удалось разобрать длинное аудио. Попробуй короче или ещё раз."
+    if "не удалось разобрать речь" in low or "не удалось распознать" in low:
+        return msg[:220] if msg else "Не удалось разобрать речь. Запиши ещё раз."
+    if msg and len(msg) < 160 and not any(x in low for x in ("traceback", "runtimeerror", "valueerror")):
+        return f"Не удалось разобрать медиа: {msg}"
+    return "Не удалось разобрать медиа. Попробуй ещё раз."
 
 REMINDER_CONFIRM_SECONDS = 40
 PHOTO_PROMPT = (
@@ -828,9 +882,10 @@ async def _send_reminder_reply_with_confirm(
     reply_to_message_id: int | None = None,
 ) -> None:
     context.bot_data.setdefault("cancelled_reminders", set())
-    sent = await context.bot.send_message(
-        chat_id=chat_id,
-        text=reply_text,
+    sent = await _safe_send_message(
+        context.bot,
+        chat_id,
+        reply_text,
         reply_markup=reminder_confirm_keyboard(reminder_id),
         reply_to_message_id=reply_to_message_id,
     )
@@ -1469,9 +1524,10 @@ async def _deliver_clarify_pause(
     ud.pop("state", None)
     text = _format_clarify_message(ud["pending_clarify"])
     reply_kb = _dialog_keyboard_for(user.id, ui_mode, context) if ui_mode in (2, 4) else None
-    await context.bot.send_message(
-        chat_id=chat.id,
-        text=text,
+    await _safe_send_message(
+        context.bot,
+        chat.id,
+        text,
         reply_to_message_id=reply_to_message_id,
         reply_markup=clarify_questions_keyboard(questions),
     )
@@ -1572,9 +1628,10 @@ async def _deliver_cot_continue_pause(
             lines.append(f"• {title}")
     text = "\n".join(lines).strip()
     reply_kb = _dialog_keyboard_for(user.id, ui_mode, context) if ui_mode in (2, 4) else None
-    await context.bot.send_message(
-        chat_id=chat.id,
-        text=text,
+    await _safe_send_message(
+        context.bot,
+        chat.id,
+        text,
         reply_to_message_id=reply_to_message_id,
         reply_markup=cot_continue_keyboard(),
     )
@@ -1726,9 +1783,10 @@ async def _deliver_outcome(
                 chat_id, context, reply, rid, reply_to_message_id=reply_to_message_id
             )
         else:
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text=reply,
+            await _safe_send_message(
+                context.bot,
+                chat_id,
+                reply,
                 reply_to_message_id=reply_to_message_id,
             )
 
@@ -2008,16 +2066,31 @@ async def _run_user_task(
     batcher = _batcher(context)
     if media_prep is not None:
         if batcher.is_generating(user_id):
-            stub = (task or "").strip() or f"[{source or 'медиа'}]"
+            follow_text = ""
+            if source == "voice":
+                try:
+                    try:
+                        body = await media_prep(_NullAnimator())
+                    except TypeError:
+                        body = await media_prep()
+                    cleaned = (body or "").strip()
+                    if cleaned:
+                        follow_text = f"[Голосовое вдогонку]: {cleaned}"
+                except Exception:
+                    logger.exception("followup voice STT failed user_id=%s", user_id)
+            if not follow_text:
+                stub = (task or "").strip() or f"[{source or 'медиа'}]"
+                follow_text = f"[Медиа во время ответа] {stub}"
             batcher.prepare_incoming(
                 user_id,
                 ui_mode,
-                f"[Медиа во время ответа] {stub}",
+                follow_text,
                 drafts_dir=_drafts_dir(context),
             )
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text="Принял, учту вместе с текущим ходом…",
+            await _safe_send_message(
+                context.bot,
+                chat_id,
+                "Принял, учту вместе с текущим ходом…",
                 reply_to_message_id=reply_to_message_id,
             )
             return
@@ -2028,9 +2101,10 @@ async def _run_user_task(
             user_id, ui_mode, task, drafts_dir=_drafts_dir(context)
         )
         if not run_now:
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text="Принял, учту вместе с текущим ходом…",
+            await _safe_send_message(
+                context.bot,
+                chat_id,
+                "Принял, учту вместе с текущим ходом…",
                 reply_to_message_id=reply_to_message_id,
             )
             return
@@ -2040,11 +2114,13 @@ async def _run_user_task(
         seed_task = task_text
 
     broker = _broker(context)
+    quota_kind = _quota_kind_for_turn(ui_mode, get_chat_max(ud))
 
     async def on_queued(ahead: int) -> None:
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text=f"⏳ Запрос в очереди (перед тобой: {ahead}). Отвечу сразу по завершении текущего хода.",
+        await _safe_send_message(
+            context.bot,
+            chat_id,
+            f"Запрос в очереди (перед тобой: {ahead}). Отвечу сразу по завершении текущего хода.",
             reply_to_message_id=reply_to_message_id,
         )
 
@@ -2053,16 +2129,16 @@ async def _run_user_task(
         debug_tools = bool(prof.get("debug_tools_enabled")) or bool(ud.get("debug_tools_enabled"))
         animator = ThinkingAnimator(context.bot, chat_id, debug_tools=debug_tools)
         await animator.start()
-        quota_kind = _quota_kind_for_turn(ui_mode, get_chat_max(ud))
         if quota_kind:
             ok_q, err_q = check_quota(user_id, quota_kind)
             if not ok_q:
                 await animator.stop(delete_status=True, keep_log=False)
                 text, markup = _build_paywall_screen(user_id)
                 lead = err_q or quota_exhausted_message(quota_kind)
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    text=f"{lead}\n\n{text}",
+                await _safe_send_message(
+                    context.bot,
+                    chat_id,
+                    f"{lead}\n\n{text}",
                     reply_markup=markup,
                     parse_mode=ParseMode.HTML,
                     reply_to_message_id=reply_to_message_id,
@@ -2084,7 +2160,7 @@ async def _run_user_task(
                     body = await media_prep()
                 except Exception as exc:
                     logger.exception("media_prep failed source=%s", source)
-                    await animator.announce(f"Не удалось разобрать медиа: {str(exc)[:160]}")
+                    await animator.announce(_friendly_media_error(exc))
                     return
                 if not (body or "").strip():
                     await animator.announce("Не удалось разобрать медиа.")
@@ -2163,6 +2239,21 @@ async def _run_user_task(
             await animator.stop(delete_status=True, keep_log=False)
 
     try:
+        if quota_kind:
+            ok_q, err_q = check_quota(user_id, quota_kind)
+            if not ok_q:
+                text, markup = _build_paywall_screen(user_id)
+                lead = err_q or quota_exhausted_message(quota_kind)
+                await _safe_send_message(
+                    context.bot,
+                    chat_id,
+                    f"{lead}\n\n{text}",
+                    reply_markup=markup,
+                    parse_mode=ParseMode.HTML,
+                    reply_to_message_id=reply_to_message_id,
+                    disable_web_page_preview=True,
+                )
+                return
         await broker.run(
             chat_id,
             execute,
@@ -2540,10 +2631,13 @@ async def video_note_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 if not audio:
                     return ""
                 try:
-                    return transcribe(audio, suffix=".wav") or ""
-                except Exception:
-                    logger.exception("video_note STT failed")
-                    return ""
+                    text = transcribe(audio, suffix=".wav") or ""
+                except Exception as exc:
+                    logger.exception("video_note STT failed audio_bytes=%s", len(audio or b""))
+                    raise RuntimeError("Не удалось распознать речь из кружка") from exc
+                if not text.strip():
+                    logger.warning("video_note STT returned empty audio_bytes=%s", len(audio or b""))
+                return text
 
             def _vl() -> str:
                 if not timed_frames:

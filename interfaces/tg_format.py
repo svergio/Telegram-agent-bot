@@ -21,6 +21,18 @@ _TABLE_BLOCK_RE = re.compile(
     re.MULTILINE,
 )
 
+_REPLY_MISSING_MARKERS = (
+    "message to be replied not found",
+    "replied message not found",
+    "message to reply",
+    "reply message not found",
+)
+
+
+def is_reply_not_found(exc: BaseException) -> bool:
+    msg = (getattr(exc, "message", None) or str(exc) or "").lower()
+    return any(marker in msg for marker in _REPLY_MISSING_MARKERS)
+
 
 def _extract_pipe_tables(text: str) -> tuple[str, list[str]]:
     tables: list[str] = []
@@ -160,15 +172,49 @@ async def send_formatted_chunks(
                 reply_to_message_id=reply_id,
                 disable_web_page_preview=True,
             )
-        except BadRequest:
-            logger.debug("HTML parse failed, falling back to plain text", exc_info=True)
-            msg = await bot.send_message(
-                chat_id=chat_id,
-                text=chunk[:4000],
-                reply_markup=markup,
-                reply_to_message_id=reply_id,
-                disable_web_page_preview=True,
-            )
+        except BadRequest as exc:
+            if reply_id is not None and is_reply_not_found(exc):
+                logger.info("reply target missing; retrying HTML without reply_to")
+                try:
+                    msg = await bot.send_message(
+                        chat_id=chat_id,
+                        text=html_text,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=markup,
+                        reply_to_message_id=None,
+                        disable_web_page_preview=True,
+                    )
+                except BadRequest:
+                    logger.debug("HTML parse failed after reply drop; plain text", exc_info=True)
+                    msg = await bot.send_message(
+                        chat_id=chat_id,
+                        text=chunk[:4000],
+                        reply_markup=markup,
+                        reply_to_message_id=None,
+                        disable_web_page_preview=True,
+                    )
+            else:
+                logger.debug("HTML parse failed, falling back to plain text", exc_info=True)
+                try:
+                    msg = await bot.send_message(
+                        chat_id=chat_id,
+                        text=chunk[:4000],
+                        reply_markup=markup,
+                        reply_to_message_id=reply_id,
+                        disable_web_page_preview=True,
+                    )
+                except BadRequest as exc2:
+                    if reply_id is not None and is_reply_not_found(exc2):
+                        logger.info("reply target missing on plain fallback; sending without reply_to")
+                        msg = await bot.send_message(
+                            chat_id=chat_id,
+                            text=chunk[:4000],
+                            reply_markup=markup,
+                            reply_to_message_id=None,
+                            disable_web_page_preview=True,
+                        )
+                    else:
+                        raise
         except Exception:
             logger.exception("send_formatted_chunks failed")
             raise

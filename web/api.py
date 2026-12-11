@@ -1,3 +1,4 @@
+import logging
 import os
 import subprocess
 from collections import defaultdict
@@ -6,6 +7,9 @@ from pathlib import Path
 
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
+
+log = logging.getLogger(__name__)
+_CLIENT_ERR = "internal error — check server logs"
 
 from infrastructure import reminder_repo
 from infrastructure.admin_inspector import (
@@ -146,7 +150,8 @@ def _mainw_health() -> dict:
         from config import api_base, api_base_meta, decision_model, vision_model
         from infrastructure.local_llm import fetch_running_models, model_is_ready
     except Exception as exc:
-        return {"status": "error", "detail": str(exc)[:200]}
+        log.exception("mainw health import/probe failed: %s", exc)
+        return {"status": "error", "detail": _CLIENT_ERR}
 
     meta = api_base_meta()
     base = (meta.get("active") or api_base() or "").strip()
@@ -180,8 +185,9 @@ def get_health():
             client.models.list()
             result["groq"] = "ok"
         except Exception as e:
+            log.exception("groq health check failed: %s", e)
             result["groq"] = "error"
-            result["groq_detail"] = str(e)[:200]
+            result["groq_detail"] = _CLIENT_ERR
     else:
         result["groq"] = "skipped"
     if BOT_TOKEN:
@@ -194,8 +200,9 @@ def get_health():
             if result["telegram"] == "error":
                 result["telegram_detail"] = r.text[:200] if r.text else str(r.status_code)
         except Exception as e:
+            log.exception("telegram health check failed: %s", e)
             result["telegram"] = "error"
-            result["telegram_detail"] = str(e)[:200]
+            result["telegram_detail"] = _CLIENT_ERR
     else:
         result["telegram"] = "skipped"
 
@@ -218,8 +225,9 @@ def get_health():
         result["user_memory_rag_docs"] = rag.get("documents", 0)
         result["user_memory_rag_backend"] = rag.get("backend") or "sqlite"
     except Exception as exc:
+        log.exception("user_memory_rag health failed: %s", exc)
         result["user_memory_rag"] = "error"
-        result["user_memory_rag_detail"] = str(exc)[:200]
+        result["user_memory_rag_detail"] = _CLIENT_ERR
 
     try:
         from infrastructure.postgres_db import health as pg_health
@@ -232,10 +240,12 @@ def get_health():
             result["postgres_media_blobs"] = pg.get("media_blobs", 0)
             result["postgres_reminders"] = pg.get("reminders", 0)
         elif pg.get("detail"):
-            result["postgres_detail"] = pg["detail"]
+            log.warning("postgres health detail: %s", pg.get("detail"))
+            result["postgres_detail"] = _CLIENT_ERR
     except Exception as exc:
+        log.exception("postgres health failed: %s", exc)
         result["postgres"] = "error"
-        result["postgres_detail"] = str(exc)[:200]
+        result["postgres_detail"] = _CLIENT_ERR
 
     if REDIS_URL:
         try:
@@ -245,8 +255,9 @@ def get_health():
             client.ping()
             result["redis"] = "ok"
         except Exception as exc:
+            log.exception("redis health failed: %s", exc)
             result["redis"] = "error"
-            result["redis_detail"] = str(exc)[:200]
+            result["redis_detail"] = _CLIENT_ERR
     else:
         result["redis"] = "skipped"
 
@@ -269,8 +280,9 @@ def get_health():
             result["jev"] = "ready" if hot else "idle"
             result["jev_can_run_without_thrash"] = jev_can_run_without_thrash(allow_if_unloaded=True)
     except Exception as exc:
+        log.exception("jev health failed: %s", exc)
         result["jev"] = "error"
-        result["jev_detail"] = str(exc)[:200]
+        result["jev_detail"] = _CLIENT_ERR
     return result
 
 
@@ -281,7 +293,8 @@ def get_stack():
         from infrastructure.context_compress import headroom_enabled
         from infrastructure import user_rag
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)[:200]) from exc
+        log.exception("stack endpoint failed: %s", exc)
+        raise HTTPException(status_code=500, detail=_CLIENT_ERR) from exc
 
     return {
         "mainw": _mainw_health(),
@@ -482,7 +495,8 @@ def db_reset():
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)[:200]) from exc
+        log.exception("db reset failed: %s", exc)
+        raise HTTPException(status_code=500, detail=_CLIENT_ERR) from exc
 
 
 def resolve_bot_restart_script(raw: str | None = None) -> Path | None:
@@ -512,5 +526,6 @@ def bot_restart(request: Request):
             start_new_session=True,
         )
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e)[:200])
+        log.exception("bot restart failed: %s", e)
+        raise HTTPException(status_code=500, detail=_CLIENT_ERR) from e
     return {"status": "ok", "message": "Restart command sent"}

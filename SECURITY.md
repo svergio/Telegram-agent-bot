@@ -8,7 +8,16 @@ Please open a private GitHub Security Advisory on this repository, or contact th
 
 Never commit `.env`, bot tokens, database passwords, or production dumps. Use `.env.example` only.
 
-For protected modes prefer `REGISTRATION_CODE_HASH=sha256:<hex>` over a plaintext invite in env. Legacy `PASSWORD` / `REGISTRATION_CODE` still work for local development.
+## Invite / registration codes
+
+**Preferred (production):** set `REGISTRATION_CODE_HASH=sha256:<hex>` (SHA-256 hex of the UTF-8 invite string). The hash path is primary: when a hash is configured, plaintext env codes are ignored for matching.
+
+**Plain invite (dev only):** `REGISTRATION_CODE` / legacy `PASSWORD` are accepted only when:
+
+- `ALLOW_PLAIN_INVITE=1`, or
+- `ENV` / `APP_ENV` / `ENVIRONMENT` is one of `dev`, `development`, `local`, `test`
+
+Do not enable plain invites on a public paywall instance. Rotate the invite if it was ever stored in plaintext env on a shared host.
 
 ## Deployment notes
 
@@ -16,3 +25,5 @@ For protected modes prefer `REGISTRATION_CODE_HASH=sha256:<hex>` over a plaintex
 - Treat connected LLM and tool endpoints as data processors: prompts may leave your machine.
 - Keep Postgres/Redis and workspace directories off public disk shares.
 - Rotate `BOT_TOKEN` and API keys if they appear in logs or chat exports.
+- OpenOSINT: when `PAYWALL_ENABLED=1`, daily calls are capped by `OPENOSINT_DAILY_LIMIT` (default 20) per user; calls are audit-logged.
+- Admin HTTP API must not echo exception strings to clients; check server logs for details.
