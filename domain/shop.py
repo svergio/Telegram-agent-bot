@@ -272,8 +272,5 @@ def build_referral_qr_png(link: str) -> bytes | None:
         img.save(buf, format="PNG")
         return buf.getvalue()
     except Exception:
-        try:
-            # minimal fallback without qrcode: 1x1 png placeholder is useless; skip
-            return None
-        except Exception:
-            return None
+        # qrcode optional; skip image when unavailable
+        return None

@@ -23,16 +23,25 @@ try:
     from langchain_core.tools import tool
 except ImportError:
 
-    def tool(func):  # type: ignore[misc]
-        func.name = func.__name__
-        func.description = (func.__doc__ or "").strip()
+    def tool(name_or_func=None, **_kwargs):  # type: ignore[misc]
+        def _wrap(func):
+            func.name = (
+                name_or_func
+                if isinstance(name_or_func, str) and name_or_func
+                else func.__name__
+            )
+            func.description = (func.__doc__ or "").strip()
 
-        def invoke(args: dict | None = None, config=None):
-            args = args or {}
-            return func(**args)
+            def invoke(args: dict | None = None, config=None):
+                args = args or {}
+                return func(**args)
 
-        func.invoke = invoke
-        return func
+            func.invoke = invoke
+            return func
+
+        if callable(name_or_func):
+            return _wrap(name_or_func)
+        return _wrap
 
 log = logging.getLogger(__name__)
 
@@ -73,6 +82,10 @@ _BASH_TIMEOUT_MAX_NORMAL = 60
 _BASH_TIMEOUT_MAX_CHAT_MAX = 120
 
 
+def _workspace_uid(user_id: str | int) -> str:
+    return re.sub(r"[^0-9A-Za-z_-]", "_", str(user_id).strip()) or "anon"
+
+
 def workspace_root(user_id: str | int, *, data_dir: Path | None = None) -> Path:
     try:
         from config import workspace_dir as cfg_workspace_dir
@@ -89,12 +102,17 @@ def workspace_root(user_id: str | int, *, data_dir: Path | None = None) -> Path:
             env("TELEGRAM_BOT_WORKSPACE_DIR")
             or str((data_dir or PROJECT_ROOT / "data") / "tmp" / "workspace")
         )
+    base_res = base.resolve()
     uid = _workspace_uid(user_id)
-    return (base / uid).resolve()
-
-
-def _workspace_uid(user_id: str | int) -> str:
-    return re.sub(r"[^0-9A-Za-z_-]", "_", str(user_id).strip()) or "anon"
+    # uid is charset-sanitized; reject any residual traversal before filesystem use
+    if not uid or uid in (".", "..") or "/" in uid or "\\" in uid:
+        uid = "anon"
+    root = (base_res / uid).resolve()
+    try:
+        root.relative_to(base_res)
+    except ValueError as exc:
+        raise ValueError("workspace path escapes base") from exc
+    return root
 
 
 def _sandbox_container_name() -> str:
