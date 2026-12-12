@@ -116,7 +116,7 @@ def openai_client_kwargs(
     **extra: Any,
 ) -> dict[str, Any]:
     base = (base_url or api_base()).strip()
-    key = (api_key_override or api_key() or "mainw").strip()
+    key = (api_key_override or api_key() or "").strip()
     kw: dict[str, Any] = {
         "api_key": key,
         "base_url": base,

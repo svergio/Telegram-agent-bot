@@ -19,8 +19,7 @@ def test_openosint_tools_only_in_max():
     assert "openosint_list_tools" in mx
 
 
-def test_openosint_daily_limit_when_paywall(monkeypatch, tmp_path: Path):
-    monkeypatch.setenv("PAYWALL_ENABLED", "1")
+def test_openosint_daily_limit_when_paywall(monkeypatch, tmp_path: Path, enable_paywall_edition):
     monkeypatch.setenv("OPENOSINT_DAILY_LIMIT", "2")
     monkeypatch.setattr(oo, "_usage_path", lambda: tmp_path / "openosint_daily.json")
 

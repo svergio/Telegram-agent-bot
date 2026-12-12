@@ -17,8 +17,7 @@ def mock_user_rag_embed(monkeypatch):
 
 
 @pytest.fixture
-def paywall_env(monkeypatch):
-    monkeypatch.setenv("PAYWALL_ENABLED", "1")
+def paywall_env(monkeypatch, enable_paywall_edition):
     monkeypatch.setenv("PAYWALL_LIMIT_SMART", "5")
     monkeypatch.setenv("PAYWALL_LIMIT_MAX", "3")
     monkeypatch.setenv("PAYWALL_LIMIT_IMAGES", "5")

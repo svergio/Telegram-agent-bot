@@ -102,19 +102,26 @@ def test_workspace_bash_local(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_sandbox_require_defaults_on_paywall(monkeypatch: pytest.MonkeyPatch) -> None:
+    from domain.access import reset_access_policy
+
     monkeypatch.delenv("CODE_SANDBOX_REQUIRE", raising=False)
     monkeypatch.setenv("PAYWALL_ENABLED", "1")
-    monkeypatch.delenv("BOT_EDITION", raising=False)
+    monkeypatch.setenv("BOT_EDITION", "paywall")
+    reset_access_policy()
     assert ws._sandbox_require() is True
     monkeypatch.setenv("PAYWALL_ENABLED", "0")
     monkeypatch.setenv("BOT_EDITION", "paywall")
+    reset_access_policy()
     assert ws._sandbox_require() is True
     monkeypatch.setenv("BOT_EDITION", "personal")
+    reset_access_policy()
     assert ws._sandbox_require() is False
     monkeypatch.setenv("CODE_SANDBOX_REQUIRE", "1")
     assert ws._sandbox_require() is True
     monkeypatch.setenv("CODE_SANDBOX_REQUIRE", "0")
     monkeypatch.setenv("PAYWALL_ENABLED", "1")
+    monkeypatch.setenv("BOT_EDITION", "personal")
+    reset_access_policy()
     assert ws._sandbox_require() is False
 
 

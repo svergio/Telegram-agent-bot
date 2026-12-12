@@ -236,7 +236,7 @@ def api_base_primary() -> str:
         env_first(
             "OMLX_BASE_URL",
             "LLM_BASE_URL",
-            default="https://uncrushed-hardcopy-habitable.ngrok-free.dev/v1",
+            default="http://127.0.0.1:9292/v1",
         )
     )
 
@@ -246,7 +246,7 @@ def api_base_fallback() -> str:
         env_first(
             "OMLX_BASE_URL_FALLBACK",
             "LLM_BASE_URL_FALLBACK",
-            default="http://10.172.184.24:9292/v1",
+            default="",
         )
     )
 
@@ -353,7 +353,7 @@ def api_base() -> str:
 
 
 def api_key() -> str:
-    return env_first("OMLX_API_KEY", "LLM_API_KEY", default="mainw")
+    return env_first("OMLX_API_KEY", "LLM_API_KEY", default="")
 
 
 def provider_timeout_sec() -> int:
@@ -463,7 +463,7 @@ def audio_api_base() -> str:
 
 
 def audio_api_key() -> str:
-    return env_first("LOCAL_AUDIO_API_KEY", "LOCAL_VLM_API_KEY", default=api_key() or "mainw")
+    return env_first("LOCAL_AUDIO_API_KEY", "LOCAL_VLM_API_KEY", default=api_key() or "")
 
 
 def vision_api_base() -> str:
@@ -472,7 +472,7 @@ def vision_api_base() -> str:
 
 
 def vision_api_key() -> str:
-    return env_first("LOCAL_VLM_API_KEY", "OMLX_VISION_API_KEY", default=api_key() or "mainw")
+    return env_first("LOCAL_VLM_API_KEY", "OMLX_VISION_API_KEY", default=api_key() or "")
 
 
 def searxng_images_url() -> str:

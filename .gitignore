@@ -18,3 +18,4 @@ reminders/
 !web/**/*.png
 !docs/images/**/*.png
 .DS_Store
+.env.personal
