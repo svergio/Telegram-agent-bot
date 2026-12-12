@@ -3,12 +3,44 @@
 {% block content %}
 <div class="panel">
     <div class="panel-header">
-        <h2>Partners &amp; quotas</h2>
+        <h2>Partners, shop &amp; quotas</h2>
         <div class="panel-toolbar">
             <button id="refresh-btn" type="button">Refresh</button>
-            <span class="muted">Free / VIP×5 / MAX×20 · воронка · балансы</span>
+            <span class="muted">покупки · рефералы · квоты</span>
         </div>
     </div>
+    <div class="panel-body">
+        <div id="shop-kpis" class="muted">Loading…</div>
+    </div>
+</div>
+
+<div class="grid-2">
+    <div class="panel">
+        <div class="panel-header"><h2>Sales by SKU</h2><span id="sku-meta" class="muted"></span></div>
+        <div class="panel-body" style="overflow-x:auto;" id="sku-panel">Loading…</div>
+    </div>
+    <div class="panel">
+        <div class="panel-header"><h2>Who bought what</h2><span id="buyers-meta" class="muted"></span></div>
+        <div class="panel-body" style="overflow-x:auto; max-height:360px;" id="buyers-panel">Loading…</div>
+    </div>
+</div>
+
+<div class="panel">
+    <div class="panel-header">
+        <h2>Shop &amp; partner ledger</h2>
+        <div class="panel-toolbar">
+            <select id="ledger-filter">
+                <option value="all">All</option>
+                <option value="purchases">Purchases</option>
+                <option value="topups">Top-ups</option>
+                <option value="gifts">Gifts</option>
+                <option value="accruals">Partner accruals</option>
+                <option value="payouts">Payouts</option>
+            </select>
+            <span id="ledger-meta" class="muted"></span>
+        </div>
+    </div>
+    <div class="panel-body" style="overflow-x:auto; max-height:360px;" id="ledger-panel">Loading…</div>
 </div>
 
 <div class="grid-2">
@@ -23,8 +55,14 @@
 </div>
 
 <div class="panel">
-    <div class="panel-header"><h2>Referral graph</h2><span id="edges-meta" class="muted"></span></div>
-    <div class="panel-body" id="edges-panel" style="overflow-x:auto;">Loading…</div>
+    <div class="panel-header">
+        <h2>Referral graph</h2>
+        <div class="panel-toolbar">
+            <span id="edges-meta" class="muted"></span>
+            <button id="edges-fit-btn" type="button" title="Fit view">Fit</button>
+        </div>
+    </div>
+    <div class="panel-body" id="edges-panel" style="overflow:auto; min-height:280px;">Loading…</div>
 </div>
 
 <div class="panel">
@@ -73,19 +111,269 @@
         }).join('');
     }
 
+    function nodeLabel(n) {
+        if (!n) return '?';
+        if (n.username) return '@' + n.username;
+        var id = String(n.user_id != null ? n.user_id : '');
+        return id.length > 8 ? '…' + id.slice(-6) : id;
+    }
+
+    function buildReferralForest(nodes, edges) {
+        var byId = {};
+        (nodes || []).forEach(function(n) {
+            byId[String(n.user_id)] = n;
+        });
+        var children = {};
+        var hasParent = {};
+        (edges || []).forEach(function(e) {
+            var f = String(e.from);
+            var t = String(e.to);
+            if (!children[f]) children[f] = [];
+            children[f].push(t);
+            hasParent[t] = f;
+            if (!byId[f]) byId[f] = { user_id: e.from, username: '', referral_count: 0 };
+            if (!byId[t]) byId[t] = { user_id: e.to, username: '', referral_count: 0 };
+        });
+        Object.keys(children).forEach(function(k) {
+            children[k].sort(function(a, b) {
+                var ca = (children[a] || []).length;
+                var cb = (children[b] || []).length;
+                if (cb !== ca) return cb - ca;
+                return a.localeCompare(b);
+            });
+        });
+        var roots = Object.keys(byId).filter(function(id) {
+            return !hasParent[id] && (children[id] || []).length;
+        });
+        roots.sort(function(a, b) {
+            var ca = (children[a] || []).length;
+            var cb = (children[b] || []).length;
+            if (cb !== ca) return cb - ca;
+            return a.localeCompare(b);
+        });
+        return { byId: byId, children: children, roots: roots };
+    }
+
+    function layoutForest(forest) {
+        var NODE_W = 132;
+        var NODE_H = 44;
+        var GAP_X = 28;
+        var GAP_Y = 64;
+        var PAD = 24;
+        var positions = {};
+        var cursorX = PAD;
+
+        function subtreeWidth(id, seen) {
+            seen = seen || {};
+            if (seen[id]) return NODE_W;
+            seen[id] = true;
+            var kids = forest.children[id] || [];
+            if (!kids.length) return NODE_W;
+            var w = 0;
+            kids.forEach(function(c, i) {
+                w += subtreeWidth(c, seen);
+                if (i) w += GAP_X;
+            });
+            return Math.max(NODE_W, w);
+        }
+
+        function place(id, depth, left, seen) {
+            seen = seen || {};
+            if (seen[id]) return left + NODE_W;
+            seen[id] = true;
+            var kids = forest.children[id] || [];
+            var width = subtreeWidth(id);
+            var x;
+            if (!kids.length) {
+                x = left + width / 2;
+            } else {
+                var childLeft = left;
+                var xs = [];
+                kids.forEach(function(c) {
+                    var cw = subtreeWidth(c);
+                    place(c, depth + 1, childLeft, seen);
+                    xs.push(positions[c].x);
+                    childLeft += cw + GAP_X;
+                });
+                x = (xs[0] + xs[xs.length - 1]) / 2;
+            }
+            positions[id] = {
+                x: x,
+                y: PAD + depth * (NODE_H + GAP_Y),
+                w: NODE_W,
+                h: NODE_H,
+                depth: depth
+            };
+            return left + width;
+        }
+
+        forest.roots.forEach(function(r) {
+            var w = subtreeWidth(r);
+            place(r, 0, cursorX);
+            cursorX += w + GAP_X * 2;
+        });
+
+        var maxX = PAD;
+        var maxY = PAD + NODE_H;
+        Object.keys(positions).forEach(function(id) {
+            var p = positions[id];
+            maxX = Math.max(maxX, p.x + p.w / 2);
+            maxY = Math.max(maxY, p.y + p.h);
+        });
+        return {
+            positions: positions,
+            width: Math.max(420, maxX + PAD),
+            height: Math.max(220, maxY + PAD),
+            nodeW: NODE_W,
+            nodeH: NODE_H
+        };
+    }
+
+    function renderReferralSvg(forest, layout) {
+        var ns = 'http://www.w3.org/2000/svg';
+        var svg = document.createElementNS(ns, 'svg');
+        svg.setAttribute('viewBox', '0 0 ' + layout.width + ' ' + layout.height);
+        svg.setAttribute('width', String(layout.width));
+        svg.setAttribute('height', String(layout.height));
+        svg.setAttribute('role', 'img');
+        svg.setAttribute('aria-label', 'Referral invite graph');
+        svg.style.display = 'block';
+        svg.style.maxWidth = '100%';
+        svg.style.height = 'auto';
+
+        var defs = document.createElementNS(ns, 'defs');
+        defs.innerHTML =
+            '<marker id="ref-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">' +
+            '<path d="M 0 0 L 10 5 L 0 10 z" fill="#1F6A9A"></path></marker>';
+        svg.appendChild(defs);
+
+        var edgeLayer = document.createElementNS(ns, 'g');
+        Object.keys(forest.children).forEach(function(from) {
+            var fp = layout.positions[from];
+            if (!fp) return;
+            (forest.children[from] || []).forEach(function(to) {
+                var tp = layout.positions[to];
+                if (!tp) return;
+                var x1 = fp.x;
+                var y1 = fp.y + fp.h / 2;
+                var x2 = tp.x;
+                var y2 = tp.y - tp.h / 2;
+                var midY = (y1 + y2) / 2;
+                var path = document.createElementNS(ns, 'path');
+                path.setAttribute('d', 'M ' + x1 + ' ' + y1 + ' C ' + x1 + ' ' + midY + ', ' + x2 + ' ' + midY + ', ' + x2 + ' ' + y2);
+                path.setAttribute('fill', 'none');
+                path.setAttribute('stroke', '#1F6A9A');
+                path.setAttribute('stroke-width', '1.6');
+                path.setAttribute('stroke-opacity', '0.75');
+                path.setAttribute('marker-end', 'url(#ref-arrow)');
+                edgeLayer.appendChild(path);
+            });
+        });
+        svg.appendChild(edgeLayer);
+
+        Object.keys(layout.positions).forEach(function(id) {
+            var p = layout.positions[id];
+            var n = forest.byId[id] || { user_id: id };
+            var g = document.createElementNS(ns, 'g');
+            g.setAttribute('transform', 'translate(' + (p.x - p.w / 2) + ',' + (p.y - p.h / 2) + ')');
+
+            var rect = document.createElementNS(ns, 'rect');
+            rect.setAttribute('width', String(p.w));
+            rect.setAttribute('height', String(p.h));
+            rect.setAttribute('rx', '4');
+            rect.setAttribute('ry', '4');
+            var refs = Number(n.referral_count) || (forest.children[id] || []).length || 0;
+            var isRoot = (forest.roots || []).indexOf(id) >= 0;
+            rect.setAttribute('fill', isRoot ? '#E2EEF6' : '#F6F8FB');
+            rect.setAttribute('stroke', isRoot ? '#1F6A9A' : '#C5CED8');
+            rect.setAttribute('stroke-width', isRoot ? '1.8' : '1');
+            g.appendChild(rect);
+
+            var title = document.createElementNS(ns, 'title');
+            title.textContent =
+                (n.username ? '@' + n.username + ' · ' : '') +
+                String(n.user_id) +
+                (n.referred_by != null ? ' ← ' + n.referred_by : '') +
+                (refs ? ' · ' + refs + ' invite(s)' : '');
+            g.appendChild(title);
+
+            var label = document.createElementNS(ns, 'text');
+            label.setAttribute('x', String(p.w / 2));
+            label.setAttribute('y', '18');
+            label.setAttribute('text-anchor', 'middle');
+            label.setAttribute('font-family', 'IBM Plex Sans, Segoe UI, sans-serif');
+            label.setAttribute('font-size', '12');
+            label.setAttribute('font-weight', '600');
+            label.setAttribute('fill', '#15202B');
+            label.textContent = nodeLabel(n);
+            g.appendChild(label);
+
+            var sub = document.createElementNS(ns, 'text');
+            sub.setAttribute('x', String(p.w / 2));
+            sub.setAttribute('y', '34');
+            sub.setAttribute('text-anchor', 'middle');
+            sub.setAttribute('font-family', 'IBM Plex Mono, ui-monospace, monospace');
+            sub.setAttribute('font-size', '10');
+            sub.setAttribute('fill', '#5A6A7A');
+            var subBits = [];
+            if (n.tariff) subBits.push(n.tariff);
+            if (refs) subBits.push(refs + ' →');
+            sub.textContent = subBits.length ? subBits.join(' · ') : String(n.user_id).slice(-8);
+            g.appendChild(sub);
+
+            svg.appendChild(g);
+        });
+        return svg;
+    }
+
     function renderEdges(p) {
         var el = document.getElementById('edges-panel');
         var edges = (p && p.edges) || [];
+        var nodes = (p && p.nodes) || [];
         document.getElementById('edges-meta').textContent = edges.length + ' links';
         if (!edges.length) {
             el.innerHTML = '<span class="muted">No referred_by edges</span>';
             return;
         }
-        el.innerHTML = '<table class="data"><thead><tr><th>referrer</th><th></th><th>invitee</th></tr></thead><tbody>' +
+        var byId = {};
+        nodes.forEach(function(n) { byId[String(n.user_id)] = n; });
+        var forest = buildReferralForest(nodes, edges);
+        var layout = layoutForest(forest);
+        var wrap = document.createElement('div');
+        wrap.className = 'referral-graph-wrap';
+        wrap.style.minHeight = '240px';
+        wrap.style.overflow = 'auto';
+        wrap.style.border = '1px solid var(--border)';
+        wrap.style.borderRadius = '3px';
+        wrap.style.background = 'var(--surface)';
+        wrap.style.padding = '0.35rem';
+        wrap.appendChild(renderReferralSvg(forest, layout));
+
+        var table = document.createElement('table');
+        table.className = 'data';
+        table.style.marginTop = '0.75rem';
+        table.innerHTML = '<thead><tr><th>referrer</th><th></th><th>invitee</th></tr></thead><tbody>' +
             edges.map(function(e) {
-                return '<tr><td class="mono">' + escapeHtml(e.from) + '</td><td>→</td><td class="mono">' +
-                    escapeHtml(e.to) + '</td></tr>';
-            }).join('') + '</tbody></table>';
+                var fromN = byId[String(e.from)] || { user_id: e.from };
+                var toN = byId[String(e.to)] || { user_id: e.to };
+                return '<tr><td class="mono">' + escapeHtml(fromN.user_id) +
+                    (fromN.username ? ' <span class="muted">@' + escapeHtml(fromN.username) + '</span>' : '') +
+                    '</td><td>→</td><td class="mono">' + escapeHtml(toN.user_id) +
+                    (toN.username ? ' <span class="muted">@' + escapeHtml(toN.username) + '</span>' : '') +
+                    '</td></tr>';
+            }).join('') + '</tbody>';
+
+        el.innerHTML = '';
+        el.appendChild(wrap);
+        el.appendChild(table);
+
+        var fitBtn = document.getElementById('edges-fit-btn');
+        if (fitBtn) {
+            fitBtn.onclick = function() {
+                wrap.scrollLeft = 0;
+                wrap.scrollTop = 0;
+            };
+        }
     }
 
     function renderNodes(p) {
@@ -141,10 +429,106 @@
         el.innerHTML = html;
     }
 
+    var lastShop = null;
+
+    function renderShopKpis(shop, partners) {
+        var t = (shop && shop.totals) || {};
+        var funnel = (partners && partners.funnel) || {};
+        document.getElementById('shop-kpis').innerHTML =
+            '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:0.5rem;">' +
+            '<div><div class="muted">Spent</div><div class="mono" style="font-weight:600;">' + escapeHtml(t.spent_rub || 0) + ' ₽</div></div>' +
+            '<div><div class="muted">Top-ups</div><div class="mono" style="font-weight:600;">' + escapeHtml(t.topup_rub || 0) + ' ₽</div></div>' +
+            '<div><div class="muted">Purchases</div><div class="mono" style="font-weight:600;">' + escapeHtml(t.purchases_count || 0) + ' / ' + escapeHtml(t.buyers_count || 0) + ' buyers</div></div>' +
+            '<div><div class="muted">MAX / VIP</div><div><span class="badge badge-ok">MAX ' + escapeHtml(t.active_max || 0) + '</span> <span class="badge badge-ok">VIP ' + escapeHtml(t.active_vip || 0) + '</span></div></div>' +
+            '<div><div class="muted">Partner pending</div><div class="mono" style="font-weight:600;">' + escapeHtml(t.pending_payouts_rub || 0) + ' ₽</div></div>' +
+            '<div><div class="muted">Funnel</div><div class="muted">inv ' + escapeHtml(funnel.invited || 0) + ' · trial ' + escapeHtml(funnel.trial || 0) + ' · paid ' + escapeHtml(funnel.paid || 0) + '</div></div>' +
+            '</div>';
+    }
+
+    function renderSku(shop) {
+        var el = document.getElementById('sku-panel');
+        var rows = (shop && shop.by_sku) || [];
+        document.getElementById('sku-meta').textContent = rows.length + ' SKUs';
+        if (!rows.length) { el.innerHTML = '<span class="muted">No sales yet</span>'; return; }
+        el.innerHTML = '<table class="data"><thead><tr><th>SKU</th><th>kind</th><th>count</th><th>revenue</th><th>buyers</th></tr></thead><tbody>' +
+            rows.map(function(r) {
+                return '<tr><td class="mono">' + escapeHtml(r.title || r.sku) +
+                    '<div class="muted">' + escapeHtml(r.sku) + '</div></td>' +
+                    '<td><span class="badge badge-idle">' + escapeHtml(r.kind) + '</span></td>' +
+                    '<td>' + escapeHtml(r.count) + '</td>' +
+                    '<td class="mono">' + escapeHtml(r.revenue_rub || 0) + ' ₽</td>' +
+                    '<td>' + escapeHtml(r.buyers || 0) + '</td></tr>';
+            }).join('') + '</tbody></table>';
+    }
+
+    function renderBuyers(shop) {
+        var el = document.getElementById('buyers-panel');
+        var rows = (shop && shop.user_purchases) || [];
+        document.getElementById('buyers-meta').textContent = rows.length + ' users';
+        if (!rows.length) { el.innerHTML = '<span class="muted">No buyers yet</span>'; return; }
+        el.innerHTML = '<table class="data"><thead><tr><th>user</th><th>tariff</th><th>balance</th><th>spent</th><th>packs</th><th>last</th></tr></thead><tbody>' +
+            rows.map(function(u) {
+                var packs = u.purchased_packs || {};
+                var packNote = ['smart','max','images'].map(function(k) {
+                    var key = k === 'smart' ? 'smart_chat' : (k === 'max' ? 'max_chat' : 'images');
+                    var v = packs[key] || 0;
+                    return v ? ('+' + v + ' ' + k) : '';
+                }).filter(Boolean).join(' · ') || '—';
+                return '<tr><td class="mono">' + escapeHtml(u.user_id) +
+                    (u.username ? ' <span class="muted">@' + escapeHtml(u.username) + '</span>' : '') + '</td>' +
+                    '<td><span class="badge ' + (u.tariff === 'Free' ? 'badge-idle' : 'badge-ok') + '">' + escapeHtml(u.tariff) + '</span>' +
+                    (u.max_until ? ' <span class="muted">max ' + escapeHtml(String(u.max_until).slice(0,10)) + '</span>' : '') +
+                    (u.vip_until ? ' <span class="muted">vip ' + escapeHtml(String(u.vip_until).slice(0,10)) + '</span>' : '') + '</td>' +
+                    '<td class="mono">' + escapeHtml(u.balance_rub || 0) + '</td>' +
+                    '<td class="mono">' + escapeHtml(u.spent_rub || 0) + ' ₽</td>' +
+                    '<td class="muted">' + escapeHtml(packNote) + '</td>' +
+                    '<td class="mono muted">' + escapeHtml(u.last_sku || '') + '</td></tr>';
+            }).join('') + '</tbody></table>';
+    }
+
+    function renderLedger(shop) {
+        var el = document.getElementById('ledger-panel');
+        var filter = document.getElementById('ledger-filter').value;
+        var rows = [];
+        ((shop && shop.recent_ledger) || []).forEach(function(r) {
+            var kind = r.kind || '';
+            var type = 'purchases';
+            if (kind === 'topup' || Number(r.amount) > 0) type = 'topups';
+            if (kind === 'gift') type = 'gifts';
+            rows.push({ type: type, ts: r.ts, user_id: r.user_id, username: r.username, label: r.title || r.sku, amount: r.amount, extra: r.note || '', balance: r.balance_after });
+        });
+        ((shop && shop.accruals) || []).forEach(function(r) {
+            rows.push({ type: 'accruals', ts: r.ts, user_id: r.referrer_id, username: r.username, label: 'accrual from ' + r.from_user, amount: r.bonus, extra: 'rate ' + (r.rate || '') + '%', balance: null });
+        });
+        ((shop && shop.payouts) || []).forEach(function(r) {
+            rows.push({ type: 'payouts', ts: r.ts, user_id: r.user_id, username: r.username, label: r.method || 'payout', amount: -Math.abs(Number(r.amount) || 0), extra: r.status + ' ' + (r.details || ''), balance: null });
+        });
+        ((shop && shop.gifts) || []).forEach(function(r) {
+            rows.push({ type: 'gifts', ts: r.created_at, user_id: r.issuer, username: '', label: r.code + ' · ' + r.sku, amount: 0, extra: r.redeemed_by ? ('redeemed by ' + r.redeemed_by) : 'issued', balance: null });
+        });
+        rows = rows.filter(function(r) { return filter === 'all' || r.type === filter; });
+        rows.sort(function(a, b) { return String(b.ts || '').localeCompare(String(a.ts || '')); });
+        document.getElementById('ledger-meta').textContent = rows.length + ' rows';
+        if (!rows.length) { el.innerHTML = '<span class="muted">Empty ledger</span>'; return; }
+        el.innerHTML = '<table class="data"><thead><tr><th>ts</th><th>user</th><th>op</th><th>amount</th><th>note</th></tr></thead><tbody>' +
+            rows.slice(0, 120).map(function(r) {
+                return '<tr><td class="mono muted">' + escapeHtml(r.ts || '') + '</td>' +
+                    '<td class="mono">' + escapeHtml(r.user_id) + (r.username ? ' <span class="muted">@' + escapeHtml(r.username) + '</span>' : '') + '</td>' +
+                    '<td>' + escapeHtml(r.label) + '</td>' +
+                    '<td class="mono">' + escapeHtml(r.amount) + (r.balance != null ? ' <span class="muted">→ ' + escapeHtml(r.balance) + '</span>' : '') + '</td>' +
+                    '<td class="muted">' + escapeHtml(r.extra) + '</td></tr>';
+            }).join('') + '</tbody></table>';
+    }
+
     function fetchAnalytics() {
         adminFetch('/api/analytics?limit=200')
             .then(function(r) { return r.json(); })
             .then(function(d) {
+                lastShop = d.shop || {};
+                renderShopKpis(d.shop, d.partners);
+                renderSku(d.shop);
+                renderBuyers(d.shop);
+                renderLedger(d.shop);
                 renderPartners(d.partners);
                 renderEdges(d.partners);
                 renderNodes(d.partners);
@@ -156,6 +540,7 @@
     }
 
     document.getElementById('refresh-btn').onclick = fetchAnalytics;
+    document.getElementById('ledger-filter').onchange = function() { if (lastShop) renderLedger(lastShop); };
     fetchAnalytics();
     setInterval(fetchAnalytics, POLL_MS);
 })();

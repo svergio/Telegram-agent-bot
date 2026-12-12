@@ -146,6 +146,9 @@ def test_analytics_shape_smoke(tmp_path: Path, monkeypatch):
         assert "tools" in payload
         assert "skills" in payload
         assert "resources" in payload
+        assert "shop" in payload
+        assert "user_usage" in payload
+        assert "agents" in payload
         assert payload["quotas"]["vip"] >= 1
         assert payload["quotas"]["sums"]["images"] >= 3
         assert any(r["user_id"] == 7 for r in payload["partners"]["top_referrers"])
@@ -154,6 +157,9 @@ def test_analytics_shape_smoke(tmp_path: Path, monkeypatch):
         tool_names = {t["name"] for t in payload["tools"]["top"]}
         assert "load_skill" in tool_names or "generate_image_qwen" in tool_names
         assert "disk" in payload["resources"]
+        assert isinstance(payload["shop"].get("totals"), dict)
+        assert isinstance(payload["user_usage"], list)
+        assert isinstance(payload["agents"], list)
     finally:
         user_profile.reset_profile_store(None)
 
@@ -186,7 +192,7 @@ def test_partners_and_usage_pages_render(monkeypatch):
     assert r1.status_code == 200
     assert r2.status_code == 200
     assert "Top referrers" in r1.text
-    assert "Tools &amp; skills usage" in r2.text or "Tools & skills usage" in r2.text
+    assert "Who uses what" in r2.text or "Per-user usage matrix" in r2.text
 
 
 def test_analytics_api_route_smoke(monkeypatch):
@@ -208,6 +214,9 @@ def test_analytics_api_route_smoke(monkeypatch):
                 "averages": {},
                 "per_user_images": [],
             },
+            "shop": {"totals": {}, "by_sku": [], "recent_ledger": [], "user_purchases": [], "gifts": [], "payouts": [], "accruals": []},
+            "user_usage": [],
+            "agents": [],
             "tools": {"top": [], "turns_scanned": 0},
             "skills": {
                 "load_skill_turns": 0,
@@ -221,4 +230,4 @@ def test_analytics_api_route_smoke(monkeypatch):
     r = client.get("/api/analytics", headers={"X-Admin-Token": "test-admin"})
     assert r.status_code == 200
     data = r.json()
-    assert set(data) >= {"partners", "quotas", "tools", "skills", "resources"}
+    assert set(data) >= {"partners", "quotas", "tools", "skills", "resources", "shop", "user_usage", "agents"}

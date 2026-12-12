@@ -56,7 +56,7 @@
     }
     function tariffBadge(u) {
         var t = (u && u.tariff) || (u && u.is_vip ? 'VIP' : 'Free');
-        var cls = t === 'VIP' ? 'badge-ok' : 'badge-idle';
+        var cls = (t === 'VIP' || t === 'MAX') ? 'badge-ok' : 'badge-idle';
         var refs = u && u.referral_count != null ? u.referral_count : 0;
         return '<span class="badge ' + cls + '">' + escapeHtml(t) + '</span>' +
             ' <span class="muted">refs ' + escapeHtml(refs) + '</span>';
@@ -134,6 +134,11 @@
         var html = '';
         list.forEach(function(u) {
             html += '<div class="user-card">';
+            var shop = u.shop_summary || {};
+            var qw = (u.quota_windows && u.quota_windows.kinds) || {};
+            var smart = qw.smart_chat || {};
+            var imgs = qw.images || {};
+            var packs = (u.quota_windows && u.quota_windows.purchased_packs) || {};
             html += '<div class="user-card-head">' +
                 statusBadge(u.status, u.queue_pos) +
                 '<span class="mono">' + escapeHtml(u.user_id) + '</span>' +
@@ -142,6 +147,10 @@
                 tariffBadge(u) +
                 '<span class="badge ' + (u.obsidian_authorized ? 'badge-ok' : 'badge-idle') + '">Obsidian ' +
                 (u.obsidian_authorized ? 'YES' : 'NO') + '</span>' +
+                '<span class="muted">bal <span class="mono">' + escapeHtml(u.balance_rub != null ? u.balance_rub : 0) + ' ₽</span></span>' +
+                '<span class="muted">spent <span class="mono">' + escapeHtml(shop.spent_rub || 0) + ' ₽</span></span>' +
+                (u.max_until ? '<span class="muted">max ' + escapeHtml(String(u.max_until).slice(0, 10)) + '</span>' : '') +
+                (u.vip_until ? '<span class="muted">vip ' + escapeHtml(String(u.vip_until).slice(0, 10)) + '</span>' : '') +
                 '<span class="muted">chat <span class="mono">' + escapeHtml(u.chat_id != null ? u.chat_id : '—') + '</span></span>' +
                 '<span class="muted">RAG ' + escapeHtml(u.rag_docs) + '/' + escapeHtml(u.rag_chunks) + '</span>' +
                 '<span class="muted">rem ' + escapeHtml(u.reminders_active) + '/' + escapeHtml(u.reminders_total) + '</span>' +
@@ -149,6 +158,18 @@
                 '<span class="muted">' + escapeHtml(u.last_action || '') + '</span>' +
                 '<span class="muted mono" style="margin-left:auto;">' + escapeHtml(u.last_seen_at || '') + '</span>' +
                 '</div>';
+            if (smart.day_limit != null || imgs.day_limit != null || packs.smart_chat || packs.images) {
+                var spct = smart.day_limit ? Math.min(100, Math.round(100 * Number(smart.day_used || 0) / Number(smart.day_limit))) : 0;
+                var ipct = imgs.day_limit ? Math.min(100, Math.round(100 * Number(imgs.day_used || 0) / Number(imgs.day_limit))) : 0;
+                html += '<div style="display:flex;gap:1rem;flex-wrap:wrap;margin:0.35rem 0 0.55rem;padding:0 0.15rem;">' +
+                    '<div style="min-width:140px;"><div class="muted">smart day ' + escapeHtml(smart.day_used || 0) + '/' + escapeHtml(smart.day_limit == null ? '∞' : smart.day_limit) +
+                    '</div><div class="' + progressCls(spct) + '"><span style="width:' + spct + '%"></span></div></div>' +
+                    '<div style="min-width:140px;"><div class="muted">images day ' + escapeHtml(imgs.day_used || 0) + '/' + escapeHtml(imgs.day_limit == null ? '∞' : imgs.day_limit) +
+                    '</div><div class="' + progressCls(ipct) + '"><span style="width:' + ipct + '%"></span></div></div>' +
+                    '<div class="muted mono">packs +s' + escapeHtml(packs.smart_chat || 0) +
+                    ' +m' + escapeHtml(packs.max_chat || 0) +
+                    ' +i' + escapeHtml(packs.images || 0) + '</div></div>';
+            }
             html += '<table class="data ctx-row"><thead><tr>' +
                 '<th>context</th><th>fill</th><th>turns</th><th>msgs</th><th>compressed</th><th>updated</th><th>model</th><th>tools</th><th></th>' +
                 '</tr></thead><tbody>';

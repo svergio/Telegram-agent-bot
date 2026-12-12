@@ -190,8 +190,9 @@ def autosave_document_body(
     data_dir: Path | None = None,
     append: bool = False,
     ensure_builder: bool = True,
+    context_id: str = "",
 ) -> dict[str, Any]:
-    """Write essay body to scripts/content.md (harness-side, no LLM JSON)."""
+    """Write essay/draft body to scripts/content.md (harness-side, no LLM JSON)."""
     from infrastructure.tools_workspace import ensure_workspace
 
     text = (body or "").strip()
@@ -229,14 +230,56 @@ def autosave_document_body(
             log.warning("ensure build_doc failed: %s", exc)
             build_info = {"ok": False, "error": str(exc)[:200]}
 
+    pg_uri = None
+    ctx = (context_id or "").strip()
+    if ctx and payload.get("ok"):
+        try:
+            from infrastructure.workspace_session_files import promote_workspace_file
+
+            pg_uri = promote_workspace_file(
+                user_id, ctx, dest, data_dir=data_dir, role="work"
+            )
+        except Exception:
+            pass
+
     return {
         "ok": bool(payload.get("ok")),
         "path": CONTENT_REL,
         "bytes": int(payload.get("bytes") or len(text.encode("utf-8"))),
         "chars": len(text),
         "build": build_info,
-        "out": OUT_REL,
+        "out": OUT_REL if ensure_builder else "",
+        "mode": "office" if ensure_builder else "draft",
+        "draft_text": text if not ensure_builder else "",
+        "pg_uri": pg_uri,
     }
+
+
+def draft_summary_ru(info: dict[str, Any] | None) -> str:
+    """Neutral Russian summary for autosaved office/draft artifacts."""
+    if not info or not info.get("ok"):
+        return "Черновик сохранён."
+    built = str(info.get("built_path") or "").strip()
+    path = str(info.get("path") or CONTENT_REL)
+    name = Path(built).name if built else Path(path).name
+    title = ""
+    draft = str(info.get("draft_text") or "")
+    if not draft and path:
+        # best-effort: first markdown heading already in chars metadata only
+        pass
+    for line in draft.splitlines()[:12]:
+        s = line.strip()
+        if s.startswith("#"):
+            title = s.lstrip("#").strip()[:80]
+            break
+    if built:
+        if title:
+            return f"Готово: документ «{title}». Файл: `{name}`."
+        return f"Готово: документ сохранён. Файл: `{name}`."
+    if title:
+        return f"Черновик «{title}» сохранён (`{path}`)."
+    chars = int(info.get("chars") or 0)
+    return f"Черновик сохранён в `{path}` ({chars} символов)."
 
 
 def repair_nudge_after_autosave(info: dict[str, Any]) -> str:
@@ -245,10 +288,18 @@ def repair_nudge_after_autosave(info: dict[str, Any]) -> str:
     build = BUILD_REL
     out = str(info.get("out") or OUT_REL)
     built = info.get("built_path") or ""
+    mode = str(info.get("mode") or ("office" if info.get("out") else "draft"))
     if built:
         return (
             f"[Harness] AUTO-SAVED ({chars} chars) → `{path}` and BUILT `{built}`. "
             f"Do NOT rewrite the essay. Reply to the user in Russian: 2–4 sentences + filename only."
+        )
+    if mode != "office":
+        return (
+            f"[Harness] AUTO-SAVED draft ({chars} chars) → `{path}`. "
+            f"Do NOT call workspace_write with the full text again. "
+            f"Deliver the product to the user in chat now "
+            f"(workspace_read('{path}') if you need the text)."
         )
     return (
         f"[Harness] AUTO-SAVED document body ({chars} chars) → `{path}`. "
@@ -264,11 +315,18 @@ def autosave_and_build_docx(
     *,
     data_dir: Path | None = None,
     chat_max: bool = False,
+    context_id: str = "",
 ) -> dict[str, Any]:
     """Autosave markdown body and run default builder — no LLM tool JSON involved."""
     from infrastructure.tools_workspace import workspace_run
 
-    info = autosave_document_body(user_id, body, data_dir=data_dir, ensure_builder=True)
+    info = autosave_document_body(
+        user_id,
+        body,
+        data_dir=data_dir,
+        ensure_builder=True,
+        context_id=context_id,
+    )
     if not info.get("ok"):
         return info
     try:
@@ -296,6 +354,7 @@ def autosave_and_build_docx(
     except Exception as exc:  # noqa: BLE001
         log.warning("autosave build failed: %s", exc)
         info["build_error"] = str(exc)[:400]
+    info["mode"] = "office"
     return info
 
 
@@ -305,6 +364,7 @@ def try_autosave_from_blobs(
     data_dir: Path | None = None,
     chat_max: bool = False,
     build: bool = True,
+    context_id: str = "",
 ) -> dict[str, Any] | None:
     body = ""
     for blob in blobs:
@@ -315,9 +375,19 @@ def try_autosave_from_blobs(
         return None
     if build:
         return autosave_and_build_docx(
-            user_id, body, data_dir=data_dir, chat_max=chat_max
+            user_id,
+            body,
+            data_dir=data_dir,
+            chat_max=chat_max,
+            context_id=context_id,
         )
-    return autosave_document_body(user_id, body, data_dir=data_dir)
+    return autosave_document_body(
+        user_id,
+        body,
+        data_dir=data_dir,
+        ensure_builder=False,
+        context_id=context_id,
+    )
 
 
 def maybe_rewrite_oversized_workspace_tool_calls(
@@ -325,6 +395,8 @@ def maybe_rewrite_oversized_workspace_tool_calls(
     *,
     user_id: str | int,
     data_dir: Path | None = None,
+    build: bool = True,
+    context_id: str = "",
 ) -> tuple[Any, dict[str, Any] | None]:
     """If native/XML tool_calls dump a huge body, autosave and drop that call."""
     calls = list(getattr(msg, "tool_calls", None) or [])
@@ -347,13 +419,20 @@ def maybe_rewrite_oversized_workspace_tool_calls(
         )
         if is_write and (too_big or (doc_like and len(content) > 1200)):
             body = content.replace("\\n", "\n")
-            info = autosave_document_body(user_id, body, data_dir=data_dir)
+            info = autosave_document_body(
+                user_id,
+                body,
+                data_dir=data_dir,
+                ensure_builder=bool(build),
+                context_id=context_id,
+            )
             if info.get("ok"):
                 saved = info
                 log.info(
-                    "[harness] autosaved oversized workspace_write chars=%s path=%s",
+                    "[harness] autosaved oversized workspace_write chars=%s path=%s mode=%s",
                     info.get("chars"),
                     fname or CONTENT_REL,
+                    info.get("mode"),
                 )
                 continue
         new_calls.append(call)

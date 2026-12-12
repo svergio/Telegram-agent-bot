@@ -118,6 +118,86 @@ def test_sandbox_write_uses_docker_when_ready(
     assert (ws.workspace_root(7, data_dir=tmp_path) / "scripts" / "a.py").read_text() == "print(1)\n"
 
 
+def test_workspace_state_patch_and_append(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from infrastructure import tools_workspace as ws
+    from infrastructure import workspace_session_files as wsf
+
+    monkeypatch.setenv("TELEGRAM_BOT_WORKSPACE_DIR", str(tmp_path / "ws"))
+    monkeypatch.setenv("CODE_SANDBOX_REQUIRE", "0")
+    monkeypatch.setattr("infrastructure.postgres_db.postgres_enabled", lambda: False)
+
+    uid = 77
+    out = json.loads(
+        ws.workspace_state_patch(
+            uid, '{"era":{"4C":{"m3h":97}}}', data_dir=tmp_path, context_id=""
+        )
+    )
+    assert out["ok"] is True
+    state = wsf.read_workspace_state(uid, data_dir=tmp_path)
+    assert state["era"]["4C"]["m3h"] == 97
+
+    out2 = json.loads(
+        ws.workspace_state_patch(
+            uid, '{"era":{"5":{"m3h":183}}}', data_dir=tmp_path
+        )
+    )
+    assert out2["ok"] is True
+    state = wsf.read_workspace_state(uid, data_dir=tmp_path)
+    assert state["era"]["4C"]["m3h"] == 97
+    assert state["era"]["5"]["m3h"] == 183
+
+    ws.workspace_write(
+        uid, "scripts/content.md", "part1\n", data_dir=tmp_path, append=False
+    )
+    ws.workspace_write(
+        uid, "scripts/content.md", "part2\n", data_dir=tmp_path, append=True
+    )
+    text = (ws.workspace_root(uid, data_dir=tmp_path) / "scripts" / "content.md").read_text()
+    assert "part1" in text and "part2" in text
+
+
+def test_plan_update_payload_unique_for_gc() -> None:
+    import json
+
+    from infrastructure import agent_planner as ap
+    from infrastructure.context_compress import gc_turn_messages
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+    ap.clear_all_for_user(55)
+    plan = ap.plan_write(55, ["a", "b", "c"], turn_id="t1", task="task")
+    assert plan
+    p1 = ap.plan_update(55, 0, "done", evidence="e0", turn_id="t1")
+    p2 = ap.plan_update(55, 1, "done", evidence="e1", turn_id="t1")
+    assert p1 and p2
+    r1 = ap._compact_plan_status(p1, step_id=0)
+    r2 = ap._compact_plan_status(p2, step_id=1)
+    assert r1["step_id"] == 0 and r2["step_id"] == 1
+    assert r1 != r2
+
+    msgs = [
+        HumanMessage(content="hi"),
+        AIMessage(content="", tool_calls=[{"name": "plan_update_", "id": "1", "args": {}}]),
+        ToolMessage(content=json.dumps(r1, ensure_ascii=False), tool_call_id="1", name="plan_update_"),
+        AIMessage(content="", tool_calls=[{"name": "plan_update_", "id": "2", "args": {}}]),
+        ToolMessage(content=json.dumps(r2, ensure_ascii=False), tool_call_id="2", name="plan_update_"),
+        AIMessage(content="", tool_calls=[{"name": "plan_update_", "id": "3", "args": {}}]),
+        ToolMessage(content=json.dumps(r1, ensure_ascii=False), tool_call_id="3", name="plan_update_"),
+        HumanMessage(content="more"),
+    ]
+    out = gc_turn_messages(msgs, protect_recent=2, tool_max_chars=900)
+    superseded = sum(
+        1
+        for m in out
+        if isinstance(m, ToolMessage) and "superseded" in str(m.content)
+    )
+    # Different step payloads must not all collapse; at most the true duplicate of r1.
+    assert superseded <= 1
+
+
 def test_clear_session_calls_workspace_clear(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -17,7 +17,7 @@
 
 <div class="grid-2">
     <div class="panel">
-        <div class="panel-header"><h2>Live turn</h2><span id="live-elapsed" class="muted mono"></span></div>
+        <div class="panel-header"><h2>Live agents &amp; workers</h2><span id="live-elapsed" class="muted mono"></span></div>
         <div class="panel-body" id="live-panel"><div class="live-idle">Loading…</div></div>
     </div>
     <div class="panel">
@@ -28,18 +28,12 @@
 
 <div class="grid-2">
     <div class="panel">
-        <div class="panel-header"><h2>Partners &amp; quotas</h2></div>
-        <div class="panel-body">
-            <p class="muted" style="margin:0 0 0.5rem;">VIP / Free, рефералы, квоты images/chat — без платёжного леджера.</p>
-            <a href="/partners">Open Partners →</a>
-        </div>
+        <div class="panel-header"><h2>Shop &amp; partners</h2><a href="/partners">Open →</a></div>
+        <div class="panel-body" id="shop-mini">Loading…</div>
     </div>
     <div class="panel">
-        <div class="panel-header"><h2>Tools &amp; skills</h2></div>
-        <div class="panel-body">
-            <p class="muted" style="margin:0 0 0.5rem;">Частота tool calls, load_skill, user-authored skills.</p>
-            <a href="/usage">Open Usage →</a>
-        </div>
+        <div class="panel-header"><h2>Agents &amp; tools today</h2><div class="panel-toolbar"><a href="/usage">Usage →</a> <a href="/jobs">Jobs →</a></div></div>
+        <div class="panel-body" id="agents-mini">Loading…</div>
     </div>
 </div>
 
@@ -106,7 +100,7 @@
     }
     function tariffBadge(u) {
         var t = (u && u.tariff) || (u && u.is_vip ? 'VIP' : 'Free');
-        var cls = t === 'VIP' ? 'badge-ok' : 'badge-idle';
+        var cls = (t === 'VIP' || t === 'MAX') ? 'badge-ok' : 'badge-idle';
         var refs = u && u.referral_count != null ? u.referral_count : 0;
         return '<span class="badge ' + cls + '">' + escapeHtml(t) + '</span>' +
             ' <span class="muted">refs ' + escapeHtml(refs) + '</span>';
@@ -152,35 +146,90 @@
         }).join('');
     }
 
-    function renderLive(live) {
+    function renderLive(live, agents) {
         var el = document.getElementById('live-panel');
         var elapsedEl = document.getElementById('live-elapsed');
-        if (!live || !live.turn_id) {
+        var turns = (live && live.active_turns) || [];
+        if ((!turns || !turns.length) && live && live.turn_id) turns = [live];
+        if (!turns.length) {
             el.innerHTML = '<div class="live-idle">Idle. No active agent turn.</div>';
             elapsedEl.textContent = '';
-            return;
+        } else {
+            elapsedEl.textContent = turns.length + ' active · ' + fmtMs(turns[0].elapsed_ms);
+            el.innerHTML = turns.map(function(t) {
+                var phase = t.phase || '—';
+                if (t.current_tool && phase === 'tool') phase = 'tool: ' + t.current_tool;
+                var step = (t.step != null ? t.step : '?') + '/' + (t.max_steps != null ? t.max_steps : '?');
+                return '<div class="live-busy" style="margin-bottom:0.45rem;">' +
+                    '<div style="margin-bottom:0.25rem;">' +
+                    '<span class="badge badge-warn">BUSY</span> ' +
+                    '<span class="mono">' + escapeHtml(t.user_id) + '</span> ' +
+                    (t.username ? '<span class="muted">@' + escapeHtml(t.username) + '</span> ' : '') +
+                    '<span class="badge badge-info">' + escapeHtml(modeLabel(t.mode, t.chat_max)) + '</span></div>' +
+                    '<div><span class="muted">model</span> <span class="mono">' + escapeHtml(t.model || '?') + '</span>' +
+                    ' · <span class="muted">phase</span> <strong>' + escapeHtml(phase) + '</strong>' +
+                    ' · step ' + escapeHtml(step) +
+                    ' · ' + escapeHtml(fmtMs(t.elapsed_ms)) + '</div>' +
+                    '<div style="margin-top:0.3rem;">' + toolChips(t.tools || []) + '</div></div>';
+            }).join('');
         }
-        elapsedEl.textContent = fmtMs(live.elapsed_ms);
-        var phase = live.phase || '—';
-        if (live.current_tool && phase === 'tool') phase = 'tool: ' + live.current_tool;
-        var step = (live.step != null ? live.step : '?') + '/' + (live.max_steps != null ? live.max_steps : '?');
+        var board = (agents || []).filter(function(a) {
+            return a.busy_count || a.queued_count || a.turns_24h;
+        }).slice(0, 8);
+        if (board.length) {
+            el.innerHTML += '<div class="muted" style="margin-top:0.5rem;">Workers</div><table class="data"><thead><tr><th>agent</th><th>busy</th><th>q</th><th>24h</th><th>model</th></tr></thead><tbody>' +
+                board.map(function(a) {
+                    return '<tr><td>' + escapeHtml(a.label || a.key) + '</td>' +
+                        '<td>' + escapeHtml(a.busy_count || 0) + '</td>' +
+                        '<td>' + escapeHtml(a.queued_count || 0) + '</td>' +
+                        '<td>' + escapeHtml(a.turns_24h || 0) + (a.errors_24h ? ' <span class="badge badge-err">' + escapeHtml(a.errors_24h) + ' err</span>' : '') + '</td>' +
+                        '<td class="mono">' + escapeHtml(a.model || '') + ' ' +
+                        (a.model_ready ? '<span class="badge badge-ok">ready</span>' : '<span class="badge badge-idle">cold</span>') +
+                        '</td></tr>';
+                }).join('') + '</tbody></table>';
+        }
+    }
+
+    function renderShopMini(mini) {
+        var el = document.getElementById('shop-mini');
+        if (!mini) { el.innerHTML = '<span class="muted">—</span>'; return; }
+        var t = mini.shop_totals || {};
+        var q = mini.quotas || {};
         el.innerHTML =
-            '<div class="live-busy">' +
-            '<div style="margin-bottom:0.35rem;">' +
-            '<span class="badge badge-warn">BUSY</span> ' +
-            '<span class="mono">' + escapeHtml(live.user_id) + '</span> ' +
-            (live.username ? '<span class="muted">@' + escapeHtml(live.username) + '</span> ' : '') +
-            '<span class="badge badge-info">' + escapeHtml(modeLabel(live.mode, live.chat_max)) + '</span> ' +
-            '<span class="muted">chat </span><span class="mono">' + escapeHtml(live.chat_id) + '</span>' +
-            '</div>' +
-            '<div><span class="muted">model</span> <span class="mono">' + escapeHtml(live.model || '?') + '</span>' +
-            ' · <span class="muted">phase</span> <strong>' + escapeHtml(phase) + '</strong>' +
-            ' · <span class="muted">step</span> ' + escapeHtml(step) +
-            (live.llm_round ? ' · <span class="muted">llm</span> r' + escapeHtml(live.llm_round) : '') +
-            ' · <span class="muted">source</span> ' + escapeHtml(live.source || '') +
-            '</div>' +
-            '<div style="margin-top:0.4rem;">' + toolChips(live.tools || []) + '</div>' +
-            '</div>';
+            '<div><span class="muted">spent</span> <strong class="mono">' + escapeHtml(t.spent_rub || 0) + ' ₽</strong>' +
+            ' · <span class="muted">topups</span> <strong class="mono">' + escapeHtml(t.topup_rub || 0) + ' ₽</strong></div>' +
+            '<div style="margin-top:0.35rem;"><span class="muted">purchases</span> ' + escapeHtml(t.purchases_count || 0) +
+            ' / ' + escapeHtml(t.buyers_count || 0) + ' buyers</div>' +
+            '<div style="margin-top:0.35rem;">' +
+            '<span class="badge badge-ok">MAX ' + escapeHtml(q.max || t.active_max || 0) + '</span> ' +
+            '<span class="badge badge-ok">VIP ' + escapeHtml(q.vip || t.active_vip || 0) + '</span> ' +
+            '<span class="badge badge-idle">Free ' + escapeHtml(q.free || 0) + '</span></div>' +
+            '<div class="muted" style="margin-top:0.45rem;">pending payouts ' + escapeHtml(t.pending_payouts_rub || 0) + ' ₽</div>';
+    }
+
+    function renderAgentsMini(mini) {
+        var el = document.getElementById('agents-mini');
+        if (!mini) { el.innerHTML = '<span class="muted">—</span>'; return; }
+        var tools = mini.tools_top || [];
+        var agents = (mini.agents || []).filter(function(a) { return a.turns_24h || a.busy_count; }).slice(0, 5);
+        var html = '';
+        if (agents.length) {
+            html += agents.map(function(a) {
+                return '<div style="margin:0.25rem 0;"><strong>' + escapeHtml(a.label || a.key) + '</strong> ' +
+                    '<span class="muted">' + escapeHtml(a.turns_24h || 0) + ' turns</span> ' +
+                    (a.busy_count ? '<span class="badge badge-warn">busy ' + escapeHtml(a.busy_count) + '</span>' : '') +
+                    '</div>';
+            }).join('');
+        } else {
+            html += '<div class="muted">No agent runs yet</div>';
+        }
+        if (tools.length) {
+            html += '<div class="muted" style="margin-top:0.5rem;">Top tools</div>' +
+                tools.map(function(t) {
+                    return '<span class="tool-chip">' + escapeHtml(t.name) + '×' + escapeHtml(t.calls) + '</span> ';
+                }).join('');
+        }
+        el.innerHTML = html;
     }
 
     function renderQueue(queue) {
@@ -295,8 +344,10 @@
             .then(function(d) {
                 lastOverview = d;
                 renderHealth(d.health);
-                renderLive(d.live);
+                renderLive(d.live, (d.analytics_mini || {}).agents);
                 renderQueue(d.queue);
+                renderShopMini(d.analytics_mini);
+                renderAgentsMini(d.analytics_mini);
                 renderUsers(d.users);
                 renderModes(d.modes);
                 renderRecent(d.recent_turns, document.getElementById('recent-filter').value);

@@ -183,15 +183,18 @@ def system_prompt_base_for_mode(ui_mode: int, *, chat_max: bool = False) -> str:
             "Python/алгоритм → jupyter_exec (jupyter-python, stateful REPL) или "
             "TDD sandbox-coding (RED→GREEN→REFACTOR, workspace_write+run); "
             "JS → workspace_write+workspace_run по sandbox-coding; "
-            "мультифайл/рефакторинг кода или доков в workspace → serena_repl "
-            "(символьный find/rename/edit) вместо слепого workspace_edit; "
-            "PDF/Excel/Word/файл-отчёт ИЛИ длинный ответ (отчёт, большая таблица, "
-            "много секций, >~1000 символов структуры) → office-docs TWO-STEP: "
-            "сначала scripts/content.md (куски ≤2k в tool arg), потом короткий "
-            "scripts/build_*.py читает content → downloads/*.docx|xlsx|pdf + workspace_run; "
+            "мультифайл код/доки/данные в workspace → serena_repl "
+            "(символьный find/rename/edit) или workspace_state_patch / "
+            "workspace_write(..., append=true) кусками ≤2k в scripts/state.json "
+            "и scripts/content.md — не держи длинный черновик только в памяти; "
+            "sandbox годится и для данных (JSON/MD), не только для кода; "
+            "PDF/Excel/Word/файл-отчёт ИЛИ явный запрос docx/xlsx/pdf → office-docs TWO-STEP: "
+            "сначала scripts/content.md (куски ≤2k), потом короткий "
+            "scripts/build_*.py → downloads/*.docx|xlsx|pdf + workspace_run; "
             "НЕ пихай весь текст/скрипт в один tool-arg JSON; "
             "не workspace_write .pdf/.docx/.xlsx текстом; "
-            "в чат — только краткое резюме 2–4 предложения, не простыня документа; "
+            "если юзер просит ответ в чат (не docx) — отдай текст из черновика в чат, "
+            "не гони referat.docx; для офиса в чат — краткое резюме 2–4 предложения; "
             "при нужде load_skill(office-docs, ANTHROPIC_DOCX|XLSX|PDF.md); "
             "поиск в сети → web_search (SearXNG) по skill telegram-web-research "
             "(bangs, не цитировать сниппеты без fetch/scrape, cite URL); "
@@ -227,11 +230,14 @@ def system_prompt_base_for_mode(ui_mode: int, *, chat_max: bool = False) -> str:
         "+ preload sdcpp-qwen-image / QWEN_PROMPT_PATTERNS; "
         "Python → jupyter_exec (jupyter-python) или TDD sandbox-coding (workspace_*); "
         "JS → workspace_write+workspace_run; "
-        "мультифайл код/доки в workspace → serena_repl (не слепой workspace_edit); "
-        "PDF/Excel/Word/файл-отчёт ИЛИ длинный ответ (отчёт/таблица/много секций) → "
+        "мультифайл код/доки/данные → serena_repl или workspace_state_patch / "
+        "workspace_write append≤2k в scripts/state.json и scripts/content.md; "
+        "sandbox — и для данных (JSON/MD), не только код; "
+        "PDF/Excel/Word/файл-отчёт или явный docx/xlsx/pdf → "
         "office-docs TWO-STEP: content.md кусками ≤2k → короткий build_*.py → "
         "downloads/ + workspace_run; не весь эссе в одном tool-arg; "
-        "в чат — краткое резюме 2–4 предложения, не простыня; "
+        "ответ в чат без docx — отдай текст черновика, не собирай referat.docx; "
+        "для офиса в чат — краткое резюме 2–4 предложения; "
         "load_skill(office-docs, ANTHROPIC_DOCX|XLSX|PDF.md) при сложном формате; "
         "файл из Telegram в inbox/; ответный файл через downloads/ (авто-отправка). "
         "OpenOSINT только в MAX. "
@@ -294,7 +300,7 @@ def _mode4_tools(
     try:
         from infrastructure.tools_serena import build_serena_tools
 
-        serena = build_serena_tools(int_ctx.user_id)
+        serena = build_serena_tools(int_ctx.user_id, context_id=context_id)
     except Exception:
         serena = []
     deep = build_deep_research_tool(user_id=int_ctx.user_id, chat_max=bool(chat_max))
@@ -586,7 +592,9 @@ def run_agent_turn(
         if creative_hits >= 2 or deliverable_hits >= 2:
             agent_task += (
                 "\nЭто реклама/медиа: plan_write_ → generate_image_qwen "
-                "(+ skill) → inspect/what_i_see → текст/файл; не болтай вместо доставки."
+                "(+ skill) → inspect/what_i_see → черновик в scripts/content.md "
+                "(куски ≤2k / state.json) → ответ в чат (docx только если просили); "
+                "не болтай вместо доставки."
             )
         if on_step:
             on_step(

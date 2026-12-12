@@ -158,14 +158,41 @@ def get_overview(limit: int = 50):
                 continue
             count += 1
         m["active_users"] = count
+    live_out = live if (live.get("turn_id") or live.get("active_turns")) else None
+    if live_out and not live_out.get("turn_id") and live_out.get("active_turns"):
+        primary = live_out["active_turns"][0]
+        live_out = {**live_out, **{k: primary.get(k) for k in ("turn_id", "user_id", "username", "mode", "chat_max", "model", "phase", "current_tool", "step", "max_steps", "elapsed_ms", "tools", "source")}}
+    analytics_mini = None
+    try:
+        from infrastructure.admin_analytics import build_analytics
+
+        full = build_analytics(
+            reminder_backend=get_reminder_backend(),
+            activity_log=LOG_FILE,
+            mainw=mainw,
+            recent_limit=min(cap, 80),
+        )
+        analytics_mini = {
+            "shop_totals": (full.get("shop") or {}).get("totals") or {},
+            "quotas": {
+                "vip": (full.get("quotas") or {}).get("vip"),
+                "max": (full.get("quotas") or {}).get("max"),
+                "free": (full.get("quotas") or {}).get("free"),
+            },
+            "tools_top": ((full.get("tools") or {}).get("top") or [])[:5],
+            "agents": full.get("agents") or [],
+        }
+    except Exception:
+        log.exception("overview analytics mini failed")
     return {
-        "live": live if live.get("turn_id") else None,
+        "live": live_out,
         "queue": queue,
         "users": users,
         "modes": modes,
         "mainw": mainw,
         "recent_turns": recent_turns_merged(limit=cap),
         "health": get_health(),
+        "analytics_mini": analytics_mini,
     }
 
 
@@ -418,8 +445,7 @@ def get_reminders(month: str | None = None):
     return reminders
 
 
-@router.get("/jobs")
-def get_jobs():
+def _reminder_jobs() -> list[dict]:
     reminders = reminder_repo.list_reminders(get_reminder_backend())
     jobs = []
     for r in reminders:
@@ -433,13 +459,96 @@ def get_jobs():
             "id": r.get("id"),
             "message": r.get("message"),
             "user_name": r.get("user_name"),
+            "user_id": r.get("user_id"),
             "created_at": r.get("created_at"),
             "trigger_at": trigger_at,
             "sent_stages": r.get("sent_stages") or [],
             "stopped": r.get("stopped", False),
             "stages": bounds,
+            "kind": "reminder",
         })
     return jobs
+
+
+def _jobs_summary(recent: list[dict], live_turns: list[dict], queue: list[dict], reminders: list[dict]) -> dict:
+    now = datetime.utcnow()
+    windows = {
+        "1h": now - timedelta(hours=1),
+        "6h": now - timedelta(hours=6),
+        "24h": now - timedelta(hours=24),
+        "7d": now - timedelta(days=7),
+    }
+
+    def _parse_end(ev: dict) -> datetime | None:
+        raw = ev.get("ended_at") or ev.get("ts")
+        if not raw:
+            return None
+        try:
+            return datetime.fromisoformat(str(raw).replace("Z", "").strip())
+        except (TypeError, ValueError):
+            return None
+
+    counts = {k: 0 for k in windows}
+    errors = {k: 0 for k in windows}
+    dur_sum = {k: 0 for k in windows}
+    dur_n = {k: 0 for k in windows}
+    for ev in recent:
+        ended = _parse_end(ev)
+        if ended is None:
+            continue
+        for key, start in windows.items():
+            if ended >= start:
+                counts[key] += 1
+                if not ev.get("ok"):
+                    errors[key] += 1
+                try:
+                    dur = int(ev.get("duration_ms") or 0)
+                except (TypeError, ValueError):
+                    dur = 0
+                if dur > 0:
+                    dur_sum[key] += dur
+                    dur_n[key] += 1
+    avg = {
+        k: (int(dur_sum[k] / dur_n[k]) if dur_n[k] else 0)
+        for k in windows
+    }
+    active_reminders = sum(1 for r in reminders if not r.get("stopped"))
+    return {
+        "running": len(live_turns),
+        "queued": len(queue),
+        "turns": counts,
+        "errors": errors,
+        "avg_ms": avg,
+        "reminders_active": active_reminders,
+        "reminders_total": len(reminders),
+    }
+
+
+@router.get("/jobs")
+def get_jobs(legacy: int = 0, limit: int = 100):
+    reminders = _reminder_jobs()
+    if legacy:
+        return reminders
+    cap = min(max(1, limit), 200)
+    live = read_live() or {}
+    live_turns = live.get("active_turns") if isinstance(live.get("active_turns"), list) else []
+    if not live_turns and live.get("turn_id"):
+        live_turns = [live]
+    queue = read_queue()
+    recent = recent_turns_merged(limit=cap)
+    summary = _jobs_summary(recent, live_turns, queue, reminders)
+    return {
+        "live_turns": live_turns,
+        "queue": queue,
+        "recent_turns": recent,
+        "reminders": reminders,
+        "summary": summary,
+    }
+
+
+@router.get("/jobs/overview")
+def get_jobs_overview(limit: int = 100):
+    return get_jobs(legacy=0, limit=limit)
 
 
 @router.get("/stats")

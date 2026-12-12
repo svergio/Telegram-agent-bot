@@ -2264,11 +2264,19 @@ async def _run_agent_once(
         animator.schedule_on_step(loop, step)
 
     def on_plan_change(plan: dict) -> None:
+        def _done(fut: asyncio.Future) -> None:
+            try:
+                fut.result()
+            except Exception:
+                logger.debug("plan checklist update failed", exc_info=True)
+
         try:
-            fut = asyncio.run_coroutine_threadsafe(animator.apply_plan_snapshot(plan), loop)
-            fut.result(timeout=5)
+            fut = asyncio.run_coroutine_threadsafe(
+                animator.apply_plan_snapshot(plan), loop
+            )
+            fut.add_done_callback(_done)
         except Exception:
-            logger.debug("plan checklist update failed", exc_info=True)
+            logger.debug("plan checklist schedule failed", exc_info=True)
 
     outcome = AgentRunOutcome(
         ok=False,

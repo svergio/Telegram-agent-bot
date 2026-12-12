@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import mimetypes
 from pathlib import Path
@@ -8,6 +9,8 @@ from typing import Any
 log = logging.getLogger(__name__)
 
 _ATTACH_MAX_BYTES = 45 * 1024 * 1024
+STATE_REL = "scripts/state.json"
+DRAFT_REL = "scripts/content.md"
 
 
 def _mime_for(path: Path) -> str:
@@ -20,6 +23,122 @@ def _role_for_rel(rel: str) -> str:
     if raw.startswith("downloads/"):
         return "deliverable"
     return "work"
+
+
+def _deep_merge(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+    out = dict(base)
+    for key, val in (patch or {}).items():
+        if (
+            key in out
+            and isinstance(out[key], dict)
+            and isinstance(val, dict)
+        ):
+            out[key] = _deep_merge(out[key], val)
+        else:
+            out[key] = val
+    return out
+
+
+def read_workspace_state(
+    user_id: int | str,
+    *,
+    data_dir: Path | None = None,
+) -> dict[str, Any]:
+    from infrastructure.tools_workspace import ensure_workspace
+
+    root = ensure_workspace(user_id, data_dir=data_dir)
+    path = root / STATE_REL
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def write_workspace_state(
+    user_id: int | str,
+    state: dict[str, Any],
+    *,
+    data_dir: Path | None = None,
+    context_id: str = "",
+) -> dict[str, Any]:
+    from infrastructure.tools_workspace import ensure_workspace, rebuild_index
+
+    root = ensure_workspace(user_id, data_dir=data_dir)
+    path = root / STATE_REL
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = state if isinstance(state, dict) else {}
+    text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    path.write_text(text, encoding="utf-8")
+    try:
+        rebuild_index(user_id, data_dir=data_dir)
+    except Exception:
+        pass
+    uri = None
+    ctx = (context_id or "").strip()
+    if ctx:
+        uri = promote_workspace_file(
+            user_id, ctx, path, data_dir=data_dir, role="work"
+        )
+    return {
+        "ok": True,
+        "path": STATE_REL,
+        "bytes": path.stat().st_size,
+        "keys": list(payload.keys())[:40],
+        "pg_uri": uri,
+    }
+
+
+def patch_workspace_state(
+    user_id: int | str,
+    patch: dict[str, Any],
+    *,
+    data_dir: Path | None = None,
+    context_id: str = "",
+) -> dict[str, Any]:
+    if not isinstance(patch, dict) or not patch:
+        return {"ok": False, "error": "patch must be a non-empty object"}
+    current = read_workspace_state(user_id, data_dir=data_dir)
+    merged = _deep_merge(current, patch)
+    return write_workspace_state(
+        user_id, merged, data_dir=data_dir, context_id=context_id
+    )
+
+
+def sync_workspace_file_to_pg(
+    user_id: int | str,
+    rel_or_path: str | Path,
+    *,
+    data_dir: Path | None = None,
+    context_id: str = "",
+    role: str = "work",
+) -> str | None:
+    ctx = (context_id or "").strip()
+    if not ctx:
+        return None
+    return promote_workspace_file(
+        user_id, ctx, rel_or_path, data_dir=data_dir, role=role
+    )
+
+
+def read_draft_text(
+    user_id: int | str,
+    *,
+    data_dir: Path | None = None,
+    rel: str = DRAFT_REL,
+) -> str:
+    from infrastructure.tools_workspace import ensure_workspace
+
+    root = ensure_workspace(user_id, data_dir=data_dir)
+    path = root / (rel or DRAFT_REL)
+    if not path.is_file():
+        return ""
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
 
 
 def promote_workspace_file(

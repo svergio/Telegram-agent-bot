@@ -10,7 +10,17 @@ def test_office_intent() -> None:
 
     assert office_intent("сделай мини-реферат в docx")
     assert office_intent("нужен PDF отчёт")
+    assert office_intent("файл-отчёт word по климату")
     assert not office_intent("сколько будет 2+2?")
+    assert not office_intent(
+        "Просто ответь в чат догрузив файлы отдельно не надо docx чисто сводку мне сам дай"
+    )
+    assert not office_intent(
+        "Нужна реклама ERA.\n\n[Harness] Stop narrating. Emit tool_calls. текст/файл."
+    )
+    assert not office_intent(
+        "Сделай объявления для Авито и ВК, креатив картинкой."
+    )
 
 
 def test_heuristic_rejects_office_without_file() -> None:

@@ -26,6 +26,8 @@ _EVENT_KEYS = frozenset(
         "model",
         "source",
         "tools",
+        "tool_counts",
+        "phase_history",
         "duration_ms",
         "ok",
         "error",
@@ -44,6 +46,8 @@ _LIVE_KEYS = frozenset(
         "model",
         "source",
         "tools",
+        "tool_counts",
+        "phase_history",
         "current_tool",
         "phase",
         "step",
@@ -51,6 +55,30 @@ _LIVE_KEYS = frozenset(
         "llm_round",
         "elapsed_ms",
         "queue",
+        "active_turns",
+    }
+)
+
+_ACTIVE_TURN_KEYS = frozenset(
+    {
+        "turn_id",
+        "started_at",
+        "user_id",
+        "username",
+        "chat_id",
+        "mode",
+        "chat_max",
+        "model",
+        "source",
+        "tools",
+        "tool_counts",
+        "phase_history",
+        "current_tool",
+        "phase",
+        "step",
+        "max_steps",
+        "llm_round",
+        "elapsed_ms",
     }
 )
 
@@ -266,17 +294,85 @@ def _queue_snapshot() -> list[dict[str, Any]]:
     return [dict(x) for x in _QUEUE]
 
 
+def _elapsed_ms_from(payload: dict[str, Any]) -> int | None:
+    if payload.get("elapsed_ms") is not None:
+        try:
+            return int(payload["elapsed_ms"])
+        except (TypeError, ValueError):
+            pass
+    t0 = payload.get("_t0")
+    if t0 is None:
+        return None
+    try:
+        return int(max(0.0, (time.monotonic() - float(t0)) * 1000))
+    except (TypeError, ValueError):
+        return None
+
+
+def _public_active_turn(payload: dict[str, Any]) -> dict[str, Any]:
+    out = _strip_forbidden(payload, _ACTIVE_TURN_KEYS)
+    elapsed = _elapsed_ms_from(payload)
+    if elapsed is not None:
+        out["elapsed_ms"] = elapsed
+    out["tools"] = _normalize_tools(list(out.get("tools") or []))
+    counts = payload.get("tool_counts")
+    out["tool_counts"] = dict(counts) if isinstance(counts, dict) else {}
+    hist = payload.get("phase_history")
+    out["phase_history"] = list(hist)[-40:] if isinstance(hist, list) else []
+    return out
+
+
+def _active_turns_snapshot() -> list[dict[str, Any]]:
+    turns: list[dict[str, Any]] = []
+    for turn_id, payload in _OPEN.items():
+        if not isinstance(payload, dict):
+            continue
+        row = _public_active_turn(payload)
+        row["turn_id"] = str(payload.get("turn_id") or turn_id)
+        turns.append(row)
+    turns.sort(key=lambda x: str(x.get("started_at") or ""), reverse=True)
+    return turns
+
+
+def _bump_tool_count(target: dict[str, Any], name: str) -> None:
+    counts = target.get("tool_counts")
+    if not isinstance(counts, dict):
+        counts = {}
+    counts[name] = int(counts.get(name) or 0) + 1
+    target["tool_counts"] = counts
+
+
+def _append_phase_history(
+    target: dict[str, Any],
+    *,
+    phase: str | None,
+    tool: str | None = None,
+) -> None:
+    mapped = str(phase or "").strip()[:40]
+    if not mapped and not tool:
+        return
+    hist = target.get("phase_history")
+    if not isinstance(hist, list):
+        hist = []
+    entry: dict[str, Any] = {
+        "phase": mapped or "tool",
+        "at_ms": _elapsed_ms_from(target) or 0,
+    }
+    if tool:
+        entry["tool"] = str(tool).strip()[:80]
+    hist.append(entry)
+    target["phase_history"] = hist[-40:]
+
+
 def _live_public(live: dict[str, Any] | None) -> dict[str, Any] | None:
     if not live:
         return None
     out = _strip_forbidden(live, _LIVE_KEYS)
-    t0 = live.get("_t0")
-    if t0 is not None and "elapsed_ms" not in out:
-        try:
-            out["elapsed_ms"] = int(max(0.0, (time.monotonic() - float(t0)) * 1000))
-        except (TypeError, ValueError):
-            pass
+    elapsed = _elapsed_ms_from(live)
+    if elapsed is not None:
+        out["elapsed_ms"] = elapsed
     out["queue"] = _queue_snapshot()
+    out["active_turns"] = _active_turns_snapshot()
     return out
 
 
@@ -347,6 +443,8 @@ def begin_turn(
         "model": str(model or "")[:120],
         "source": str(source or "text")[:40],
         "tools": [],
+        "tool_counts": {},
+        "phase_history": [{"phase": "llm", "at_ms": 0}],
         "current_tool": None,
         "phase": "llm",
         "step": 0,
@@ -390,8 +488,10 @@ def note_tool(
             return
         tools = _normalize_tools(list(target.get("tools") or []) + [name])
         target["tools"] = tools
+        _bump_tool_count(target, name)
         target["current_tool"] = name
         target["phase"] = "tool"
+        _append_phase_history(target, phase="tool", tool=name)
         if open_turn is not None:
             _OPEN[turn_id] = target
         if live and str(live.get("turn_id") or "") == turn_id:
@@ -420,9 +520,10 @@ def update_phase(
             target = live
         if target is None:
             return
+        mapped_phase = None
         if phase:
-            mapped = _PHASE_MAP.get(str(phase), str(phase)[:40])
-            target["phase"] = mapped
+            mapped_phase = _PHASE_MAP.get(str(phase), str(phase)[:40])
+            target["phase"] = mapped_phase
         if step is not None:
             try:
                 target["step"] = int(step)
@@ -438,12 +539,16 @@ def update_phase(
                 target["llm_round"] = int(llm_round)
             except (TypeError, ValueError):
                 pass
+        tool_name = None
         if tool:
-            name = str(tool).strip()[:80]
-            if name:
-                target["current_tool"] = name
-                tools = _normalize_tools(list(target.get("tools") or []) + [name])
+            tool_name = str(tool).strip()[:80]
+            if tool_name:
+                target["current_tool"] = tool_name
+                tools = _normalize_tools(list(target.get("tools") or []) + [tool_name])
                 target["tools"] = tools
+                # Counts are owned by note_tool(); avoid double-count when both are called.
+        if mapped_phase or tool_name:
+            _append_phase_history(target, phase=mapped_phase, tool=tool_name)
         if open_turn is not None:
             _OPEN[turn_id] = target
         if live and str(live.get("turn_id") or "") == turn_id:
@@ -471,6 +576,12 @@ def end_turn(
         except (TypeError, ValueError):
             duration_ms = None
         merged_tools = _normalize_tools(list(base.get("tools") or []) + list(tools or []))
+        counts = dict(base.get("tool_counts") or {}) if isinstance(base.get("tool_counts"), dict) else {}
+        for name in list(tools or []):
+            clean = str(name or "").strip()[:80]
+            if clean:
+                counts[clean] = int(counts.get(clean) or 0) + 1
+        hist = list(base.get("phase_history") or []) if isinstance(base.get("phase_history"), list) else []
         err = str(error or "").strip()[:80] or None
         event = _strip_forbidden(
             {
@@ -485,6 +596,8 @@ def end_turn(
                 "model": base.get("model") or "",
                 "source": base.get("source") or "",
                 "tools": merged_tools,
+                "tool_counts": counts,
+                "phase_history": hist[-40:],
                 "duration_ms": duration_ms,
                 "ok": bool(ok),
                 "error": err,
@@ -669,13 +782,25 @@ def read_live(*, data_dir: Path | None = None) -> dict[str, Any] | None:
             except Exception:
                 pass
         public = _live_public(live)
-        if public is None and _QUEUE and not isolated:
-            return {"queue": _queue_snapshot()}
+        active = _active_turns_snapshot()
+        if public is None and (_QUEUE or active) and not isolated:
+            out: dict[str, Any] = {"queue": _queue_snapshot(), "active_turns": active}
+            if active:
+                primary = active[0]
+                out.update({k: primary.get(k) for k in _ACTIVE_TURN_KEYS if k in primary})
+            return out
         if public is not None:
             if isolated:
                 public["queue"] = list(public.get("queue") or [])
             else:
                 public["queue"] = _queue_snapshot() if _QUEUE else list(public.get("queue") or [])
+            public["active_turns"] = active
+            if not public.get("turn_id") and active:
+                primary = active[0]
+                for k in _ACTIVE_TURN_KEYS:
+                    if k in primary and public.get(k) is None:
+                        public[k] = primary.get(k)
+                public["turn_id"] = primary.get("turn_id")
         return public
 
 

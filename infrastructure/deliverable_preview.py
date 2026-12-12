@@ -35,16 +35,43 @@ _TEXT_EXTS = {
 
 _OFFICE_TASK_RE = re.compile(
     r"(?i)\b("
-    r"docx|xlsx|pdf|excel|word|"
+    r"\.?docx|\.?xlsx|\.?pdf|excel|\bword\b|"
     r"реферат|отчет|отчёт|доклад|"
-    r"файл[\w\-]*|документ|"
+    r"файл[\-\s]?отч[её]т\w*|документ|"
     r"таблиц\w*|презентац\w*"
     r")\b"
 )
 
+_OFFICE_NEGATE_RE = re.compile(
+    r"(?i)(?:"
+    r"не\s+надо\s+(?:docx|xlsx|pdf|word|excel|файл\w*|документ\w*)|"
+    r"без\s+(?:docx|xlsx|pdf|word|excel)|"
+    r"не\s+(?:в\s+)?файл\w*|"
+    r"просто\s+(?:в\s+)?чат|"
+    r"чисто\s+сводк|"
+    r"только\s+(?:текст|сводк|в\s+чат)|"
+    r"ответь\s+в\s+чат"
+    r")"
+)
+
+_HARNESS_BLOCK_RE = re.compile(
+    r"(?is)\[(?:cot_continue|Harness|Deliverable\s+Gate|JEV\s+Plan\s+Gate|"
+    r"Sandbox\s+Gate|planner|clarify)\][^\[]*"
+)
+
+
+def strip_harness_task_noise(task: str) -> str:
+    raw = re.sub(_HARNESS_BLOCK_RE, " ", task or "")
+    return re.sub(r"\s+", " ", raw).strip()
+
 
 def office_intent(task: str) -> bool:
-    return bool(_OFFICE_TASK_RE.search(task or ""))
+    cleaned = strip_harness_task_noise(task or "")
+    if not cleaned:
+        return False
+    if _OFFICE_NEGATE_RE.search(cleaned):
+        return False
+    return bool(_OFFICE_TASK_RE.search(cleaned))
 
 
 def _truncate(text: str, limit: int = _PREVIEW_MAX) -> str:
