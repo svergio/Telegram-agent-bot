@@ -202,11 +202,14 @@ BOT_EDITION=personal PAYWALL_ENABLED=0 .venv/bin/python -m pytest tests/test_edi
 | [docs/editions.md](./docs/editions.md) | AccessPolicy, paywall / personal, «Сбросить», CI isolation |
 | [docs/release.md](./docs/release.md) | Теги GHCR, публикация |
 | [docs/skills.md](./docs/skills.md) | Откуда skills, allowlist, бэкенды «как у нас» |
+| [docs/brand.md](./docs/brand.md) | Имя **Adamat**: хостишь → участвуешь в развитии |
+| [docs/users.md](./docs/users.md) | Теги хостов (кто крутит Adamat) |
 | [PRIVACY.md](./PRIVACY.md) | Данные и self-host |
 | [SECURITY.md](./SECURITY.md) | Отчёты об уязвимостях |
 
-## Лицензия и приватность
+## Лицензия, бренд и приватность
 
-- **License:** [MIT](./LICENSE) — Copyright (c) 2026 svergio  
+- **License (код):** [LICENSE](./LICENSE) — Copyright (c) 2026 svergio  
+- **Бренд Adamat:** имя не следует из лицензии кода. Хостишь как Adamat → обязан участвовать в развитии upstream и быть в [docs/users.md](./docs/users.md) (тег хоста). Иначе — своё название. Подробности: [docs/brand.md](./docs/brand.md).  
 - **Privacy:** [PRIVACY.md](./PRIVACY.md) — self-hosted: оператор инстанса отвечает за данные пользователей  
 - **Security:** [SECURITY.md](./SECURITY.md)
