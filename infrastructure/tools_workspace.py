@@ -83,7 +83,18 @@ _BASH_TIMEOUT_MAX_CHAT_MAX = 120
 
 
 def _workspace_uid(user_id: str | int) -> str:
-    return re.sub(r"[^0-9A-Za-z_-]", "_", str(user_id).strip()) or "anon"
+    """Stable workspace folder name. Numeric ids prefer int() to drop path taint."""
+    raw = str(user_id).strip()
+    try:
+        return str(int(raw))
+    except ValueError:
+        cleaned = re.sub(r"[^0-9A-Za-z_-]", "_", raw)
+        cleaned = os.path.basename(cleaned)
+        if not cleaned or cleaned in (".", "..") or not re.fullmatch(
+            r"[0-9A-Za-z_-]+", cleaned
+        ):
+            return "anon"
+        return cleaned
 
 
 def workspace_root(user_id: str | int, *, data_dir: Path | None = None) -> Path:
@@ -104,14 +115,9 @@ def workspace_root(user_id: str | int, *, data_dir: Path | None = None) -> Path:
         )
     base_res = base.resolve()
     uid = _workspace_uid(user_id)
-    # uid is charset-sanitized; reject any residual traversal before filesystem use
-    if not uid or uid in (".", "..") or "/" in uid or "\\" in uid:
-        uid = "anon"
-    root = (base_res / uid).resolve()
-    try:
-        root.relative_to(base_res)
-    except ValueError as exc:
-        raise ValueError("workspace path escapes base") from exc
+    root = base_res.joinpath(uid).resolve()
+    if os.path.commonpath([str(base_res), str(root)]) != str(base_res):
+        raise ValueError("workspace path escapes base")
     return root
 
 
