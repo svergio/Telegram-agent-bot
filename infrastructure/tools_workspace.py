@@ -372,6 +372,74 @@ def ensure_workspace(user_id: str | int, *, data_dir: Path | None = None) -> Pat
     return root
 
 
+def wipe_user_workspace(
+    user_id: str | int,
+    *,
+    data_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Remove all host workspace files for the user and best-effort clear sandbox mirror."""
+    root = workspace_root(user_id, data_dir=data_dir)
+    removed_entries = 0
+    if root.is_dir():
+        root_res = root.resolve()
+        for child in list(root.iterdir()):
+            try:
+                child.resolve().relative_to(root_res)
+            except ValueError:
+                continue
+            try:
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child, ignore_errors=True)
+                    removed_entries += 1
+                elif child.is_file() or child.is_symlink():
+                    child.unlink(missing_ok=True)
+                    removed_entries += 1
+            except OSError as exc:
+                log.warning("wipe_user_workspace host unlink failed: %s", exc)
+    ensure_workspace(user_id, data_dir=data_dir)
+
+    sandbox_ok = False
+    if _sandbox_container_running():
+        docker = _docker_bin()
+        name = _sandbox_container_name()
+        wd = _container_workdir(user_id)
+        if docker and name and wd.startswith("/workspace/"):
+            script = (
+                "import pathlib, shutil\n"
+                f"p = pathlib.Path({wd!r})\n"
+                "if p.is_dir():\n"
+                "    for c in list(p.iterdir()):\n"
+                "        if c.is_dir() and not c.is_symlink():\n"
+                "            shutil.rmtree(c, ignore_errors=True)\n"
+                "        else:\n"
+                "            try:\n"
+                "                c.unlink(missing_ok=True)\n"
+                "            except OSError:\n"
+                "                pass\n"
+                "for sub in ('scripts', 'downloads', 'inbox'):\n"
+                "    (p / sub).mkdir(parents=True, exist_ok=True)\n"
+                "print('ok')\n"
+            )
+            try:
+                proc = subprocess.run(
+                    [docker, "exec", name, "python3", "-c", script],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                sandbox_ok = proc.returncode == 0 and "ok" in (proc.stdout or "")
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                log.warning("wipe_user_workspace sandbox clear failed: %s", exc)
+
+    return {
+        "ok": True,
+        "removed_entries": removed_entries,
+        "sandbox_cleared": sandbox_ok,
+        "root": str(root),
+    }
+
+
 def _gc_old_files(root: Path) -> None:
     cutoff = time.time() - _GC_MAX_AGE_SEC
     root_res = root.resolve()

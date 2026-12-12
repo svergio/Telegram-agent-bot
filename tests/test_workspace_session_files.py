@@ -40,12 +40,8 @@ def test_promote_hydrate_clear_roundtrip(tmp_path: Path, monkeypatch: pytest.Mon
                 )
         return out
 
-    def fake_delete(user_id: int, context_id: str) -> int:
-        keys = [
-            k
-            for k, v in store.items()
-            if v["user_id"] == int(user_id) and (v["meta"] or {}).get("context_id") == context_id
-        ]
+    def fake_delete_user(user_id: int) -> int:
+        keys = [k for k, v in store.items() if v["user_id"] == int(user_id)]
         for k in keys:
             del store[k]
         return len(keys)
@@ -57,7 +53,7 @@ def test_promote_hydrate_clear_roundtrip(tmp_path: Path, monkeypatch: pytest.Mon
         "infrastructure.postgres_db.save_media_blob", fake_save
     )
     monkeypatch.setattr(wsf, "list_media_for_context", fake_list)
-    monkeypatch.setattr(wsf, "delete_media_blobs_for_context", fake_delete)
+    monkeypatch.setattr(wsf, "delete_media_blobs_for_user", fake_delete_user)
     monkeypatch.setenv("TELEGRAM_BOT_WORKSPACE_DIR", str(tmp_path / "ws"))
 
     uid = 4242
@@ -79,9 +75,11 @@ def test_promote_hydrate_clear_roundtrip(tmp_path: Path, monkeypatch: pytest.Mon
 
     cleared = wsf.clear_workspace_for_context(uid, ctx, data_dir=tmp_path)
     assert cleared["deleted_blobs"] == 1
-    assert cleared["removed_files"] == 1
+    assert cleared["removed_files"] >= 1
     assert not f.exists()
     assert not store
+    # Scratch memory must go too (not only promoted blobs).
+    assert wsf.read_workspace_state(uid, data_dir=tmp_path) == {}
 
 
 def test_sandbox_write_uses_docker_when_ready(
@@ -219,3 +217,33 @@ def test_clear_session_calls_workspace_clear(
 
     session_repo.clear_session(99, "mode_4", data_dir=tmp_path)
     assert called == [(99, "mode_4")]
+
+
+def test_wipe_clears_scratch_not_just_blobs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from infrastructure import tools_workspace as ws
+    from infrastructure import workspace_session_files as wsf
+
+    monkeypatch.setenv("TELEGRAM_BOT_WORKSPACE_DIR", str(tmp_path / "ws"))
+    monkeypatch.setenv("CODE_SANDBOX_REQUIRE", "0")
+    monkeypatch.setattr(ws, "_sandbox_container_running", lambda: False)
+    monkeypatch.setattr("infrastructure.postgres_db.postgres_enabled", lambda: False)
+
+    uid = 55
+    root = ws.ensure_workspace(uid, data_dir=tmp_path)
+    (root / "scripts" / "state.json").write_text(
+        '{"era":{"4C":{"m3h":97}}}', encoding="utf-8"
+    )
+    (root / "scripts" / "content.md").write_text("# draft\n", encoding="utf-8")
+    (root / "downloads" / "report.docx").write_bytes(b"PK\x03\x04fake")
+
+    out = wsf.clear_workspace_for_context(uid, "mode_4", data_dir=tmp_path)
+    assert out["ok"] is True
+    assert out["removed_files"] >= 1
+    assert wsf.read_workspace_state(uid, data_dir=tmp_path) == {}
+    assert not (root / "scripts" / "content.md").exists()
+    assert not (root / "downloads" / "report.docx").exists()
+    # Empty layout recreated for next turn.
+    assert (root / "scripts").is_dir()
+    assert (root / "downloads").is_dir()

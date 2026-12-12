@@ -320,38 +320,44 @@ def delete_media_blobs_for_context(user_id: int, context_id: str) -> int:
         return 0
 
 
+def delete_media_blobs_for_user(user_id: int) -> int:
+    """Drop all media_blobs for user — workspace is shared across contexts on disk."""
+    from infrastructure.postgres_db import db_cursor, postgres_enabled
+
+    if not postgres_enabled():
+        return 0
+    try:
+        with db_cursor(user_id=int(user_id), is_admin=False) as cur:
+            cur.execute(
+                "DELETE FROM media_blobs WHERE user_id = %s",
+                (int(user_id),),
+            )
+            return int(cur.rowcount or 0)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("delete_media_blobs_for_user failed: %s", exc)
+        return 0
+
+
 def clear_workspace_for_context(
     user_id: int | str,
     context_id: str,
     *,
     data_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Delete PG blobs for context and unlink their rel_paths on disk."""
-    from infrastructure.tools_workspace import workspace_root
+    """Wipe host+sandbox workspace and PG media_blobs for the user.
+
+    Workspace layout is per-user (not per-context), so dialog reset must clear
+    scripts/state.json, content.md, downloads — not only promoted media_blobs.
+    """
+    from infrastructure.tools_workspace import wipe_user_workspace
 
     ctx = (context_id or "").strip()
-    root = workspace_root(user_id, data_dir=data_dir)
-    removed_files = 0
-    items = list_media_for_context(int(user_id), ctx) if ctx else []
-    for item in items:
-        rel = str((item.get("meta") or {}).get("rel_path") or "").replace("\\", "/").lstrip("/")
-        if not rel or ".." in rel.split("/"):
-            continue
-        dest = (root / rel).resolve()
-        try:
-            dest.relative_to(root.resolve())
-        except ValueError:
-            continue
-        try:
-            if dest.is_file():
-                dest.unlink(missing_ok=True)
-                removed_files += 1
-        except OSError:
-            pass
-    deleted_blobs = delete_media_blobs_for_context(int(user_id), ctx) if ctx else 0
+    wipe = wipe_user_workspace(user_id, data_dir=data_dir)
+    deleted_blobs = delete_media_blobs_for_user(int(user_id))
     return {
         "ok": True,
         "context_id": ctx,
-        "removed_files": removed_files,
+        "removed_files": int(wipe.get("removed_entries") or 0),
         "deleted_blobs": deleted_blobs,
+        "sandbox_cleared": bool(wipe.get("sandbox_cleared")),
     }

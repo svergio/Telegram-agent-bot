@@ -2865,7 +2865,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             active_context_id=ctx,
         )
         await update.message.reply_text(
-            "Контекст для модели очищен (история + память чата). "
+            "Контекст для модели очищен (история + память чата + файлы workspace/песочницы). "
             "Режим сохранён. Сообщения в Telegram остаются — это лента чата.",
             reply_markup=_dialog_keyboard_for(user_id, ui_mode, context)
             if ui_mode in (2, 4)
@@ -3783,7 +3783,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             active_context_id=ctx,
         )
         await q.message.reply_text(
-            "Контекст для модели очищен (история + память чата). "
+            "Контекст для модели очищен (история + память чата + файлы workspace/песочницы). "
             "Режим сохранён. Сообщения в Telegram остаются — это лента чата.",
             reply_markup=_dialog_keyboard_for(uid, ui_mode, context)
             if ui_mode in (2, 4)
