@@ -40,6 +40,7 @@ def _no_live_llm(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
         monkeypatch.setattr(cfg, "probe_api_base", lambda *_a, **_k: False)
         monkeypatch.setattr(cfg, "jev_enabled", lambda: False)
     except Exception:
+        # Optional: config may be unavailable in narrow test imports.
         pass
     node = request.node.nodeid
     skip_llm_stub = "test_local_models.py" in node or "test_prompt_cache.py" in node
@@ -53,6 +54,7 @@ def _no_live_llm(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
                 lambda *a, **k: {"ok": False, "ready": [], "error": "offline-tests"},
             )
         except Exception:
+            # Optional: local_llm unused by some unit modules.
             pass
     try:
         import infrastructure.jev_client as jev_client
@@ -61,6 +63,7 @@ def _no_live_llm(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
         if "test_jev_integration.py" not in node:
             monkeypatch.setattr(jev_client, "jev_can_run_without_thrash", lambda **_: False)
     except Exception:
+        # Optional: jev_client unused by some unit modules.
         pass
     yield
 
