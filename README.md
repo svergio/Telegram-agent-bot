@@ -10,7 +10,7 @@
 
 Документы для открытия репо: [LICENSE](./LICENSE) (MIT) · [PRIVACY.md](./PRIVACY.md) · [SECURITY.md](./SECURITY.md).
 
-Telegram-бот с агентным harness: режимы (напоминания / Obsidian / умный чат / MAX), многошаговые tool-вызовы, план + clarify, картинки, deep research, sandbox-код, workspace-файлы, paywall/квоты. Работает с любым **OpenAI-совместимым** endpoint (llama-swap / oMLX, Ollama, LM Studio, vLLM, OpenRouter и т.п.).
+Telegram-бот с агентным harness: режимы (напоминания / Obsidian / умный чат / MAX), многошаговые tool-вызовы, план + clarify, картинки, deep research, sandbox-код, workspace-файлы. Две редакции одного дерева — **paywall** (квоты/магазин) и **personal** (безлимит) — через `BOT_EDITION` и [`AccessPolicy`](./docs/editions.md). Работает с любым **OpenAI-совместимым** endpoint (llama-swap / oMLX, Ollama, LM Studio, vLLM, OpenRouter и т.п.).
 
 ## Скриншоты
 
@@ -25,10 +25,12 @@ Reply-клавиатура режимов / памяти / deep research: ![Sess
 ```text
 Telegram update
   → handlers / thinking UI
+  → AccessPolicy.can_run / consume   (paywall quotas or personal unlimited)
   → mode_orchestrator (режим, triage, system prompt, tools)
   → agent_harness (LangGraph agent loop, budget, CoT repair, prompt cache key)
   → OpenAI-compatible /v1/chat/completions (+ Jev gates, optional)
   → tools (search, workspace, images, reminders, Obsidian, …)
+  → usage_tracker (neutral; both editions)
 ```
 
 Управление ходом — **не один completion**, а цикл:
@@ -71,7 +73,7 @@ pip install -r requirements.txt
 
 cp .env.example .env
 # BOT_TOKEN, REGISTRATION_CODE_HASH (или REGISTRATION_CODE), OMLX_BASE_URL / OMLX_API_KEY,
-# DATABASE_URL, REDIS_URL
+# DATABASE_URL, REDIS_URL, BOT_EDITION=paywall|personal
 
 # Optional host paths (skills / OpenOSINT / vault / scrapling):
 cp config/paths.example.json config/paths.json
@@ -87,7 +89,7 @@ python bot.py
 
 ### Docker / GHCR
 
-Две редакции из одного дерева (`main` / `test`) через `BOT_EDITION=paywall|personal`. Образы:
+Две редакции из одного дерева (`main` / `test`) через `BOT_EDITION=paywall|personal` ([docs/editions.md](docs/editions.md)). Образы:
 
 ```text
 ghcr.io/svergio/telegram-agent-bot/bot:paywall-<ver>
@@ -125,7 +127,9 @@ Priority: env (`SECOND_BRAIN_VAULT`, `VAULT_RAG_DB`, `TELEGRAM_BOT_SKILLS_ROOT`,
 | `application/mode_orchestrator.py` | Режимы, system prompts, сборка tools |
 | `infrastructure/agent_harness.py` | Agent loop, gates, prompt cache |
 | `interfaces/telegram_handlers.py` | Telegram UX, clarify / continue |
-| `web/` | Опциональный FastAPI-админ (статус, users, jobs, calendar) |
+| `web/` | Опциональный FastAPI-админ (статус, users, jobs, calendar; `/partners` только paywall) |
+| `domain/access.py` | AccessPolicy factory (`BOT_EDITION`) |
+| `infrastructure/policy_*.py` | UnlimitedPolicy / QuotaPolicy |
 
 ### Внешние зависимости
 
@@ -176,20 +180,25 @@ Allowlist / preload: [`infrastructure/bot_skills.py`](./infrastructure/bot_skill
 
 | Ветка | Назначение |
 |---|---|
-| `main` | Стабильная линия |
-| `test` | Эксперименты и прогоны перед merge в `main` |
+| `main` | Стабильная линия, источник тегов `v*` |
+| `test` | Фиксы и прогоны перед merge в `main` |
+
+Редакции **не** ветки: `BOT_EDITION=paywall|personal` из одного checkout ([docs/editions.md](./docs/editions.md)).
 
 ## Тесты
 
 ```bash
 .venv/bin/python -m pytest tests/ -q --tb=line
-# CI offline subset: ~181 passed (skips redis/live/LLM-hang cases)
+# CI: matrix BOT_EDITION=paywall|personal (skips redis/live/LLM-hang cases)
+BOT_EDITION=personal PAYWALL_ENABLED=0 .venv/bin/python -m pytest tests/test_edition_isolation.py -q
 ```
 
 ## Документация
 
 | Документ | Тема |
 |---|---|
+| [docs/editions.md](./docs/editions.md) | AccessPolicy, paywall vs personal, «Сбросить», CI isolation |
+| [docs/release.md](./docs/release.md) | GHCR tags, publish flow |
 | [docs/skills.md](./docs/skills.md) | Откуда skills, allowlist, backends «как у нас» |
 | [PRIVACY.md](./PRIVACY.md) | Данные и self-host |
 | [SECURITY.md](./SECURITY.md) | Отчёты об уязвимостях |

@@ -25,5 +25,6 @@ Do not enable plain invites on a public paywall instance. Rotate the invite if i
 - Treat connected LLM and tool endpoints as data processors: prompts may leave your machine.
 - Keep Postgres/Redis and workspace directories off public disk shares.
 - Rotate `BOT_TOKEN` and API keys if they appear in logs or chat exports.
-- OpenOSINT: when `PAYWALL_ENABLED=1`, daily calls are capped by `OPENOSINT_DAILY_LIMIT` (default 20) per user; calls are audit-logged.
-- Admin HTTP API must not echo exception strings to clients; check server logs for details.
+- OpenOSINT: when `PAYWALL_ENABLED=1` / `BOT_EDITION=paywall`, daily calls are capped by `OPENOSINT_DAILY_LIMIT` (default 20) per user; calls are audit-logged.
+- Personal builds (`BOT_EDITION=personal`) must not import shop/upsell billing modules; see [docs/editions.md](docs/editions.md).
+- Admin HTTP API must not echo exception strings to clients; check server logs for details. `/partners` is paywall-only.

@@ -52,9 +52,11 @@ Depending on configuration, an instance may process:
 
 Defaults are deployment-specific. Operators should set retention for sessions, logs, workspaces, and backups, and document deletion (e.g. in-bot «Сбросить» / clear context, and server-side wipe).
 
+In-bot **«Сбросить»** clears model session history, chat RAG memory, agent plans, the user’s **workspace files** (host + sandbox mirror, including `scripts/state.json` / drafts / downloads), and related `media_blobs`. Telegram chat messages in the client UI are **not** deleted.
+
 ## Rights of end users / Права субъекта
 
-Contact the **instance operator** (`LEGAL_CONTACT`). Typical requests: access, deletion of chat memory/reminders/profile metering, withdrawal of consent (may terminate service access), export where feasible. In-bot «Сбросить» / clear context removes dialog memory for that context; full wipe is server-side. The open-source project cannot delete data on instances it does not operate.
+Contact the **instance operator** (`LEGAL_CONTACT`). Typical requests: access, deletion of chat memory/reminders/profile metering, withdrawal of consent (may terminate service access), export where feasible. In-bot «Сбросить» clears dialog memory and workspace files for that user (see Retention); profile metering / Postgres account rows and Telegram UI history may still need an operator-side wipe. The open-source project cannot delete data on instances it does not operate.
 
 ## Children
 

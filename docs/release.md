@@ -7,7 +7,7 @@
 | `test` | Integration / staging |
 | `main` | Release source for tags `v*` |
 
-Editions are **not** separate git branches. One tree, two artifacts via `BOT_EDITION` / Docker `EDITION`.
+Editions are **not** separate git branches. One tree, two artifacts via `BOT_EDITION` / Docker `EDITION`. Policy details: [editions.md](./editions.md).
 
 ## Editions
 
