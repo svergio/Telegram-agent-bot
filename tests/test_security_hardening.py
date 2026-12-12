@@ -81,12 +81,11 @@ def test_bonus_pool_usable_when_window_full(tmp_profiles_bonus):
 
 
 @pytest.fixture
-def tmp_profiles_bonus(monkeypatch, tmp_path):
+def tmp_profiles_bonus(monkeypatch, tmp_path, enable_paywall_edition):
     from domain import user_profile
 
     path = tmp_path / "user_profiles.json"
     monkeypatch.setattr(user_profile, "USER_PROFILES_FILE", path)
-    monkeypatch.setenv("PAYWALL_ENABLED", "1")
     monkeypatch.setenv("PAYWALL_LIMIT_SMART", "5")
     monkeypatch.setenv("PAYWALL_WINDOW_HOURS", "5")
     monkeypatch.delenv("DATABASE_URL", raising=False)
