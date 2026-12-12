@@ -19,7 +19,7 @@ except ImportError:
         return func
 
 from application import reminder_use_case
-from domain.user_profile import check_quota, consume_quota
+from domain.access import get_access_policy
 from infrastructure import reminder_repo, user_rag
 
 
@@ -50,10 +50,10 @@ def build_internal_tools(ctx: InternalToolsContext) -> list:
         return json.dumps(payload, ensure_ascii=False)
 
     def _reminder_quota_error() -> str | None:
-        ok, msg = check_quota(uid, "reminders")
-        if ok:
+        gate = get_access_policy().can_run(uid, "reminders")
+        if gate.ok:
             return None
-        return msg or "Дневной лимит напоминаний исчерпан."
+        return gate.message or "Дневной лимит напоминаний исчерпан."
 
     @tool
     def create_reminder(trigger_at: str, message: str) -> str:
@@ -76,7 +76,7 @@ def build_internal_tools(ctx: InternalToolsContext) -> list:
             {"type": "tool", "name": "create_reminder", "text": message},
             index_user_rag=True,
         )
-        consume_quota(uid, "reminders")
+        get_access_policy().consume(uid, "reminders")
         return json.dumps(
             {"ok": True, "id": rid, "kind": rec["kind"], "trigger_at": rec["trigger_at"]},
             ensure_ascii=False,
@@ -100,7 +100,7 @@ def build_internal_tools(ctx: InternalToolsContext) -> list:
             {"type": "tool", "name": "create_timer", "text": message},
             index_user_rag=True,
         )
-        consume_quota(uid, "reminders")
+        get_access_policy().consume(uid, "reminders")
         return json.dumps(
             {
                 "ok": True,

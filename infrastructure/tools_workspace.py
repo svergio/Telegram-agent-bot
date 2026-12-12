@@ -166,9 +166,9 @@ def _sandbox_require() -> bool:
     if raw:
         return raw not in ("0", "false", "no", "off")
     try:
-        from config import paywall_enabled
+        from domain.access import get_access_policy
 
-        if paywall_enabled():
+        if get_access_policy().paywall_active():
             return True
     except Exception:
         pass

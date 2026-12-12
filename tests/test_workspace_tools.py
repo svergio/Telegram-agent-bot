@@ -140,4 +140,5 @@ def test_build_workspace_tool_names(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         "workspace_run",
         "workspace_download",
         "workspace_send",
+        "workspace_state_patch",
     }

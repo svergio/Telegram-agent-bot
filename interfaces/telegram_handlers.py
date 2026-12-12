@@ -24,12 +24,11 @@ from application.mode_orchestrator import (
     set_ui_mode,
 )
 from domain import auth
+from domain.access import get_access_policy
 from domain.user_profile import (
     _max_active,
     accept_tos,
     apply_referral,
-    check_quota,
-    consume_quota,
     ensure_ref_link_created,
     format_limits_compact,
     format_quota_badge,
@@ -47,15 +46,12 @@ from domain.user_profile import (
     tariff_label,
     toggle_debug_tools,
 )
-from domain import shop as shop_mod
-from domain import upsell as upsell_mod
 from config import (
     chat_model,
     legal_contact,
     partner_rate_percent,
     partner_withdraw_min_rub,
     payment_url,
-    paywall_enabled,
     paywall_ref_bonus_images,
     paywall_ref_bonus_max,
     paywall_ref_bonus_smart,
@@ -63,7 +59,6 @@ from config import (
     product_name,
     profile_banner_path,
     terms_url,
-    tos_required,
     tos_version,
 )
 from telegram.constants import ParseMode
@@ -653,8 +648,8 @@ def _build_profile_card(
         rem_count=rem_count,
         tariff_short=tariff_label(prof, short=True),
         limits_compact=format_limits_compact(prof),
-        is_vip=bool(prof.get("is_vip")) or not paywall_enabled(),
-        show_paywall=paywall_enabled(),
+        is_vip=bool(prof.get("is_vip")) or not get_access_policy().paywall_active(),
+        show_paywall=get_access_policy().paywall_active(),
         balance_rub=balance,
     )
     return text, markup
@@ -733,7 +728,7 @@ async def _send_tos_screen(
 
 async def _require_tos(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     """Return True if the user is blocked pending ToS acceptance."""
-    if not tos_required():
+    if not get_access_policy().tos_required():
         return False
     user = update.effective_user
     if not user:
@@ -1083,7 +1078,7 @@ async def _send_partner_qr(
         return
     ensure_ref_link_created(user.id)
     link = referral_link(user.id, _bot_username(context))
-    png = shop_mod.build_referral_qr_png(link)
+    png = get_access_policy().build_referral_qr_png(link)
     if not png:
         await context.bot.send_message(chat_id=chat.id, text=f"QR недоступен. Ссылка:\n{link}")
         return
@@ -1481,7 +1476,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if user_id:
         get_or_create_profile(user_id, _username_of(update))
     brand = product_name()
-    if paywall_enabled():
+    policy = get_access_policy()
+    if policy.paywall_active():
         prefix = (
             f"<b>Добро пожаловать в {_html_escape(brand)}</b>\n"
             "<i>Персональный ИИ: умный чат, глубокий поиск, проверка кода и заметки.</i>\n"
@@ -1493,7 +1489,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "<i>Персональный ИИ: умный чат, глубокий поиск, проверка кода и заметки.</i>"
         )
     args = list(getattr(context, "args", None) or [])
-    if args and user_id and paywall_enabled():
+    if args and user_id and policy.paywall_active():
         raw = str(args[0] or "").strip()
         if raw.startswith("ref_"):
             try:
@@ -2554,12 +2550,13 @@ async def _run_user_task(
         debug_tools = bool(prof.get("debug_tools_enabled")) or bool(ud.get("debug_tools_enabled"))
         animator = ThinkingAnimator(context.bot, chat_id, debug_tools=debug_tools)
         await animator.start()
+        policy = get_access_policy()
         if quota_kind:
-            ok_q, err_q = check_quota(user_id, quota_kind)
-            if not ok_q:
+            gate = policy.can_run(user_id, quota_kind)
+            if not gate.ok:
                 await animator.stop(delete_status=True, keep_log=False)
-                payload = upsell_mod.exhausted_payload(user_id, quota_kind, err_q or "")
-                lead = err_q or quota_exhausted_message(quota_kind)
+                payload = policy.exhausted_payload(user_id, quota_kind, gate.message or "")
+                lead = gate.message or quota_exhausted_message(quota_kind)
                 markup = exhausted_inline_keyboard(
                     free_reset=bool(payload.get("free_reset")),
                     layer=str(payload.get("layer") or "day"),
@@ -2650,13 +2647,13 @@ async def _run_user_task(
                 follow = batcher.drain_followup(user_id)
                 if not follow:
                     if outcome.ok and quota_kind:
-                        consume_quota(user_id, quota_kind)
+                        policy.consume(user_id, quota_kind)
                         mark_referral_trial(user_id)
-                        nudge = upsell_mod.low_quota_nudge(user_id, quota_kind)
+                        nudge = policy.low_quota_nudge(user_id, quota_kind)
                         if not nudge:
-                            nudge = upsell_mod.after_turn_nudge(user_id)
+                            nudge = policy.after_turn_nudge(user_id)
                         else:
-                            upsell_mod.note_turn(user_id)
+                            policy.note_turn(user_id)
                         if nudge and nudge.get("text"):
                             try:
                                 await context.bot.send_message(
@@ -2667,7 +2664,7 @@ async def _run_user_task(
                             except Exception:
                                 pass
                         else:
-                            upsell_mod.note_turn(user_id)
+                            policy.note_turn(user_id)
                     await _deliver_outcome(
                         update,
                         context,
@@ -2709,14 +2706,15 @@ async def _run_user_task(
 
     try:
         if quota_kind:
-            ok_q, err_q = check_quota(user_id, quota_kind)
-            if not ok_q:
-                payload = upsell_mod.exhausted_payload(user_id, quota_kind, err_q or "")
+            policy = get_access_policy()
+            gate = policy.can_run(user_id, quota_kind)
+            if not gate.ok:
+                payload = policy.exhausted_payload(user_id, quota_kind, gate.message or "")
                 markup = exhausted_inline_keyboard(
                     free_reset=bool(payload.get("free_reset")),
                     layer=str(payload.get("layer") or "day"),
                 )
-                lead = err_q or quota_exhausted_message(quota_kind)
+                lead = gate.message or quota_exhausted_message(quota_kind)
                 await _safe_send_message(
                     context.bot,
                     chat_id,
@@ -2776,7 +2774,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         parts = [p.strip() for p in text.replace(":", "|").split("|", 1)]
         method = parts[0] if parts else ""
         details = parts[1] if len(parts) > 1 else ""
-        ok, msg = shop_mod.set_payout_requisites(user_id, method, details)
+        ok, msg = get_access_policy().set_payout_requisites(user_id, method, details)
         await update.message.reply_text(msg)
         await _send_referral_screen(update, context)
         return
@@ -3389,7 +3387,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if data not in {CB_TOS_ACCEPT, CB_TOS_READ, CB_PROFILE_TERMS}:
         user = update.effective_user
-        if user and tos_required() and not has_accepted_tos(user.id):
+        if user and get_access_policy().tos_required() and not has_accepted_tos(user.id):
             await _send_tos_screen(update, context, edit_message=q.message)
             return
 
@@ -3527,7 +3525,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         user = update.effective_user
         if not user:
             return
-        ok, msg = shop_mod.request_withdraw(user.id, to_bot_balance=False)
+        ok, msg = get_access_policy().request_withdraw(user.id, to_bot_balance=False)
         await q.message.reply_text(msg)
         if ok:
             await _send_referral_screen(update, context, edit_message=q.message)
@@ -3537,7 +3535,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         user = update.effective_user
         if not user:
             return
-        ok, msg = shop_mod.request_withdraw(user.id, to_bot_balance=True)
+        ok, msg = get_access_policy().request_withdraw(user.id, to_bot_balance=True)
         await q.message.reply_text(msg)
         await _send_referral_screen(update, context, edit_message=q.message)
         return
@@ -3594,7 +3592,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if not user:
             return
         sku = data[len(CB_SHOP_BUY) :].strip()
-        ok, msg = shop_mod.purchase(user.id, sku)
+        ok, msg = get_access_policy().purchase(user.id, sku)
         await q.message.reply_text(msg)
         if sku.startswith("gift_"):
             await _send_gift_screen(update, context, edit_message=q.message)
@@ -3613,7 +3611,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             amt = int(raw_amt)
         except ValueError:
             amt = 0
-        ok, msg = shop_mod.demo_topup(user.id, amt)
+        ok, msg = get_access_policy().demo_topup(user.id, amt)
         await q.message.reply_text(msg)
         await _send_balance_screen(update, context, edit_message=q.message)
         return
@@ -3639,7 +3637,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if data == CB_UPSELL_SNOOZE:
         user = update.effective_user
         if user:
-            upsell_mod.snooze(user.id)
+            get_access_policy().snooze_upsell(user.id)
         try:
             await q.edit_message_reply_markup(reply_markup=None)
         except Exception:

@@ -87,7 +87,7 @@ python bot.py
 
 ### Docker / GHCR
 
-Две редакции: **paywall** (`paywall-main`) и **personal** (`personal-main`). Образы:
+Две редакции из одного дерева (`main` / `test`) через `BOT_EDITION=paywall|personal`. Образы:
 
 ```text
 ghcr.io/svergio/telegram-agent-bot/bot:paywall-<ver>

@@ -627,6 +627,12 @@ def paywall_inline_keyboard(*, payment_url: str = "") -> InlineKeyboardMarkup:
 
 
 def shop_inline_keyboard() -> InlineKeyboardMarkup:
+    from domain.access import get_access_policy
+
+    if not get_access_policy().paywall_active():
+        return InlineKeyboardMarkup(
+            [[InlineKeyboardButton("Назад в Личный кабинет", callback_data=CB_PROFILE_BACK)]]
+        )
     from domain.shop_catalog import catalog_sections
 
     rows: list[list[InlineKeyboardButton]] = []
@@ -667,6 +673,12 @@ def balance_inline_keyboard() -> InlineKeyboardMarkup:
 
 
 def gift_inline_keyboard() -> InlineKeyboardMarkup:
+    from domain.access import get_access_policy
+
+    if not get_access_policy().paywall_active():
+        return InlineKeyboardMarkup(
+            [[InlineKeyboardButton("Назад в Личный кабинет", callback_data=CB_PROFILE_BACK)]]
+        )
     from domain.shop_catalog import catalog_sections
 
     rows: list[list[InlineKeyboardButton]] = []

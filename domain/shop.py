@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import os
 import secrets
 from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
+
+if os.getenv("BOT_EDITION", "").strip().lower() == "personal" and os.getenv(
+    "ALLOW_PAYWALL_IMPORT_IN_PERSONAL", ""
+).strip() not in {"1", "true", "yes", "on"}:
+    raise RuntimeError("Paywall module imported in personal edition")
 
 from config import partner_rate_percent, partner_withdraw_min_rub
 from domain import user_profile as up
