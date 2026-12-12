@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>{% block title %}Adamat{% endblock %}</title>
+    <title>{% block title %}{{ product_short_name }}{% endblock %}</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
@@ -276,7 +276,7 @@
 </head>
 <body>
     <nav class="topnav">
-        <a class="brand" href="/">Adamat</a>
+        <a class="brand" href="/">{{ product_short_name }}</a>
         <a class="nav-link" href="/" data-nav="/">Overview</a>
         {% if show_partners_nav %}
         <a class="nav-link" href="/partners" data-nav="/partners">Partners</a>

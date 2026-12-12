@@ -13,6 +13,8 @@ from telegram import (
 )
 from telegram.constants import KeyboardButtonStyle
 
+from config import product_name
+
 CB_UI_MODE = "ui_mode:"
 CB_REM_ACCEPT = "rem_accept:"
 CB_REM_CANCEL = "rem_cancel:"
@@ -221,7 +223,7 @@ def mode_menu_keyboard(
         ],
         resize_keyboard=True,
         is_persistent=True,
-        input_field_placeholder="Выберите режим Adamat Agent…",
+        input_field_placeholder=f"Выберите режим {product_name()}…",
     )
 
 
@@ -293,7 +295,7 @@ def dialog_reply_keyboard(
         rows,
         resize_keyboard=True,
         is_persistent=True,
-        input_field_placeholder="Сообщение Adamat Agent…",
+        input_field_placeholder=f"Сообщение {product_name()}…",
     )
 
 
@@ -801,7 +803,10 @@ def referral_inline_keyboard(
                 "https://t.me/share/url?url="
                 + quote(ref_link, safe="")
                 + "&text="
-                + quote("Попробуй Adamat Agent — персональный ИИ, который ищет, пишет код и рисует.", safe="")
+                + quote(
+                    f"Попробуй {product_name()} — персональный ИИ, который ищет, пишет код и рисует.",
+                    safe="",
+                )
             )
             rows.append(
                 [
@@ -874,11 +879,12 @@ def mode_banner(ui_mode: int, *, chat_max: bool = False) -> str:
 
 def mode_intro(ui_mode: int, *, chat_max: bool = False) -> str:
     """First message when entering dialog / toggling MAX — capabilities, no tech ids."""
+    brand = product_name()
     banner = mode_banner(ui_mode, chat_max=chat_max)
     if int(ui_mode) == 4 and chat_max:
         return (
             f"{banner}\n\n"
-            "Я Adamat Agent на полной мощности: ищу в сети, пишу и гоняю код, рисую картинки "
+            f"Я {brand} на полной мощности: ищу в сети, пишу и гоняю код, рисую картинки "
             "(обычные — сразу; аниме — если попросите явно), копаю глубже, без цензуры текста.\n"
             "Можно текстом, голосом, фото, файлом или кружком.\n"
             "Кнопки ниже: обычный чат / глубокий поиск."
@@ -886,7 +892,7 @@ def mode_intro(ui_mode: int, *, chat_max: bool = False) -> str:
     if int(ui_mode) == 4:
         return (
             f"{banner}\n\n"
-            "Я Adamat Agent — думаю, ищу, делаю, напоминаю: отвечаю, пишу код и рисую "
+            f"Я {brand} — думаю, ищу, делаю, напоминаю: отвечаю, пишу код и рисую "
             "обычные картинки.\n"
             "Можно текстом, голосом, фото, файлом или кружком.\n"
             "Нужнее жёстче — включи MAX; для длинного разбора — глубокий поиск."
@@ -894,13 +900,13 @@ def mode_intro(ui_mode: int, *, chat_max: bool = False) -> str:
     if int(ui_mode) in (2, 3):
         return (
             f"{banner}\n\n"
-            "Я Adamat Agent в заметках: ищу по vault и собираю черновики.\n"
+            f"Я {brand} в заметках: ищу по vault и собираю черновики.\n"
             "Можно текстом, голосом, фото, файлом или кружком."
         )
     if int(ui_mode) == 1:
         return (
             f"{banner}\n\n"
-            "Я Adamat Agent на напоминаниях. Список — кнопка «Мои напоминания»."
+            f"Я {brand} на напоминаниях. Список — кнопка «Мои напоминания»."
         )
     return banner
 

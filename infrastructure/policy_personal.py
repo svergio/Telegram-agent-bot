@@ -65,8 +65,12 @@ class UnlimitedPolicy:
         return None
 
     def template_globals(self) -> dict[str, Any]:
+        from config import product_name, product_short_name
+
         return {
             "show_partners_nav": False,
             "paywall_enabled": False,
             "bot_edition": self.edition,
+            "product_name": product_name(),
+            "product_short_name": product_short_name(),
         }

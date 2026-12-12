@@ -25,6 +25,7 @@ from config import (
     paywall_ref_bonus_smart,
     paywall_vip_mult,
     paywall_window_hours,
+    product_short_name,
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -964,7 +965,7 @@ def redeem_code(user_id: int, code: str) -> tuple[bool, str]:
     if vip_code and attempt == vip_code:
         extend_subscription(prof, which="vip", days=30)
         changed = True
-        messages.append("Adamat VIP активирован: ×5 лимитов на 30 дней.")
+        messages.append(f"{product_short_name()} VIP активирован: ×5 лимитов на 30 дней.")
     elif obs_code and attempt == obs_code:
         if not prof.get("obsidian_unlocked"):
             prof["obsidian_unlocked"] = True
@@ -993,14 +994,15 @@ def toggle_debug_tools(user_id: int) -> tuple[bool, bool]:
 
 
 def tariff_label(profile: dict[str, Any], *, short: bool = False) -> str:
+    brand = product_short_name()
     if not paywall_enabled():
-        return "OPEN" if short else "Adamat Open"
+        return "OPEN" if short else f"{brand} Open"
     mult = subscription_mult(profile)
     if mult >= paywall_max_mult():
-        return "MAX" if short else f"Adamat MAX ×{paywall_max_mult()}"
+        return "MAX" if short else f"{brand} MAX ×{paywall_max_mult()}"
     if mult >= paywall_vip_mult() or profile.get("is_vip"):
-        return "VIP" if short else f"Adamat VIP ×{paywall_vip_mult()}"
-    return "FREE" if short else "Adamat Free ×1"
+        return "VIP" if short else f"{brand} VIP ×{paywall_vip_mult()}"
+    return "FREE" if short else f"{brand} Free ×1"
 
 
 def remaining_quotas(profile: dict[str, Any]) -> dict[str, dict[str, int | None]]:

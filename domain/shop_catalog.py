@@ -9,7 +9,7 @@ if os.getenv("BOT_EDITION", "").strip().lower() == "personal" and os.getenv(
 ).strip() not in {"1", "true", "yes", "on"}:
     raise RuntimeError("Paywall module imported in personal edition")
 
-from config import shop_price
+from config import product_short_name, shop_price
 
 
 @dataclass(frozen=True)
@@ -22,8 +22,8 @@ class Sku:
 
 
 _DEFAULTS: dict[str, tuple[str, int, str, dict[str, Any]]] = {
-    "sub_vip_30": ("Adamat VIP ×5 · 30 дней", 540, "sub_vip", {"days": 30}),
-    "sub_max_30": ("Adamat MAX ×20 · 30 дней", 1990, "sub_max", {"days": 30}),
+    "sub_vip_30": ("{brand} VIP ×5 · 30 дней", 540, "sub_vip", {"days": 30}),
+    "sub_max_30": ("{brand} MAX ×20 · 30 дней", 1990, "sub_max", {"days": 30}),
     "pack_smart_20": ("Пакет Умный чат +20/день", 199, "pack", {"smart_chat": 20}),
     "pack_max_10": ("Пакет MAX +10/день", 299, "pack", {"max_chat": 10}),
     "pack_img_15": ("Пакет Генерации +15/день", 349, "pack", {"images": 15}),
@@ -59,7 +59,8 @@ def get_sku(sku_id: str) -> Sku | None:
     meta = _DEFAULTS.get(sku_id)
     if not meta:
         return None
-    title, default_price, kind, effect = meta
+    title_tmpl, default_price, kind, effect = meta
+    title = title_tmpl.format(brand=product_short_name()) if "{brand}" in title_tmpl else title_tmpl
     return Sku(id=sku_id, title=title, price=shop_price(sku_id, default_price), kind=kind, effect=dict(effect))
 
 

@@ -3656,7 +3656,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if data == CB_PROFILE_KEY:
         ud["state"] = "waiting_access_key"
         await q.message.reply_text(
-            "Пришлите промокод или лицензию Adamat (VIP / заметки / GIFT-…) одним сообщением."
+            f"Пришлите промокод или лицензию {product_name()} (VIP / заметки / GIFT-…) одним сообщением."
         )
         return
 

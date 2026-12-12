@@ -142,16 +142,21 @@ def test_system_prompts_nonempty():
     for mode in (1, 2, 3, 4):
         assert system_prompt_for_mode(mode).strip()
 
-def test_identity_in_prompts_by_mode():
-    assert "Adamat Agent" in identity_for_mode(1)
-    assert "Adamat Agent" in identity_for_mode(2)
-    assert "Adamat Agent" in identity_for_mode(4, chat_max=False)
+def test_identity_in_prompts_by_mode(monkeypatch):
+    from config import product_name
+
+    monkeypatch.setenv("PRODUCT_NAME", "TestBot Agent")
+    brand = product_name()
+    assert brand == "TestBot Agent"
+    assert brand in identity_for_mode(1)
+    assert brand in identity_for_mode(2)
+    assert brand in identity_for_mode(4, chat_max=False)
     mx_id = identity_for_mode(4, chat_max=True)
-    assert "Adamat Agent" in mx_id
+    assert brand in mx_id
     assert "цензур" in mx_id.lower() or "MAX" in mx_id
     p4 = system_prompt_for_mode(4, chat_max=False)
     pmax = system_prompt_for_mode(4, chat_max=True)
-    assert "Adamat Agent" in p4[:240]
-    assert "Adamat Agent" in pmax
+    assert brand in p4[:240]
+    assert brand in pmax
     assert "круж" in p4.lower()
     assert "что умеешь" in p4.lower()

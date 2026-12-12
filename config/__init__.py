@@ -641,6 +641,14 @@ def product_name() -> str:
     return env("PRODUCT_NAME", "Adamat Agent").strip() or "Adamat Agent"
 
 
+def product_short_name() -> str:
+    explicit = env("PRODUCT_SHORT_NAME", "").strip()
+    if explicit:
+        return explicit
+    full = product_name()
+    return full.split()[0] if full.split() else full
+
+
 def payment_url() -> str:
     return env("PAYMENT_URL", "").strip()
 

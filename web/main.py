@@ -5,12 +5,14 @@ from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
+from config import product_short_name
 from domain.access import get_access_policy
 
 from .api import _admin_token_ok, _extract_admin_token, require_admin, router as api_router
 from .config import WEB_ADMIN_TOKEN
 
-app = FastAPI(title="Adamat Admin")
+_short = product_short_name()
+app = FastAPI(title=f"{_short} Admin")
 app.include_router(api_router)
 
 _dir = Path(__file__).resolve().parent
