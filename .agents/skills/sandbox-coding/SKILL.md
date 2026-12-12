@@ -1,0 +1,71 @@
+---
+name: sandbox-coding
+description: TDD in bot workspace — RED/GREEN/REFACTOR via workspace_write+workspace_run until PASS. Python/JS/C++. Adapted from Hermes test-driven-development.
+---
+
+# Sandbox coding (TDD)
+
+Source pattern: [Hermes test-driven-development](https://github.com/NousResearch/hermes-agent/blob/main/skills/software-development/test-driven-development/SKILL.md).
+
+## Iron law
+
+No solution code without a failing check first.  
+`exit_code 0` alone is not success if stdout has `FAIL`.
+
+## Cycle (vertical slices — one behavior at a time)
+
+### RED
+
+1. `workspace_write` `scripts/…` with **asserts / PASS-FAIL prints first** (and a stub or missing impl that fails).
+2. `workspace_run` — confirm **FAIL** for the right reason (missing behavior, not a typo).
+
+### GREEN
+
+3. Minimal code to make that check pass. Hardcode OK for one step.
+4. `workspace_run` — all current lines `PASS`.
+
+### REFACTOR
+
+5. Clean names/dupes; keep tests green. Do not add new behavior without a new RED.
+
+Then next behavior: RED→GREEN again. Do **not** write a pile of tests then implement all at once.
+
+## Python (`scripts/*.py`)
+
+```python
+def solve(...):
+    ...
+
+if __name__ == "__main__":
+    assert solve(...) == expected
+    print("PASS example1")
+```
+
+Exact math / quick probes mid-loop → `jupyter_exec` (`jupyter-python`); keep durable solution in `scripts/`.
+
+## JavaScript (`scripts/*.js`)
+
+```js
+function assertEq(a, b, name) {
+  if (a !== b) { console.log("FAIL " + name); process.exitCode = 1; return; }
+  console.log("PASS " + name);
+}
+```
+
+## Hard O(log) / homework
+
+- Slow oracle first + asserts on examples/edges.
+- Then fast algorithm; keep the same asserts.
+- Do **not** google the answer instead of running asserts.
+
+## Median of two sorted arrays (sketch)
+
+- Binary search partition on the **smaller** array.
+- `max(leftA, leftB) <= min(rightA, rightB)`; ±inf sentinels.
+- PASS at least: `[1,3]+[2]→2.0`, `[1,2]+[3,4]→2.5`, empty side.
+
+## Tools
+
+- `workspace_write` / `edit` / `read` / `run`
+- MAX: `workspace_bash`, `workspace_install` if a package is missing
+- User-facing answer = final method/code after green — not a Тест/PASS meta-table
