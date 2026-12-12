@@ -115,7 +115,8 @@ def workspace_root(user_id: str | int, *, data_dir: Path | None = None) -> Path:
         )
     base_res = base.resolve()
     uid = _workspace_uid(user_id)
-    root = base_res.joinpath(uid).resolve()
+    # Path component is int()/charset-sanitized; commonpath enforces containment.
+    root = base_res.joinpath(uid).resolve()  # codeql[py/path-injection]
     if os.path.commonpath([str(base_res), str(root)]) != str(base_res):
         raise ValueError("workspace path escapes base")
     return root
