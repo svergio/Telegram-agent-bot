@@ -8,10 +8,25 @@ ENV BOT_EDITION=${EDITION} \
 
 WORKDIR /app
 
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        docker.io \
+        ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir \
+      --index-url https://download.pytorch.org/whl/cpu \
+      --extra-index-url https://pypi.org/simple \
+      torch \
+    && pip install --no-cache-dir -r requirements.txt
 
 COPY . .
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+  CMD python -c "import config; import redis"
 
 LABEL org.opencontainers.image.title="Telegram Agent Bot" \
       org.opencontainers.image.description="Adamat Telegram agent (${EDITION})" \

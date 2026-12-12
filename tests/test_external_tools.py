@@ -11,9 +11,10 @@ os.environ.setdefault("BOT_TOKEN", "test-token")
 os.environ.setdefault("PASSWORD", "test-password")
 
 
-def test_web_search_searx_success() -> None:
+def test_web_search_searx_success(monkeypatch) -> None:
     from infrastructure import tools_external as ext
 
+    monkeypatch.setenv("SEARXNG_URL", "http://127.0.0.1:4000")
     payload = {
         "results": [
             {"title": "A", "url": "https://a.example", "content": "alpha"},

@@ -8,10 +8,7 @@ import json
 import logging
 import mimetypes
 import ssl
-import subprocess
-import tempfile
 import urllib.request
-from pathlib import Path
 from typing import Any
 
 from config import (
@@ -54,41 +51,8 @@ def resize_jpeg_bytes(
             buf = io.BytesIO()
             im.save(buf, format="JPEG", quality=quality, optimize=True)
             return buf.getvalue()
-    except Exception:
-        pass
-    path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(suffix=".img", delete=False) as tmp:
-            tmp.write(data)
-            path = Path(tmp.name)
-        with tempfile.TemporaryDirectory(prefix="vlm-resize-") as td:
-            out = Path(td) / "out.jpg"
-            cmd = [
-                "sips",
-                "-s",
-                "format",
-                "jpeg",
-                "-s",
-                "formatOptions",
-                str(max(30, min(quality, 90))),
-                "--resampleHeightWidthMax",
-                str(max_edge),
-                str(path),
-                "--out",
-                str(out),
-            ]
-            subprocess.run(cmd, check=True, capture_output=True, timeout=60)
-            out_data = out.read_bytes()
-            if out_data:
-                return out_data
     except Exception as exc:
-        logging.warning("vlm resize fallback failed %s: %s", source_name, exc)
-    finally:
-        if path and path.exists():
-            try:
-                path.unlink()
-            except OSError:
-                pass
+        logging.warning("vlm Pillow resize failed %s: %s", source_name, exc)
     if len(data) > 900_000:
         raise RuntimeError(f"image too large without Pillow resize: {len(data)} bytes")
     return data

@@ -1,0 +1,157 @@
+# Private tool sidecars (svergio forks / local images).
+#   docker-compose -f docker/docker-compose.yml -f docker/docker-compose.tools.yml up -d --build
+# Mac with local-llm-agent/tools checkout:
+#   ... -f docker/docker-compose.tools.local.yml up -d --build
+
+services:
+  searxng:
+    image: searxng/searxng:latest
+    environment:
+      SEARXNG_BASE_URL: http://searxng:8080/
+      SEARXNG_SECRET: ${SEARXNG_SECRET:-change-me-searxng-web-secret-key-32b}
+    volumes:
+      - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  searxng-images:
+    image: searxng/searxng:latest
+    environment:
+      SEARXNG_BASE_URL: http://searxng-images:8080/
+      SEARXNG_SECRET: ${SEARXNG_IMAGES_SECRET:-change-me-searxng-images-secret-32}
+    volumes:
+      - ./searxng/settings-images.yml:/etc/searxng/settings.yml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  scrapling:
+    build:
+      context: https://github.com/svergio/Scrapling.git#main
+      dockerfile: Dockerfile
+    image: scrapling-local:dev
+    environment:
+      SCRAPLING_MCP_AUTH_TOKEN: ${SCRAPLING_MCP_AUTH_TOKEN:-docker-scrapling-token}
+    command:
+      - mcp
+      - --http
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8000"
+      - --auth-token
+      - ${SCRAPLING_MCP_AUTH_TOKEN:-docker-scrapling-token}
+      - --allowed-host
+      - scrapling:8000
+      - --allowed-host
+      - bot
+      - --allowed-host
+      - "*"
+    restart: unless-stopped
+
+  playwright-mcp:
+    build:
+      context: https://github.com/svergio/playwright-mcp.git#main
+      dockerfile: Dockerfile
+      args:
+        NODE_VERSION: "26.15.0"
+    image: playwright-mcp-local:dev
+    init: true
+    shm_size: "1gb"
+    command:
+      - --headless
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8931"
+      - --allowed-hosts
+      - "*"
+    restart: unless-stopped
+
+  jupyter:
+    build:
+      context: https://github.com/svergio/jupyter-analytics.git#main
+      dockerfile: Dockerfile
+    image: jupyter-analytics-local:dev
+    environment:
+      JUPYTER_TOKEN: ${JUPYTER_TOKEN:-docker-jupyter-token}
+      DUCKDB_PATH: /home/jovyan/work/analytics.duckdb
+    volumes:
+      - jupyter_work:/home/jovyan/work
+    restart: unless-stopped
+
+  jupyter-mcp:
+    build:
+      context: https://github.com/svergio/jupyter-mcp-server.git#main
+      dockerfile: Dockerfile
+    image: jupyter-mcp-local:dev
+    environment:
+      JUPYTER_URL: http://jupyter:8888
+      JUPYTER_TOKEN: ${JUPYTER_TOKEN:-docker-jupyter-token}
+      HOST: "0.0.0.0"
+      ALLOW_IMG_OUTPUT: "true"
+      INSECURE_MCP_NOAUTH: "true"
+    command:
+      - --transport
+      - streamable-http
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "4040"
+      - --jupyter-url
+      - http://jupyter:8888
+      - --jupyter-token
+      - ${JUPYTER_TOKEN:-docker-jupyter-token}
+      - --insecure-mcp-noauth
+      - --jupyterlab
+      - "true"
+    depends_on:
+      - jupyter
+    restart: unless-stopped
+
+  duckdb-mcp:
+    build:
+      context: https://github.com/svergio/duckdb-mcp.git#main
+      dockerfile: Dockerfile
+    image: duckdb-mcp-local:dev
+    environment:
+      MCP_HOST: "0.0.0.0"
+      MCP_PORT: "8000"
+    volumes:
+      - jupyter_work:/data
+    command:
+      - --transport
+      - http
+      - --db-path
+      - /data/analytics.duckdb
+      - --read-write
+    depends_on:
+      - jupyter
+    restart: unless-stopped
+
+  openosint:
+    build:
+      context: https://github.com/svergio/OpenOSINT.git#main
+      dockerfile: Dockerfile
+    image: openosint-local:dev
+    container_name: openosint
+    environment:
+      OPENOSINT_ALLOWED_HOSTS: "localhost,127.0.0.1,openosint,bot"
+      OPENOSINT_ALLOW_ACTIVE: "0"
+      OPENOSINT_SETUP_TOKEN: ${OPENOSINT_SETUP_TOKEN:-}
+    volumes:
+      - openosint_data:/data
+      - openosint_reports:/app/reports
+    restart: unless-stopped
+
+volumes:
+  jupyter_work:
+  openosint_data:
+  openosint_reports:

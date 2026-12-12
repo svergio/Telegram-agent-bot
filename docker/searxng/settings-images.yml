@@ -1,0 +1,43 @@
+use_default_settings: true
+
+general:
+  instance_name: searxng-images
+
+search:
+  safe_search: 1
+  autocomplete: ""
+  default_lang: ru-RU
+  formats:
+    - html
+    - json
+
+server:
+  port: 8080
+  bind_address: 0.0.0.0
+  secret_key: "change-me-searxng-images"
+  image_proxy: true
+  limiter: false
+
+engines:
+  - name: bing images
+    engine: bing_images
+    disabled: false
+  - name: google images
+    engine: google_images
+    disabled: false
+  - name: duckduckgo images
+    engine: duckduckgo
+    categories: images
+    disabled: false
+  - name: brave.images
+    engine: brave
+    categories: images
+    disabled: false
+  - name: qwant images
+    engine: qwant
+    categories: images
+    disabled: false
+  - name: wikimedia
+    engine: wikicommons
+    categories: images
+    disabled: false

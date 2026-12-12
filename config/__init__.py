@@ -55,8 +55,7 @@ DEFAULT_CHAT_MODEL_MAX = "qwen4-35b-uncensored"
 DEFAULT_IMAGE_QWEN = "qwen-image-turbo"
 DEFAULT_IMAGE_ANIME = "sdxl-anime"
 DEFAULT_VISION_MODEL = "qwen25-vl-7b"
-# Installed gigaam package supports v1/v2 ids (not v4_*). Prefer v2_rnnt.
-DEFAULT_STT_MODEL = "v2_rnnt"
+DEFAULT_STT_MODEL = "whisper-1"
 VLM_MAX_EDGE = int(os.getenv("VLM_MAX_EDGE", "1280") or 1280)
 VLM_JPEG_QUALITY = int(os.getenv("VLM_JPEG_QUALITY", "70") or 70)
 VIDEO_NOTE_MAX_FRAMES = int(os.getenv("VIDEO_NOTE_MAX_FRAMES", "8") or 8)
@@ -185,17 +184,15 @@ def scrapling_bin_path() -> Path:
     raw = path_from_config("scrapling_bin", env_names=("SCRAPLING_CLI",))
     if raw:
         return Path(raw).expanduser()
-    candidates: list[Path] = []
+    candidates: list[Path] = [
+        Path(".venv-scrapling/bin/scrapling"),
+        Path("/usr/local/bin/scrapling"),
+    ]
     if _is_tools_nest():
-        candidates.append(
-            (PROJECT_ROOT.parent.parent / ".venv-scrapling" / "bin" / "scrapling").resolve()
+        candidates.insert(
+            0,
+            (PROJECT_ROOT.parent.parent / ".venv-scrapling" / "bin" / "scrapling").resolve(),
         )
-    candidates.extend(
-        [
-            (Path.home() / ".local-llm-agent" / ".venv-scrapling" / "bin" / "scrapling").resolve(),
-            Path(".venv-scrapling/bin/scrapling"),
-        ]
-    )
     for path in candidates:
         if path.is_file():
             return path
@@ -220,7 +217,7 @@ def vault_rag_db_path_cfg() -> Path | None:
 
 
 def normalize_api_base(raw: str) -> str:
-    base = raw.replace("host.docker.internal", "127.0.0.1").strip().rstrip("/")
+    base = raw.strip().rstrip("/")
     if not base:
         return ""
     if not base.endswith("/v1"):
@@ -433,12 +430,14 @@ def stt_model() -> str:
 
 
 def audio_backend() -> str:
-    raw = env("LOCAL_AUDIO_BACKEND", "auto").strip().lower()
+    raw = env("LOCAL_AUDIO_BACKEND", "openai").strip().lower()
     if raw in {"openai", "http", "api"}:
         return "openai"
     if raw in {"gigaam", "local", "native"}:
         return "gigaam"
-    return "auto"
+    if raw in {"auto", ""}:
+        return "openai"
+    return "openai"
 
 
 def stt_language() -> str:
