@@ -158,21 +158,18 @@ def skills_root_path() -> Path:
     raw = path_from_config("skills_root", env_names=("TELEGRAM_BOT_SKILLS_ROOT",))
     if raw:
         return Path(raw).expanduser().resolve()
-    candidates: list[Path] = []
+    # Vendored packs ship in-repo for VPS / standalone (preferred).
+    in_repo = (PROJECT_ROOT / ".agents" / "skills").resolve()
+    candidates: list[Path] = [in_repo]
     if _is_tools_nest():
         # nest: <workspace>/local-llm-agent/tools/Telegram-agent-bot
         candidates.append((PROJECT_ROOT.parent.parent.parent / ".agents" / "skills").resolve())
         candidates.append((PROJECT_ROOT.parent.parent / ".agents" / "skills").resolve())
-    candidates.extend(
-        [
-            (PROJECT_ROOT.parent / ".agents" / "skills").resolve(),
-            (PROJECT_ROOT / ".agents" / "skills").resolve(),
-        ]
-    )
+    candidates.append((PROJECT_ROOT.parent / ".agents" / "skills").resolve())
     for path in candidates:
         if path.is_dir():
             return path
-    return candidates[0]
+    return in_repo
 
 
 def openosint_root_path() -> Path:

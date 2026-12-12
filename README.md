@@ -112,7 +112,7 @@ uvicorn web.main:app --reload --port 8088
 
 ### Host layout / paths
 
-When this repo sits at `local-llm-agent/tools/Telegram-agent-bot`, empty `config/paths.json` keys resolve relative to that nest (skills → workspace `.agents/skills`, OpenOSINT → `../OpenOSINT`, scrapling → `../../.venv-scrapling/bin/scrapling`). Standalone clones only get in-repo `data/` defaults — set vault / RAG / skills via env or `paths.json`.
+Skills packs live **in-repo** at `.agents/skills` (VPS / standalone default). Optional host paths (vault, OpenOSINT, scrapling): env or `config/paths.json`. Legacy nest under BibLLMsteak still falls back to workspace `.agents/skills` if in-repo packs are missing.
 
 Priority: env (`SECOND_BRAIN_VAULT`, `VAULT_RAG_DB`, `TELEGRAM_BOT_SKILLS_ROOT`, …) → `config/paths.json` (or `config/config.json` / root `config.json`) → auto-detect. Local `paths.json` is gitignored.
 
@@ -145,8 +145,8 @@ Skills **не входят в этот репозиторий**. Бот чита
 
 | Откуда | Как указать |
 |---|---|
-| Наш хост (nest в `local-llm-agent/tools/`) | Auto-detect → `<workspace>/.agents/skills` |
-| Свой clone | `TELEGRAM_BOT_SKILLS_ROOT` или `config/paths.json` → `skills_root` |
+| VPS / clone (дефолт) | `.agents/skills` в репо |
+| Override | `TELEGRAM_BOT_SKILLS_ROOT` или `paths.json` → `skills_root` |
 
 Allowlist / preload: [`infrastructure/bot_skills.py`](./infrastructure/bot_skills.py). Подробности и upstream packs: [docs/skills.md](./docs/skills.md).
 
