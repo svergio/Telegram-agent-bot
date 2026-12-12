@@ -23,16 +23,25 @@ try:
     from langchain_core.tools import tool
 except ImportError:
 
-    def tool(func):  # type: ignore[misc]
-        func.name = func.__name__
-        func.description = (func.__doc__ or "").strip()
+    def tool(name_or_func=None, **_kwargs):  # type: ignore[misc]
+        def _wrap(func):
+            func.name = (
+                name_or_func
+                if isinstance(name_or_func, str) and name_or_func
+                else func.__name__
+            )
+            func.description = (func.__doc__ or "").strip()
 
-        def invoke(args: dict | None = None, config=None):
-            args = args or {}
-            return func(**args)
+            def invoke(args: dict | None = None, config=None):
+                args = args or {}
+                return func(**args)
 
-        func.invoke = invoke
-        return func
+            func.invoke = invoke
+            return func
+
+        if callable(name_or_func):
+            return _wrap(name_or_func)
+        return _wrap
 
 _SSL_INSECURE = ssl._create_unverified_context()
 _USER_AGENT = "telegram-agent-bot/1.0"

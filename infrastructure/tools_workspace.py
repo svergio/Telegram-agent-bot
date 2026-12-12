@@ -23,16 +23,25 @@ try:
     from langchain_core.tools import tool
 except ImportError:
 
-    def tool(func):  # type: ignore[misc]
-        func.name = func.__name__
-        func.description = (func.__doc__ or "").strip()
+    def tool(name_or_func=None, **_kwargs):  # type: ignore[misc]
+        def _wrap(func):
+            func.name = (
+                name_or_func
+                if isinstance(name_or_func, str) and name_or_func
+                else func.__name__
+            )
+            func.description = (func.__doc__ or "").strip()
 
-        def invoke(args: dict | None = None, config=None):
-            args = args or {}
-            return func(**args)
+            def invoke(args: dict | None = None, config=None):
+                args = args or {}
+                return func(**args)
 
-        func.invoke = invoke
-        return func
+            func.invoke = invoke
+            return func
+
+        if callable(name_or_func):
+            return _wrap(name_or_func)
+        return _wrap
 
 log = logging.getLogger(__name__)
 
@@ -73,6 +82,21 @@ _BASH_TIMEOUT_MAX_NORMAL = 60
 _BASH_TIMEOUT_MAX_CHAT_MAX = 120
 
 
+def _workspace_uid(user_id: str | int) -> str:
+    """Stable workspace folder name. Numeric ids prefer int() to drop path taint."""
+    raw = str(user_id).strip()
+    try:
+        return str(int(raw))
+    except ValueError:
+        cleaned = re.sub(r"[^0-9A-Za-z_-]", "_", raw)
+        cleaned = os.path.basename(cleaned)
+        if not cleaned or cleaned in (".", "..") or not re.fullmatch(
+            r"[0-9A-Za-z_-]+", cleaned
+        ):
+            return "anon"
+        return cleaned
+
+
 def workspace_root(user_id: str | int, *, data_dir: Path | None = None) -> Path:
     try:
         from config import workspace_dir as cfg_workspace_dir
@@ -89,12 +113,14 @@ def workspace_root(user_id: str | int, *, data_dir: Path | None = None) -> Path:
             env("TELEGRAM_BOT_WORKSPACE_DIR")
             or str((data_dir or PROJECT_ROOT / "data") / "tmp" / "workspace")
         )
+    base_res = base.resolve()
     uid = _workspace_uid(user_id)
-    return (base / uid).resolve()
-
-
-def _workspace_uid(user_id: str | int) -> str:
-    return re.sub(r"[^0-9A-Za-z_-]", "_", str(user_id).strip()) or "anon"
+    base_s = str(base_res)
+    # Normalize then prefix-check (CodeQL-recommended containment pattern).
+    fullpath = os.path.normpath(os.path.join(base_s, uid))
+    if fullpath != base_s and not fullpath.startswith(base_s + os.sep):
+        raise ValueError("workspace path escapes base")
+    return Path(fullpath)
 
 
 def _sandbox_container_name() -> str:
