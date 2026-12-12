@@ -41,10 +41,10 @@ jobs:
           echo "version=$V" >> "$GITHUB_OUTPUT"
           echo "tag=v$V" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout edition branch
+      - name: Checkout main
         uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.edition }}-main
+          ref: main
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -93,10 +93,10 @@ jobs:
           echo "version=$V" >> "$GITHUB_OUTPUT"
           echo "tag=v$V" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout paywall-main
+      - name: Checkout main
         uses: actions/checkout@v4
         with:
-          ref: paywall-main
+          ref: main
           fetch-depth: 0
 
       - name: Create or update GitHub Release
@@ -108,7 +108,7 @@ jobs:
           BODY=$(cat <<EOF
           ## Adamat Telegram Agent Bot \`${TAG}\`
 
-          Dual editions published to GHCR.
+          Dual editions from one \`main\` tree via \`BOT_EDITION\` / Docker \`EDITION\`.
 
           ### Images
           | Edition | Bot | Admin web |
@@ -125,13 +125,13 @@ jobs:
           \`\`\`
 
           ### Notes
-          - **paywall** — quotas, referrals, ToS consent gate (\`TERMS.md\` / \`PRIVACY.md\`)
-          - **personal** — paywall UI off by default, no Partners admin tab
+          - **paywall** — QuotaPolicy: quotas, referrals, shop/partners, ToS gate
+          - **personal** — UnlimitedPolicy: no Partners admin tab, paywall modules not imported
           - Mount \`.env\` / Postgres / Redis as in \`docker/docker-compose.yml\`
           EOF
           )
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" --title "Adamat $TAG" --notes "$BODY"
           else
-            gh release create "$TAG" --title "Adamat $TAG" --notes "$BODY" --target paywall-main
+            gh release create "$TAG" --title "Adamat $TAG" --notes "$BODY" --target main
           fi

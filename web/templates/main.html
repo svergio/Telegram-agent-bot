@@ -27,10 +27,17 @@
 </div>
 
 <div class="grid-2">
+    {% if show_partners_nav %}
     <div class="panel">
         <div class="panel-header"><h2>Shop &amp; partners</h2><a href="/partners">Open →</a></div>
         <div class="panel-body" id="shop-mini">Loading…</div>
     </div>
+    {% else %}
+    <div class="panel">
+        <div class="panel-header"><h2>Activity &amp; jobs</h2><a href="/jobs">Open →</a></div>
+        <div class="panel-body" class="muted">Живые ходы агента и напоминания — без партнёрского леджера.</div>
+    </div>
+    {% endif %}
     <div class="panel">
         <div class="panel-header"><h2>Agents &amp; tools today</h2><div class="panel-toolbar"><a href="/usage">Usage →</a> <a href="/jobs">Jobs →</a></div></div>
         <div class="panel-body" id="agents-mini">Loading…</div>
@@ -192,6 +199,7 @@
 
     function renderShopMini(mini) {
         var el = document.getElementById('shop-mini');
+        if (!el) return;
         if (!mini) { el.innerHTML = '<span class="muted">—</span>'; return; }
         var t = mini.shop_totals || {};
         var q = mini.quotas || {};

@@ -161,10 +161,11 @@ def _audit_openosint(
 
 def check_openosint_quota(user_id: int | None) -> tuple[bool, str | None, int, int]:
     """Return (ok, error_message, used, limit). Limit 0 / paywall off → unlimited."""
-    from config import paywall_enabled
+    from domain.access import get_access_policy
 
-    limit = openosint_daily_limit() if paywall_enabled() else 0
-    if not paywall_enabled() or limit <= 0 or user_id is None:
+    active = get_access_policy().paywall_active()
+    limit = openosint_daily_limit() if active else 0
+    if not active or limit <= 0 or user_id is None:
         return True, None, 0, 0
     uid = str(int(user_id))
     with _LIMIT_LOCK:
@@ -190,9 +191,9 @@ def check_openosint_quota(user_id: int | None) -> tuple[bool, str | None, int, i
 
 
 def consume_openosint_quota(user_id: int | None) -> int:
-    from config import paywall_enabled
+    from domain.access import get_access_policy
 
-    if not paywall_enabled() or user_id is None:
+    if not get_access_policy().paywall_active() or user_id is None:
         return 0
     limit = openosint_daily_limit()
     if limit <= 0:
@@ -465,9 +466,9 @@ def build_openosint_tools(*, user_id: int | None = None) -> list:
             "passive tools:",
             ", ".join(sorted(PASSIVE_TOOLS)),
         ]
-        from config import paywall_enabled
+        from domain.access import get_access_policy
 
-        if paywall_enabled() and uid is not None:
+        if get_access_policy().paywall_active() and uid is not None:
             ok_q, _, used, limit = check_openosint_quota(uid)
             lines.append(f"daily quota: {used}/{limit}" + ("" if ok_q else " (exhausted)"))
         return "\n".join(lines)

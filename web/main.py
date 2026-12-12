@@ -5,6 +5,8 @@ from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
+from domain.access import get_access_policy
+
 from .api import _admin_token_ok, _extract_admin_token, require_admin, router as api_router
 from .config import WEB_ADMIN_TOKEN
 
@@ -13,6 +15,11 @@ app.include_router(api_router)
 
 _dir = Path(__file__).resolve().parent
 templates = Jinja2Templates(directory=str(_dir / "templates"))
+
+_policy = get_access_policy()
+for key, value in _policy.template_globals().items():
+    templates.env.globals[key] = value
+_policy.register_admin_routes(app, templates)
 
 
 def _maybe_set_admin_cookie(request: Request, response: Response) -> None:
@@ -33,13 +40,6 @@ def _maybe_set_admin_cookie(request: Request, response: Response) -> None:
 @app.get("/", response_class=HTMLResponse, dependencies=[Depends(require_admin)])
 async def page_main(request: Request):
     resp = templates.TemplateResponse(request, "main.html")
-    _maybe_set_admin_cookie(request, resp)
-    return resp
-
-
-@app.get("/partners", response_class=HTMLResponse, dependencies=[Depends(require_admin)])
-async def page_partners(request: Request):
-    resp = templates.TemplateResponse(request, "partners.html")
     _maybe_set_admin_cookie(request, resp)
     return resp
 

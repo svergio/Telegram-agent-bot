@@ -21,7 +21,7 @@ from config import (
 )
 from infrastructure.local_llm import prepare_swap_for_model
 from infrastructure.tools_external import _save_b64_image
-from domain.user_profile import check_quota, consume_quota
+from domain.access import get_access_policy
 from infrastructure.vlm_client import describe_image
 
 _DEFAULT_INSPECT_PROMPT = (
@@ -362,10 +362,10 @@ def build_image_tools(*, chat_max: bool = False, user_id: int = 0) -> list:
     def _quota_block() -> str | None:
         if uid <= 0:
             return None
-        ok, msg = check_quota(uid, "images")
-        if ok:
+        gate = get_access_policy().can_run(uid, "images")
+        if gate.ok:
             return None
-        return msg or "Дневной лимит на картинки исчерпан."
+        return gate.message or "Дневной лимит на картинки исчерпан."
 
     @tool
     def generate_image_qwen(prompt: str, size: str = "1024x1024") -> str:
@@ -387,7 +387,7 @@ def build_image_tools(*, chat_max: bool = False, user_id: int = 0) -> list:
             user_id=uid,
         )
         if uid > 0 and isinstance(out, dict) and out.get("ok"):
-            consume_quota(uid, "images")
+            get_access_policy().consume(uid, "images")
         return json.dumps(out, ensure_ascii=False)
 
     @tool
@@ -439,7 +439,7 @@ def build_image_tools(*, chat_max: bool = False, user_id: int = 0) -> list:
             user_id=uid,
         )
         if uid > 0 and isinstance(out, dict) and out.get("ok"):
-            consume_quota(uid, "images")
+            get_access_policy().consume(uid, "images")
         return json.dumps(out, ensure_ascii=False)
 
     tools.append(generate_image_anime)

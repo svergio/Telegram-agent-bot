@@ -541,7 +541,19 @@ def _env_bool(name: str, default: str = "1") -> bool:
     return raw not in {"0", "false", "no", "off"}
 
 
+def bot_edition() -> str:
+    raw = (env("BOT_EDITION", "") or "").strip().lower()
+    if raw in {"personal", "paywall"}:
+        return raw
+    pay = (env("PAYWALL_ENABLED", "") or "").strip().lower()
+    if pay in {"0", "false", "no", "off"}:
+        return "personal"
+    return "paywall"
+
+
 def paywall_enabled() -> bool:
+    if bot_edition() == "personal":
+        return False
     return _env_bool("PAYWALL_ENABLED", "1")
 
 

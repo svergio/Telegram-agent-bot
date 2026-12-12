@@ -2,14 +2,18 @@ name: CI
 
 on:
   push:
-    branches: [paywall-main, paywall-test, personal-main, personal-test]
+    branches: [main, test]
   pull_request:
-    branches: [paywall-main, paywall-test, personal-main, personal-test]
+    branches: [main, test]
 
 jobs:
   pytest:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        edition: [paywall, personal]
     steps:
       - uses: actions/checkout@v4
 
@@ -24,8 +28,13 @@ jobs:
           # Unit CI skips torch/gigaam/STT stacks (see requirements-ci.txt).
           pip install -r requirements-ci.txt
 
-      - name: Pytest
+      - name: Pytest (${{ matrix.edition }})
         env:
+          BOT_EDITION: ${{ matrix.edition }}
+          PAYWALL_ENABLED: ${{ matrix.edition == 'paywall' && '1' || '0' }}
+          # Personal suite may load shop modules in unit tests via monkeypatch;
+          # isolation is enforced by tests/test_edition_isolation.py subprocess.
+          ALLOW_PAYWALL_IMPORT_IN_PERSONAL: ${{ matrix.edition == 'personal' && '1' || '0' }}
           HEADROOM_OFFLINE: "1"
           BOT_TOKEN: "ci-dummy-token"
           REGISTRATION_CODE: "ci-dummy-code"

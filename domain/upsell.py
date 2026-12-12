@@ -1,8 +1,14 @@
 from __future__ import annotations
 
+import os
 from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
+
+if os.getenv("BOT_EDITION", "").strip().lower() == "personal" and os.getenv(
+    "ALLOW_PAYWALL_IMPORT_IN_PERSONAL", ""
+).strip() not in {"1", "true", "yes", "on"}:
+    raise RuntimeError("Paywall module imported in personal edition")
 
 from config import (
     paywall_enabled,

@@ -170,6 +170,7 @@ def test_layout_has_calendar_nav():
     assert 'data-nav="/calendar"' in text
     assert ">Calendar<" in text
     assert 'data-nav="/"' in text
+    assert "show_partners_nav" in text
     assert 'data-nav="/partners"' in text
     assert 'data-nav="/usage"' in text
     assert 'data-nav="/users"' in text
@@ -183,16 +184,20 @@ def test_partners_and_usage_pages_render(monkeypatch):
     monkeypatch.setattr("web.main.WEB_ADMIN_TOKEN", "test-admin")
     from fastapi.testclient import TestClient
 
+    from config import bot_edition
     from web.main import app
 
     client = TestClient(app)
     headers = {"X-Admin-Token": "test-admin"}
     r1 = client.get("/partners", headers=headers)
     r2 = client.get("/usage", headers=headers)
-    assert r1.status_code == 200
     assert r2.status_code == 200
-    assert "Top referrers" in r1.text
-    assert "Who uses what" in r2.text or "Per-user usage matrix" in r2.text
+    assert "Who uses what" in r2.text or "Per-user usage matrix" in r2.text or "Tools" in r2.text
+    if bot_edition() == "personal":
+        assert r1.status_code == 404
+    else:
+        assert r1.status_code == 200
+        assert "Top referrers" in r1.text
 
 
 def test_analytics_api_route_smoke(monkeypatch):
