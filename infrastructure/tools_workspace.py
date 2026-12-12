@@ -619,6 +619,7 @@ def workspace_write(
     *,
     data_dir: Path | None = None,
     context_id: str = "",
+    append: bool = False,
 ) -> str:
     raw = (filename or "").strip().replace("\\", "/")
     root = ensure_workspace(user_id, data_dir=data_dir)
@@ -639,12 +640,26 @@ def workspace_write(
         dest = root / "scripts" / name
         rel = f"scripts/{name}"
         deliver = False
+    text = content or ""
+    if append and dest.is_file():
+        try:
+            prev = dest.read_text(encoding="utf-8")
+            if prev:
+                sep = "" if prev.endswith("\n") or not text else "\n"
+                text = prev + sep + text
+        except OSError:
+            pass
     try:
-        _write_text_file(user_id, dest, content or "", data_dir=data_dir)
+        _write_text_file(user_id, dest, text, data_dir=data_dir)
     except RuntimeError as exc:
         return f"TOOL_ERROR {exc}"
     rebuild_index(user_id, data_dir=data_dir)
-    payload: dict[str, Any] = {"ok": True, "path": rel, "bytes": dest.stat().st_size}
+    payload: dict[str, Any] = {
+        "ok": True,
+        "path": rel,
+        "bytes": dest.stat().st_size,
+        "append": bool(append),
+    }
     if context_id:
         try:
             from infrastructure.workspace_session_files import promote_workspace_file
@@ -661,6 +676,39 @@ def workspace_write(
         payload["media_attachments"] = [attach]
         payload["hint"] = "file will be sent to the user; optional workspace_send for explicit resend"
     return json.dumps(payload, ensure_ascii=False)
+
+
+def workspace_state_patch(
+    user_id: str | int,
+    patch_json: str,
+    *,
+    data_dir: Path | None = None,
+    context_id: str = "",
+) -> str:
+    raw = (patch_json or "").strip()
+    if not raw:
+        return json.dumps({"ok": False, "error": "empty patch"}, ensure_ascii=False)
+    try:
+        patch = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        return json.dumps(
+            {"ok": False, "error": f"invalid JSON: {exc}"},
+            ensure_ascii=False,
+        )
+    if not isinstance(patch, dict):
+        return json.dumps(
+            {"ok": False, "error": "patch must be a JSON object"},
+            ensure_ascii=False,
+        )
+    try:
+        from infrastructure.workspace_session_files import patch_workspace_state
+
+        info = patch_workspace_state(
+            user_id, patch, data_dir=data_dir, context_id=context_id
+        )
+        return json.dumps(info, ensure_ascii=False)
+    except Exception as exc:  # noqa: BLE001
+        return f"TOOL_ERROR workspace_state_patch: {exc}"
 
 
 def workspace_edit(
@@ -1172,15 +1220,33 @@ def build_workspace_tools(
             return f"TOOL_ERROR workspace_read: {exc}"
 
     @tool("workspace_write")
-    def workspace_write_(filename: str, content: str) -> str:
+    def workspace_write_(filename: str, content: str, append: bool = False) -> str:
         """Write text file. downloads/name.ext for user deliverables (auto-sent).
-        scripts/name.ext for code. Rejects .pdf/.docx/.xlsx — use office-docs + workspace_run."""
+        scripts/name.ext for code/drafts/JSON. Prefer chunks ≤2k with append=true for long drafts
+        (scripts/content.md, scripts/state.json). Rejects .pdf/.docx/.xlsx — use office-docs + workspace_run."""
         try:
             return workspace_write(
-                uid, filename, content, data_dir=ddir, context_id=ctx
+                uid,
+                filename,
+                content,
+                data_dir=ddir,
+                context_id=ctx,
+                append=bool(append),
             )
         except Exception as exc:  # noqa: BLE001
             return f"TOOL_ERROR workspace_write: {exc}"
+
+    @tool("workspace_state_patch")
+    def workspace_state_patch_(patch_json: str) -> str:
+        """Deep-merge a JSON object into scripts/state.json (scratchpad for facts/ads/data).
+        Use instead of holding large structured data in chat memory. Dual-synced to Postgres when available.
+        patch_json: JSON object string, e.g. {"era":{"4C":{"m3h":97}}}."""
+        try:
+            return workspace_state_patch(
+                uid, patch_json, data_dir=ddir, context_id=ctx
+            )
+        except Exception as exc:  # noqa: BLE001
+            return f"TOOL_ERROR workspace_state_patch: {exc}"
 
     @tool("workspace_edit")
     def workspace_edit_(path: str, old_string: str, new_string: str) -> str:
@@ -1258,6 +1324,7 @@ def build_workspace_tools(
         workspace_grep_,
         workspace_read_,
         workspace_write_,
+        workspace_state_patch_,
         workspace_edit_,
         workspace_run_,
         workspace_download_,

@@ -3,12 +3,23 @@
 {% block content %}
 <div class="panel">
     <div class="panel-header">
-        <h2>Tools &amp; skills usage</h2>
+        <h2>Who uses what</h2>
         <div class="panel-toolbar">
+            <input id="search-filter" type="search" placeholder="user / mode / tool" style="min-width:180px;">
             <button id="refresh-btn" type="button">Refresh</button>
-            <span class="muted">частота tool calls и load_skill / user skills</span>
+            <span class="muted">per-user modes · tools · quotas</span>
         </div>
     </div>
+</div>
+
+<div class="panel">
+    <div class="panel-header"><h2>Per-user usage matrix</h2><span id="usage-meta" class="muted"></span></div>
+    <div class="panel-body" style="overflow-x:auto; max-height:420px;" id="usage-matrix">Loading…</div>
+</div>
+
+<div class="panel">
+    <div class="panel-header"><h2>Quota consumption (5h / day / month)</h2><span id="quota-meta" class="muted"></span></div>
+    <div class="panel-body" style="overflow-x:auto; max-height:420px;" id="quota-matrix">Loading…</div>
 </div>
 
 <div class="grid-2">
@@ -36,6 +47,7 @@
 <script>
 (function() {
     var POLL_MS = 6000;
+    var lastUsage = [];
 
     function escapeHtml(s) {
         var div = document.createElement('div');
@@ -54,6 +66,12 @@
         if (v < 1073741824) return (v / 1048576).toFixed(1) + ' MB';
         return (v / 1073741824).toFixed(1) + ' GB';
     }
+    function fmtMs(ms) {
+        if (ms == null || ms === '') return '—';
+        var n = Number(ms);
+        if (n < 1000) return n + 'ms';
+        return (n / 1000).toFixed(1) + 's';
+    }
     function barRow(label, value, max, note) {
         var pct = max > 0 ? Math.min(100, Math.round(100 * Number(value) / max)) : 0;
         return '<div style="margin:0.35rem 0;">' +
@@ -61,6 +79,84 @@
             '<span class="mono">' + escapeHtml(label) + '</span>' +
             '<span class="muted">' + escapeHtml(note != null ? note : value) + '</span></div>' +
             '<div class="' + progressCls(pct) + '"><span style="width:' + pct + '%"></span></div></div>';
+    }
+    function miniBar(used, limit) {
+        if (limit == null) return '<span class="muted">' + escapeHtml(used || 0) + '/∞</span>';
+        var pct = limit > 0 ? Math.min(100, Math.round(100 * Number(used || 0) / Number(limit))) : 0;
+        return '<div class="' + progressCls(pct) + '" style="min-width:70px;"><span style="width:' + pct + '%"></span></div>' +
+            '<div class="muted mono">' + escapeHtml(used || 0) + '/' + escapeHtml(limit) + '</div>';
+    }
+    function modeBreakdown(modes) {
+        modes = modes || {};
+        var parts = [];
+        [['mode_1','M1'],['mode_obsidian','Obs'],['mode_4','M4'],['mode_4_max','MAX'],['deep_research','DR']].forEach(function(pair) {
+            var n = modes[pair[0]] || 0;
+            if (n) parts.push(pair[1] + ' ' + n);
+        });
+        return parts.join(' · ') || '—';
+    }
+
+    function filteredUsage() {
+        var q = (document.getElementById('search-filter').value || '').trim().toLowerCase();
+        if (!q) return lastUsage;
+        return lastUsage.filter(function(u) {
+            var tools = (u.tools_used || []).map(function(t) { return t.name; }).join(' ');
+            var hay = [u.user_id, u.username, u.tariff, modeBreakdown(u.modes_used), tools].join(' ').toLowerCase();
+            return hay.indexOf(q) !== -1;
+        });
+    }
+
+    function renderUsageMatrix() {
+        var el = document.getElementById('usage-matrix');
+        var list = filteredUsage();
+        document.getElementById('usage-meta').textContent = list.length + ' / ' + lastUsage.length + ' users';
+        if (!list.length) {
+            el.innerHTML = '<span class="muted">No usage events yet</span>';
+            return;
+        }
+        el.innerHTML = '<table class="data"><thead><tr><th>user</th><th>tariff</th><th>turns</th><th>err</th><th>avg</th><th>modes</th><th>model</th><th>top tools</th></tr></thead><tbody>' +
+            list.map(function(u) {
+                var models = Object.keys(u.models_used || {});
+                var tools = (u.tools_used || []).slice(0, 5).map(function(t) {
+                    return '<span class="tool-chip">' + escapeHtml(t.name) + '×' + escapeHtml(t.count) + '</span>';
+                }).join(' ') || '<span class="muted">—</span>';
+                return '<tr><td class="mono">' + escapeHtml(u.user_id) +
+                    (u.username ? ' <span class="muted">@' + escapeHtml(u.username) + '</span>' : '') +
+                    ' <span class="badge ' + (u.status === 'running' ? 'badge-warn' : 'badge-idle') + '">' + escapeHtml(u.status || 'idle') + '</span></td>' +
+                    '<td><span class="badge ' + (u.tariff === 'Free' ? 'badge-idle' : 'badge-ok') + '">' + escapeHtml(u.tariff || 'Free') + '</span></td>' +
+                    '<td>' + escapeHtml(u.turns_total || 0) + '</td>' +
+                    '<td>' + escapeHtml(u.turns_err || 0) + '</td>' +
+                    '<td class="mono">' + escapeHtml(fmtMs(u.avg_duration_ms)) + '</td>' +
+                    '<td class="muted">' + escapeHtml(modeBreakdown(u.modes_used)) + '</td>' +
+                    '<td class="mono">' + escapeHtml(models[0] || '—') + '</td>' +
+                    '<td>' + tools + '</td></tr>';
+            }).join('') + '</tbody></table>';
+    }
+
+    function renderQuotaMatrix() {
+        var el = document.getElementById('quota-matrix');
+        var list = filteredUsage().filter(function(u) { return u.quotas && Object.keys(u.quotas).length; });
+        document.getElementById('quota-meta').textContent = list.length + ' with quotas';
+        if (!list.length) {
+            el.innerHTML = '<span class="muted">No quota data (paywall off or empty profiles)</span>';
+            return;
+        }
+        el.innerHTML = '<table class="data"><thead><tr><th>user</th><th>smart day</th><th>max day</th><th>images day</th><th>5h smart</th><th>packs / bonus</th></tr></thead><tbody>' +
+            list.map(function(u) {
+                var q = u.quotas || {};
+                var smart = q.smart_chat || {};
+                var maxc = q.max_chat || {};
+                var imgs = q.images || {};
+                var packs = 's' + (smart.pack_bonus || 0) + ' m' + (maxc.pack_bonus || 0) + ' i' + (imgs.pack_bonus || 0) +
+                    ' · bonus s' + (smart.one_bonus || 0);
+                return '<tr><td class="mono">' + escapeHtml(u.user_id) +
+                    (u.username ? ' <span class="muted">@' + escapeHtml(u.username) + '</span>' : '') + '</td>' +
+                    '<td>' + miniBar(smart.day_used, smart.day_limit) + '</td>' +
+                    '<td>' + miniBar(maxc.day_used, maxc.day_limit) + '</td>' +
+                    '<td>' + miniBar(imgs.day_used, imgs.day_limit) + '</td>' +
+                    '<td>' + miniBar(smart.win5h_used, smart.win5h_limit) + '</td>' +
+                    '<td class="muted mono">' + escapeHtml(packs) + '</td></tr>';
+            }).join('') + '</tbody></table>';
     }
 
     function renderTools(t) {
@@ -103,7 +199,7 @@
             ' <span class="muted">by</span> <strong>' + escapeHtml(authored.authors || 0) + '</strong> users' +
             ' · <span class="muted">load_skill in turns</span> <strong>' + escapeHtml(s.load_skill_turns || 0) + '</strong></div>';
         if (!loads.length) {
-            html += '<span class="muted">No skill load events yet (появятся после load_skill / write_skill)</span>';
+            html += '<span class="muted">No skill load events yet</span>';
         } else {
             var max = Math.max.apply(null, loads.map(function(r) { return Number(r.loads) || 0; })) || 1;
             html += loads.map(function(r) {
@@ -150,16 +246,23 @@
         adminFetch('/api/analytics?limit=200')
             .then(function(r) { return r.json(); })
             .then(function(d) {
+                lastUsage = d.user_usage || [];
+                renderUsageMatrix();
+                renderQuotaMatrix();
                 renderTools(d.tools);
                 renderSkills(d.skills);
                 renderResources(d.resources);
             })
             .catch(function() {
-                document.getElementById('tools-panel').innerHTML = '<div class="error">Failed to load</div>';
+                document.getElementById('usage-matrix').innerHTML = '<div class="error">Failed to load</div>';
             });
     }
 
     document.getElementById('refresh-btn').onclick = fetchAnalytics;
+    document.getElementById('search-filter').oninput = function() {
+        renderUsageMatrix();
+        renderQuotaMatrix();
+    };
     fetchAnalytics();
     setInterval(fetchAnalytics, POLL_MS);
 })();

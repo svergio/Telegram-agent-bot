@@ -2,145 +2,436 @@
 {% block title %}Jobs - Adamat{% endblock %}
 {% block head %}
 <style>
+.kpi-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 0.55rem; margin-bottom: 0.85rem; }
+.kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 3px; padding: 0.55rem 0.7rem; }
+.kpi .label { color: var(--mute); font-size: 12px; }
+.kpi .value { font-size: 1.15rem; font-weight: 600; font-family: var(--mono); margin-top: 0.15rem; }
 .jobs-scale { display: flex; align-items: center; gap: 0.75rem; margin-bottom: 0.75rem; flex-wrap: wrap; }
-.jobs-scale label { font-size: 0.9em; color: var(--muted); }
-.jobs-scale select { background: var(--surface); color: var(--text); border: 1px solid var(--border); padding: 0.3rem 0.5rem; border-radius: 2px; }
-.jobs-legend { display: flex; gap: 1.25rem; flex-wrap: wrap; font-size: 0.85em; color: var(--muted); margin-bottom: 0.75rem; }
+.jobs-legend { display: flex; gap: 1rem; flex-wrap: wrap; font-size: 0.85em; color: var(--mute); margin-bottom: 0.75rem; }
 .jobs-legend span { display: inline-flex; align-items: center; gap: 0.35rem; }
 .jobs-legend .swatch { width: 12px; height: 12px; border-radius: 2px; display: inline-block; }
-.jobs-table { width: 100%; min-width: 800px; border-collapse: collapse; }
-.jobs-table th { text-align: left; padding: 0.45rem 0.35rem; color: var(--muted); border-bottom: 1px solid var(--border); }
-.jobs-table td { padding: 6px 4px; vertical-align: middle; border-bottom: 1px solid var(--border); }
-.job-label { font-size: 0.9em; max-width: 220px; }
-.timeline-bar { height: 38px; position: relative; background: var(--track); border-radius: 2px; overflow: hidden; border: 1px solid var(--border); }
-.timeline-seg { position: absolute; height: 100%; display: inline-block; border-radius: 1px; border: 1px solid rgba(0,0,0,0.08); box-sizing: border-box; }
-.timeline-axis { position: relative; height: 26px; padding-top: 6px; font-size: 0.8em; color: var(--muted); }
-.timeline-axis span { position: absolute; transform: translateX(-50%); }
+.timeline-bar { height: 28px; position: relative; background: var(--track); border-radius: 2px; overflow: hidden; border: 1px solid var(--border); min-width: 320px; }
+.timeline-seg { position: absolute; height: 100%; border-radius: 1px; border: 1px solid rgba(0,0,0,0.06); box-sizing: border-box; }
+.timeline-seg.running { animation: pulse 1.4s ease-in-out infinite; }
+@keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.65; } }
+.timeline-axis { position: relative; height: 26px; padding-top: 6px; font-size: 0.8em; color: var(--mute); }
+.timeline-axis span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+.live-card { border: 1px solid var(--border); background: var(--surface); border-radius: 3px; padding: 0.55rem 0.7rem; margin-bottom: 0.45rem; }
+.live-card.busy { border-color: var(--live); background: var(--live-wash); }
 </style>
 {% endblock %}
 {% block content %}
-<h1>Jobs</h1>
-<div class="card">
-    <div class="jobs-scale">
-        <label for="scale">Time scale:</label>
-        <select id="scale">
-            <option value="1h">1 hour</option>
-            <option value="6h">6 hours</option>
-            <option value="24h">24 hours</option>
-            <option value="all" selected>Week (all)</option>
-        </select>
+<div class="panel">
+    <div class="panel-header">
+        <h2>Jobs &amp; Agent Activity</h2>
+        <div class="panel-toolbar">
+            <label class="muted" for="scale">Window</label>
+            <select id="scale">
+                <option value="15m">15 min</option>
+                <option value="1h" selected>1 hour</option>
+                <option value="6h">6 hours</option>
+                <option value="24h">24 hours</option>
+                <option value="7d">7 days</option>
+            </select>
+            <label class="muted" for="kind-filter">Show</label>
+            <select id="kind-filter">
+                <option value="all">All</option>
+                <option value="agents">Agent turns</option>
+                <option value="errors">Errors only</option>
+                <option value="reminders">Reminders</option>
+            </select>
+            <button id="refresh-btn" type="button">Refresh</button>
+            <span id="jobs-meta" class="muted"></span>
+        </div>
     </div>
-    <div class="jobs-legend" id="legend">
-        <span><span class="swatch" style="background: #e74c3c;"></span> Pending</span>
-        <span><span class="swatch" style="background: #2ecc71;"></span> Sent</span>
-        <span><span class="swatch" style="background: #555;"></span> Stopped</span>
-        <span style="color: #888;">-5m, 0, +5m, +10m = stages</span>
+    <div class="panel-body">
+        <div class="kpi-strip" id="kpi-strip">
+            <div class="kpi"><div class="label">Running</div><div class="value" id="kpi-running">—</div></div>
+            <div class="kpi"><div class="label">Queue</div><div class="value" id="kpi-queue">—</div></div>
+            <div class="kpi"><div class="label">Runs (window)</div><div class="value" id="kpi-runs">—</div></div>
+            <div class="kpi"><div class="label">Errors</div><div class="value" id="kpi-errors">—</div></div>
+            <div class="kpi"><div class="label">Avg duration</div><div class="value" id="kpi-avg">—</div></div>
+            <div class="kpi"><div class="label">Reminders</div><div class="value" id="kpi-rem">—</div></div>
+        </div>
     </div>
-    <div id="timeline-container">Loading...</div>
+</div>
+
+<div class="grid-2">
+    <div class="panel">
+        <div class="panel-header"><h2>Live agents</h2><span id="live-count" class="muted"></span></div>
+        <div class="panel-body" id="live-panel">Loading…</div>
+    </div>
+    <div class="panel">
+        <div class="panel-header"><h2>Queue</h2><span id="queue-count" class="muted"></span></div>
+        <div class="panel-body" id="queue-panel">Loading…</div>
+    </div>
+</div>
+
+<div class="panel">
+    <div class="panel-header"><h2>Timeline</h2></div>
+    <div class="panel-body">
+        <div class="jobs-legend">
+            <span><span class="swatch" style="background:#B86A12;"></span> Running</span>
+            <span><span class="swatch" style="background:#1F6A9A;"></span> OK turn</span>
+            <span><span class="swatch" style="background:#B42318;"></span> Error</span>
+            <span><span class="swatch" style="background:#2F6B3A;"></span> Reminder sent</span>
+            <span><span class="swatch" style="background:#e74c3c;"></span> Reminder pending</span>
+        </div>
+        <div id="timeline-container" style="overflow-x:auto;">Loading…</div>
+    </div>
+</div>
+
+<div class="panel">
+    <div class="panel-header">
+        <h2>Runs &amp; jobs</h2>
+        <div class="panel-toolbar">
+            <input id="search-filter" type="search" placeholder="user / mode / model / tool" style="min-width:200px;">
+        </div>
+    </div>
+    <div class="panel-body" style="overflow-x:auto; max-height:420px;" id="table-panel">Loading…</div>
 </div>
 {% endblock %}
 {% block script %}
 <script>
 (function() {
+    var POLL_MS = 3000;
+    var lastPayload = null;
     var stageOrder = ['5min_before', 'at_time', '5min_after', '10min_after'];
-    var stageLabels = { '5min_before': '-5m', 'at_time': '0', '5min_after': '+5m', '10min_after': '+10m' };
-    var scaleMs = { '1h': 60 * 60 * 1000, '6h': 6 * 60 * 60 * 1000, '24h': 24 * 60 * 60 * 1000 };
+    var scaleMs = {
+        '15m': 15 * 60 * 1000,
+        '1h': 60 * 60 * 1000,
+        '6h': 6 * 60 * 60 * 1000,
+        '24h': 24 * 60 * 60 * 1000,
+        '7d': 7 * 24 * 60 * 60 * 1000
+    };
 
     function escapeHtml(s) {
         var div = document.createElement('div');
-        div.textContent = s;
+        div.textContent = s == null ? '' : String(s);
         return div.innerHTML;
     }
-
-    function getAxisStep(viewRange, scaleKey) {
-        if (scaleKey === 'all') return Math.ceil(viewRange / 6);
-        if (scaleKey === '1h') return 10 * 60 * 1000;
-        if (scaleKey === '6h') return 60 * 60 * 1000;
-        if (scaleKey === '24h') return 2 * 60 * 60 * 1000;
-        return viewRange / 6;
+    function fmtMs(ms) {
+        if (ms == null || ms === '') return '—';
+        var n = Number(ms);
+        if (n < 1000) return n + 'ms';
+        if (n < 60000) return (n / 1000).toFixed(1) + 's';
+        return (n / 60000).toFixed(1) + 'm';
+    }
+    function modeLabel(mode, chatMax, source) {
+        if (source && String(source).indexOf('deep_research') === 0) return 'Deep Research';
+        if (mode == null || mode === '') return '—';
+        if (Number(mode) === 2 || Number(mode) === 3) return 'Obsidian';
+        if (Number(mode) === 4 && chatMax) return 'Mode 4 MAX';
+        if (Number(mode) === 4) return 'Mode 4';
+        return 'Mode ' + mode;
+    }
+    function toolChips(tools) {
+        if (!tools || !tools.length) return '<span class="muted">—</span>';
+        return tools.slice(0, 8).map(function(t) {
+            if (typeof t === 'string') return '<span class="tool-chip">' + escapeHtml(t) + '</span>';
+            return '<span class="tool-chip">' + escapeHtml(t.name) + (t.count ? '×' + escapeHtml(t.count) : '') + '</span>';
+        }).join(' ');
+    }
+    function parseTs(raw) {
+        if (!raw) return null;
+        var t = Date.parse(String(raw));
+        return isNaN(t) ? null : t;
+    }
+    function windowKey() {
+        var s = document.getElementById('scale').value;
+        if (s === '15m') return '1h';
+        if (s === '7d') return '7d';
+        return s;
     }
 
-    function formatAxisLabel(ts) {
-        var d = new Date(ts);
-        return d.toLocaleDateString('ru', { day: '2-digit', month: '2-digit' }) + ' ' + d.toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' });
+    function renderKpis(d) {
+        var s = d.summary || {};
+        var wk = windowKey();
+        document.getElementById('kpi-running').textContent = s.running != null ? s.running : 0;
+        document.getElementById('kpi-queue').textContent = s.queued != null ? s.queued : 0;
+        document.getElementById('kpi-runs').textContent = (s.turns && s.turns[wk] != null) ? s.turns[wk] : 0;
+        document.getElementById('kpi-errors').textContent = (s.errors && s.errors[wk] != null) ? s.errors[wk] : 0;
+        document.getElementById('kpi-avg').textContent = fmtMs(s.avg_ms && s.avg_ms[wk]);
+        document.getElementById('kpi-rem').textContent =
+            (s.reminders_active != null ? s.reminders_active : 0) + '/' + (s.reminders_total != null ? s.reminders_total : 0);
     }
 
-    function render(jobs, scaleKey) {
-        if (!jobs.length) {
-            document.getElementById('timeline-container').innerHTML = '<p>No jobs.</p>';
+    function renderLive(turns) {
+        var el = document.getElementById('live-panel');
+        var list = turns || [];
+        document.getElementById('live-count').textContent = list.length ? (list.length + ' active') : 'idle';
+        if (!list.length) {
+            el.innerHTML = '<div class="muted">No active agent turns</div>';
             return;
         }
-        var dataMinT = Infinity, dataMaxT = -Infinity;
-        jobs.forEach(function(j) {
-            var created = new Date(j.created_at).getTime();
-            var t = new Date(j.trigger_at).getTime();
-            var endT = t + 10 * 60 * 1000;
-            if (created < dataMinT) dataMinT = created;
-            if (endT > dataMaxT) dataMaxT = endT;
-        });
-        var dataRange = dataMaxT - dataMinT || 1;
-        var viewMin, viewMax;
-        if (scaleKey === 'all' || !scaleMs[scaleKey]) {
-            viewMin = dataMinT;
-            viewMax = dataMaxT;
-        } else {
-            viewMax = dataMaxT;
-            viewMin = viewMax - scaleMs[scaleKey];
-            if (viewMin < dataMinT) viewMin = dataMinT;
-        }
-        var range = viewMax - viewMin || 1;
+        el.innerHTML = list.map(function(t) {
+            var phase = t.phase || '—';
+            if (t.current_tool && phase === 'tool') phase = 'tool: ' + t.current_tool;
+            var step = (t.step != null ? t.step : '?') + '/' + (t.max_steps != null ? t.max_steps : '?');
+            return '<div class="live-card busy">' +
+                '<div><span class="badge badge-warn">BUSY</span> ' +
+                '<span class="mono">' + escapeHtml(t.user_id) + '</span> ' +
+                (t.username ? '<span class="muted">@' + escapeHtml(t.username) + '</span> ' : '') +
+                '<span class="badge badge-info">' + escapeHtml(modeLabel(t.mode, t.chat_max, t.source)) + '</span></div>' +
+                '<div class="muted" style="margin-top:0.25rem;">model <span class="mono">' + escapeHtml(t.model || '?') +
+                '</span> · phase <strong>' + escapeHtml(phase) + '</strong> · step ' + escapeHtml(step) +
+                ' · ' + escapeHtml(fmtMs(t.elapsed_ms)) + '</div>' +
+                '<div style="margin-top:0.35rem;">' + toolChips(t.tools || []) + '</div></div>';
+        }).join('');
+    }
 
-        var html = '<div style="overflow-x: auto;"><table class="jobs-table"><thead><tr><th style="width: 220px;">Job</th><th>Timeline</th></tr></thead><tbody>';
-        jobs.forEach(function(j) {
-            var label = (j.message || '').slice(0, 45) + (j.user_name ? ' (' + j.user_name + ')' : '');
-            if (j.stopped) label += ' [stopped]';
-            html += '<tr><td class="job-label">' + escapeHtml(label) + '</td><td><div class="timeline-bar">';
-            stageOrder.forEach(function(stageKey) {
-                var bounds = j.stages[stageKey];
-                if (!bounds) return;
-                var startT = new Date(bounds.start).getTime();
-                var endT = new Date(bounds.end).getTime();
-                if (endT <= viewMin || startT >= viewMax) return;
-                var left = ((Math.max(startT, viewMin) - viewMin) / range) * 100;
-                var right = ((Math.min(endT, viewMax) - viewMin) / range) * 100;
-                var w = right - left;
-                if (w < 0.3) w = 0.3;
-                var sent = (j.sent_stages || []).indexOf(stageKey) >= 0;
-                var color = j.stopped ? '#555' : (sent ? '#2ecc71' : '#e74c3c');
-                html += '<span class="timeline-seg" title="' + stageLabels[stageKey] + (sent ? ' sent' : '') + '" style="left: ' + left + '%; width: ' + w + '%; background: ' + color + ';"></span>';
+    function renderQueue(queue) {
+        var el = document.getElementById('queue-panel');
+        var q = queue || [];
+        document.getElementById('queue-count').textContent = q.length ? (q.length + ' waiting') : 'empty';
+        if (!q.length) {
+            el.innerHTML = '<span class="muted">No chats waiting</span>';
+            return;
+        }
+        var now = Date.now();
+        el.innerHTML = '<table class="data"><thead><tr><th>#</th><th>user</th><th>chat</th><th>wait</th></tr></thead><tbody>' +
+            q.map(function(item, i) {
+                var enq = parseTs(item.enqueued_at);
+                var wait = enq ? fmtMs(now - enq) : '—';
+                return '<tr><td>' + (i + 1) + '</td><td class="mono">' + escapeHtml(item.user_id || '—') +
+                    (item.username ? ' <span class="muted">@' + escapeHtml(item.username) + '</span>' : '') +
+                    '</td><td class="mono">' + escapeHtml(item.chat_id) + '</td><td class="mono">' + escapeHtml(wait) + '</td></tr>';
+            }).join('') + '</tbody></table>';
+    }
+
+    function collectBars(d, scaleKey, kind) {
+        var now = Date.now();
+        var range = scaleMs[scaleKey] || scaleMs['1h'];
+        var viewMin = now - range;
+        var viewMax = now;
+        var bars = [];
+        (d.live_turns || []).forEach(function(t) {
+            if (kind === 'reminders' || kind === 'errors') return;
+            var start = parseTs(t.started_at) || (now - Number(t.elapsed_ms || 0));
+            bars.push({
+                kind: 'agent',
+                status: 'running',
+                start: start,
+                end: now,
+                label: modeLabel(t.mode, t.chat_max, t.source) + ' @' + (t.username || t.user_id),
+                meta: t
+            });
+        });
+        (d.recent_turns || []).forEach(function(t) {
+            if (kind === 'reminders') return;
+            if (kind === 'errors' && t.ok) return;
+            if (kind === 'agents' && t.synthetic) return;
+            var end = parseTs(t.ended_at) || parseTs(t.ts);
+            if (!end) return;
+            var start = end - Math.max(500, Number(t.duration_ms || 1000));
+            if (end < viewMin || start > viewMax) return;
+            bars.push({
+                kind: 'agent',
+                status: t.ok ? 'ok' : 'error',
+                start: start,
+                end: end,
+                label: modeLabel(t.mode, t.chat_max, t.source) + ' @' + (t.username || t.user_id),
+                meta: t
+            });
+        });
+        if (kind === 'all' || kind === 'reminders') {
+            (d.reminders || []).forEach(function(j) {
+                var t = parseTs(j.trigger_at);
+                if (!t) return;
+                stageOrder.forEach(function(sk) {
+                    var b = j.stages && j.stages[sk];
+                    if (!b) return;
+                    var s = parseTs(b.start);
+                    var e = parseTs(b.end);
+                    if (!s || !e || e < viewMin || s > viewMax) return;
+                    var sent = (j.sent_stages || []).indexOf(sk) >= 0;
+                    bars.push({
+                        kind: 'reminder',
+                        status: j.stopped ? 'stopped' : (sent ? 'sent' : 'pending'),
+                        start: s,
+                        end: e,
+                        label: (j.message || 'reminder').slice(0, 40) + (j.user_name ? ' (' + j.user_name + ')' : ''),
+                        meta: j
+                    });
+                });
+            });
+        }
+        return { bars: bars, viewMin: viewMin, viewMax: viewMax };
+    }
+
+    function colorFor(bar) {
+        if (bar.kind === 'reminder') {
+            if (bar.status === 'sent') return '#2F6B3A';
+            if (bar.status === 'stopped') return '#555';
+            return '#e74c3c';
+        }
+        if (bar.status === 'running') return '#B86A12';
+        if (bar.status === 'error') return '#B42318';
+        return '#1F6A9A';
+    }
+
+    function renderTimeline(d) {
+        var scaleKey = document.getElementById('scale').value;
+        var kind = document.getElementById('kind-filter').value;
+        var packed = collectBars(d, scaleKey, kind);
+        var bars = packed.bars;
+        var viewMin = packed.viewMin;
+        var viewMax = packed.viewMax;
+        var range = viewMax - viewMin || 1;
+        var el = document.getElementById('timeline-container');
+        if (!bars.length) {
+            el.innerHTML = '<p class="muted">No activity in this window.</p>';
+            return;
+        }
+        bars.sort(function(a, b) { return a.start - b.start; });
+        var rows = {};
+        bars.forEach(function(b) {
+            var key = b.label;
+            if (!rows[key]) rows[key] = [];
+            rows[key].push(b);
+        });
+        var html = '<table class="data"><thead><tr><th style="width:220px;">Lane</th><th>Timeline</th></tr></thead><tbody>';
+        Object.keys(rows).forEach(function(label) {
+            html += '<tr><td class="mono">' + escapeHtml(label) + '</td><td><div class="timeline-bar">';
+            rows[label].forEach(function(b) {
+                var left = ((Math.max(b.start, viewMin) - viewMin) / range) * 100;
+                var right = ((Math.min(b.end, viewMax) - viewMin) / range) * 100;
+                var w = Math.max(0.4, right - left);
+                var title = b.label + ' · ' + b.status;
+                if (b.meta && b.meta.tools) title += ' · ' + (b.meta.tools || []).slice(0, 5).join(',');
+                html += '<span class="timeline-seg' + (b.status === 'running' ? ' running' : '') +
+                    '" title="' + escapeHtml(title) + '" style="left:' + left + '%;width:' + w +
+                    '%;background:' + colorFor(b) + ';"></span>';
             });
             html += '</div></td></tr>';
         });
-        var axisStep = getAxisStep(range, scaleKey);
-        var axisHtml = '';
-        var t0 = Math.floor(viewMin / axisStep) * axisStep;
-        for (var ts = t0; ts <= viewMax; ts += axisStep) {
-            if (ts < viewMin) continue;
-            var pct = ((ts - viewMin) / range) * 100;
+        var step = range / 6;
+        var axis = '';
+        for (var i = 0; i <= 6; i++) {
+            var ts = viewMin + step * i;
+            var pct = (i / 6) * 100;
             if (pct > 99) pct = 99;
-            axisHtml += '<span style="left: ' + pct + '%;">' + escapeHtml(formatAxisLabel(ts)) + '</span>';
+            var dte = new Date(ts);
+            axis += '<span style="left:' + pct + '%;">' + escapeHtml(
+                dte.toLocaleTimeString('ru', { hour: '2-digit', minute: '2-digit' })
+            ) + '</span>';
         }
-        html += '</tbody><tfoot><tr><td></td><td><div class="timeline-axis">' + axisHtml + '</div></td></tr></tfoot></table></div>';
-        document.getElementById('timeline-container').innerHTML = html;
+        html += '</tbody><tfoot><tr><td></td><td><div class="timeline-axis">' + axis + '</div></td></tr></tfoot></table>';
+        el.innerHTML = html;
     }
 
-    function load() {
-        adminFetch('/api/jobs')
+    function renderTable(d) {
+        var el = document.getElementById('table-panel');
+        var q = (document.getElementById('search-filter').value || '').trim().toLowerCase();
+        var kind = document.getElementById('kind-filter').value;
+        var rows = [];
+        (d.live_turns || []).forEach(function(t) {
+            rows.push({
+                ts: t.started_at,
+                user_id: t.user_id,
+                username: t.username,
+                mode: modeLabel(t.mode, t.chat_max, t.source),
+                model: t.model,
+                source: t.source,
+                tools: t.tools,
+                duration: t.elapsed_ms,
+                ok: null,
+                status: 'running'
+            });
+        });
+        (d.recent_turns || []).forEach(function(t) {
+            rows.push({
+                ts: t.ended_at || t.ts,
+                user_id: t.user_id,
+                username: t.username,
+                mode: modeLabel(t.mode, t.chat_max, t.source),
+                model: t.model,
+                source: t.source,
+                tools: t.tools,
+                duration: t.duration_ms,
+                ok: t.ok,
+                status: t.ok ? 'ok' : 'error',
+                error: t.error
+            });
+        });
+        if (kind === 'reminders' || kind === 'all') {
+            (d.reminders || []).forEach(function(j) {
+                rows.push({
+                    ts: j.trigger_at,
+                    user_id: j.user_id,
+                    username: j.user_name,
+                    mode: 'Reminder',
+                    model: '',
+                    source: 'reminder',
+                    tools: j.sent_stages || [],
+                    duration: null,
+                    ok: !j.stopped,
+                    status: j.stopped ? 'stopped' : 'reminder',
+                    error: null
+                });
+            });
+        }
+        rows = rows.filter(function(r) {
+            if (kind === 'agents' && r.status === 'reminder') return false;
+            if (kind === 'errors' && r.status !== 'error') return false;
+            if (kind === 'reminders' && r.status !== 'reminder' && r.status !== 'stopped') return false;
+            if (!q) return true;
+            var hay = [r.user_id, r.username, r.mode, r.model, r.source, (r.tools || []).join(' ')].join(' ').toLowerCase();
+            return hay.indexOf(q) !== -1;
+        });
+        rows.sort(function(a, b) { return String(b.ts || '').localeCompare(String(a.ts || '')); });
+        if (!rows.length) {
+            el.innerHTML = '<span class="muted">No rows</span>';
+            return;
+        }
+        el.innerHTML = '<table class="data"><thead><tr><th>time</th><th>user</th><th>agent</th><th>model</th><th>source</th><th>tools</th><th>dur</th><th>status</th></tr></thead><tbody>' +
+            rows.slice(0, 200).map(function(r) {
+                var badge = r.status === 'running' ? 'badge-warn' : (r.status === 'error' ? 'badge-err' : (r.status === 'ok' ? 'badge-ok' : 'badge-idle'));
+                return '<tr><td class="mono muted">' + escapeHtml(r.ts || '') + '</td>' +
+                    '<td class="mono">' + escapeHtml(r.user_id) + (r.username ? ' <span class="muted">@' + escapeHtml(r.username) + '</span>' : '') + '</td>' +
+                    '<td>' + escapeHtml(r.mode) + '</td>' +
+                    '<td class="mono">' + escapeHtml(r.model || '') + '</td>' +
+                    '<td>' + escapeHtml(r.source || '') + '</td>' +
+                    '<td>' + toolChips(r.tools || []) + '</td>' +
+                    '<td class="mono">' + escapeHtml(fmtMs(r.duration)) + '</td>' +
+                    '<td><span class="badge ' + badge + '">' + escapeHtml(r.status) + '</span>' +
+                    (r.error ? ' <span class="muted">' + escapeHtml(r.error) + '</span>' : '') + '</td></tr>';
+            }).join('') + '</tbody></table>';
+    }
+
+    function renderAll(d) {
+        lastPayload = d;
+        renderKpis(d);
+        renderLive(d.live_turns || []);
+        renderQueue(d.queue || []);
+        renderTimeline(d);
+        renderTable(d);
+        document.getElementById('jobs-meta').textContent =
+            (d.live_turns || []).length + ' live · ' + (d.queue || []).length + ' queued · ' +
+            (d.recent_turns || []).length + ' recent · ' + (d.reminders || []).length + ' reminders';
+    }
+
+    function fetchJobs() {
+        adminFetch('/api/jobs?limit=120')
             .then(function(r) { return r.json(); })
-            .then(function(jobs) {
-                var scaleKey = document.getElementById('scale').value;
-                render(jobs, scaleKey);
+            .then(function(d) {
+                if (Array.isArray(d)) {
+                    renderAll({ live_turns: [], queue: [], recent_turns: [], reminders: d, summary: {} });
+                } else {
+                    renderAll(d);
+                }
             })
-            .catch(function() { document.getElementById('timeline-container').textContent = 'Failed to load jobs.'; });
+            .catch(function() {
+                document.getElementById('live-panel').innerHTML = '<div class="error">Failed to load jobs</div>';
+            });
     }
 
-    document.getElementById('scale').onchange = function() {
-        adminFetch('/api/jobs')
-            .then(function(r) { return r.json(); })
-            .then(function(jobs) { render(jobs, document.getElementById('scale').value); })
-            .catch(function() {});
-    };
-    load();
+    document.getElementById('refresh-btn').onclick = fetchJobs;
+    document.getElementById('scale').onchange = function() { if (lastPayload) renderAll(lastPayload); };
+    document.getElementById('kind-filter').onchange = function() { if (lastPayload) renderAll(lastPayload); };
+    document.getElementById('search-filter').oninput = function() { if (lastPayload) renderTable(lastPayload); };
+    fetchJobs();
+    setInterval(fetchJobs, POLL_MS);
 })();
 </script>
 {% endblock %}

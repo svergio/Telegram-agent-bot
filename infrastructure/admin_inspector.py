@@ -486,12 +486,107 @@ def build_users_overview(
             referred_by = None
         daily_usage = prof.get("daily_usage") if isinstance(prof.get("daily_usage"), dict) else {}
         obs_unlocked = bool(prof.get("obsidian_unlocked"))
+        tariff = "Free"
+        balance_rub = 0
+        partner_balance_rub = 0.0
+        vip_until = None
+        max_until = None
+        quota_windows: dict[str, Any] = {}
+        shop_summary: dict[str, Any] = {
+            "spent_rub": 0,
+            "topup_rub": 0,
+            "purchases_count": 0,
+            "last_sku": "",
+            "last_purchase_at": "",
+        }
+        if prof:
+            try:
+                from domain import user_profile as up_mod
+                from config import paywall_max_mult, paywall_vip_mult
+
+                mult = up_mod.subscription_mult(prof)
+                if mult >= paywall_max_mult():
+                    tariff = "MAX"
+                elif mult >= paywall_vip_mult() or is_vip:
+                    tariff = "VIP"
+                    is_vip = True
+                balance_rub = int(prof.get("balance_rub") or 0)
+                vip_until = prof.get("vip_until")
+                max_until = prof.get("max_until")
+                ps = prof.get("partner_state") if isinstance(prof.get("partner_state"), dict) else {}
+                try:
+                    partner_balance_rub = float(ps.get("balance_rub") or 0)
+                except (TypeError, ValueError):
+                    partner_balance_rub = 0.0
+                qs = prof.get("quota_state") if isinstance(prof.get("quota_state"), dict) else {}
+                packs = qs.get("purchased_packs") if isinstance(qs.get("purchased_packs"), dict) else {}
+                bonus = qs.get("bonus_pool") if isinstance(qs.get("bonus_pool"), dict) else {}
+                kinds = ("smart_chat", "max_chat", "images", "reminders")
+                quotas: dict[str, Any] = {}
+                for kind in kinds:
+                    try:
+                        rem = up_mod.layered_remaining(prof, kind)
+                    except Exception:
+                        rem = {}
+                    day = rem.get("day") if isinstance(rem.get("day"), dict) else {}
+                    win = rem.get("window_5h") if isinstance(rem.get("window_5h"), dict) else {}
+                    mon = rem.get("month") if isinstance(rem.get("month"), dict) else {}
+                    quotas[kind] = {
+                        "win5h_used": int(win.get("used") or 0),
+                        "win5h_limit": win.get("limit"),
+                        "day_used": int(day.get("used") or 0),
+                        "day_limit": day.get("limit"),
+                        "month_used": int(mon.get("used") or 0),
+                        "month_limit": mon.get("limit"),
+                        "pack_bonus": int(packs.get(kind) or 0),
+                        "one_bonus": int(bonus.get(kind) or rem.get("bonus_pool") or 0),
+                    }
+                quota_windows = {
+                    "kinds": quotas,
+                    "purchased_packs": {k: int(packs.get(k) or 0) for k in kinds},
+                    "bonus_pool": {k: int(bonus.get(k) or 0) for k in kinds},
+                }
+                ledger = list(ps.get("shop_ledger") or [])
+                spent = 0
+                topup = 0
+                purchases = 0
+                last_sku = ""
+                last_at = ""
+                for row in ledger:
+                    if not isinstance(row, dict):
+                        continue
+                    try:
+                        amt = float(row.get("amount") or 0)
+                    except (TypeError, ValueError):
+                        amt = 0.0
+                    sku = str(row.get("sku") or "")
+                    if amt < 0:
+                        spent += int(abs(amt))
+                        purchases += 1
+                        if not last_at:
+                            last_sku = sku
+                            last_at = str(row.get("ts") or "")
+                    elif amt > 0 and (sku.startswith("topup_") or "topup" in str(row.get("note") or "").lower()):
+                        topup += int(amt)
+                shop_summary = {
+                    "spent_rub": spent,
+                    "topup_rub": topup,
+                    "purchases_count": purchases,
+                    "last_sku": last_sku,
+                    "last_purchase_at": last_at,
+                }
+            except Exception:
+                if is_vip:
+                    tariff = "VIP"
         contexts = {
             ctx: inspect_context(uid, ctx, data_dir=data_dir) for ctx in CONTEXT_ORDER
         }
         status = "idle"
         queue_pos = None
-        if live.get("turn_id") and str(live.get("user_id")) == uid:
+        active_turns = live.get("active_turns") if isinstance(live.get("active_turns"), list) else []
+        if any(str(t.get("user_id")) == uid for t in active_turns if isinstance(t, dict)):
+            status = "running"
+        elif live.get("turn_id") and str(live.get("user_id")) == uid:
             status = "running"
         elif uid in queued_by_user:
             status = "queued"
@@ -513,8 +608,12 @@ def build_users_overview(
                 "obsidian_authorized": (
                     (int(uid) in auth_ids if uid.isdigit() else False) or obs_unlocked
                 ),
-                "tariff": "VIP" if is_vip else "Free",
-                "is_vip": is_vip,
+                "tariff": tariff,
+                "is_vip": is_vip or tariff == "VIP",
+                "vip_until": vip_until,
+                "max_until": max_until,
+                "balance_rub": balance_rub,
+                "partner_balance_rub": round(partner_balance_rub, 2),
                 "referral_count": referral_count,
                 "referred_by": referred_by,
                 "referrals": [int(x) for x in refs if str(x).lstrip("-").isdigit()],
@@ -525,6 +624,8 @@ def build_users_overview(
                     "images": int(daily_usage.get("images") or 0),
                     "reminders": int(daily_usage.get("reminders") or 0),
                 },
+                "quota_windows": quota_windows,
+                "shop_summary": shop_summary,
                 "deep_research": deep_research,
                 "current_mode": ui_mode,
                 "chat_max": chat_max,

@@ -19,7 +19,13 @@ def _serena_enabled() -> bool:
     return raw not in ("0", "false", "no", "off")
 
 
-def serena_repl(user_id: str | int, code: str, *, data_dir: Path | None = None) -> str:
+def serena_repl(
+    user_id: str | int,
+    code: str,
+    *,
+    data_dir: Path | None = None,
+    context_id: str = "",
+) -> str:
     src = (code or "").strip()
     if not src:
         return "TOOL_ERROR serena_repl: empty code"
@@ -37,6 +43,14 @@ def serena_repl(user_id: str | int, code: str, *, data_dir: Path | None = None) 
     )
 
     ensure_workspace(user_id, data_dir=data_dir)
+    ctx = (context_id or "").strip()
+    if ctx:
+        try:
+            from infrastructure.workspace_session_files import hydrate_workspace
+
+            hydrate_workspace(user_id, ctx, data_dir=data_dir)
+        except Exception:
+            pass
     if not _sandbox_ready():
         return "TOOL_ERROR sandbox unavailable"
     docker = _docker_bin()
@@ -90,6 +104,7 @@ def build_serena_tools(
     user_id: int,
     *,
     data_dir: Path | None = None,
+    context_id: str = "",
 ) -> list[Any]:
     if not _serena_enabled():
         return []
@@ -100,15 +115,18 @@ def build_serena_tools(
 
     uid = int(user_id)
     ddir = data_dir
+    ctx = (context_id or "").strip()
 
     @tool("serena_repl")
     def serena_repl_(code: str) -> str:
-        """Serena IDE REPL inside the code sandbox: symbol find/rename/edit for workspace code/docs.
-        Prefer this over blind workspace_edit for multi-file Python/JS refactors.
+        """Serena IDE REPL in the sandbox for workspace code AND structured data/drafts.
+        Prefer over blind workspace_edit for multi-file Python/JS/Markdown/JSON.
+        Good for editing scripts/state.json, scripts/content.md section-by-section
+        (facts, ad copy) so large payloads stay on disk, not in one tool-arg.
         Use progressive disclosure: print(s.info('lsp.find_symbol')) then call APIs.
         Project root is the user workspace. Do NOT use for office binary builds (docx/pdf)."""
         try:
-            return serena_repl(uid, code, data_dir=ddir)
+            return serena_repl(uid, code, data_dir=ddir, context_id=ctx)
         except Exception as exc:  # noqa: BLE001
             return f"TOOL_ERROR serena_repl: {exc}"
 

@@ -3,8 +3,9 @@ import sys
 from pathlib import Path
 
 from telegram import BotCommand, BotCommandScopeAllPrivateChats, BotCommandScopeDefault, Update
-from telegram.error import Conflict
+from telegram.error import Conflict, NetworkError, TimedOut
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
+from telegram.request import HTTPXRequest
 
 import config as config_module
 from interfaces import telegram_handlers
@@ -84,17 +85,30 @@ def main():
             BotCommand("terms", "Оферта и политика ПДн"),
             BotCommand("stop", "Остановить текущее действие"),
         ]
-        await application.bot.delete_my_commands()
-        await application.bot.set_my_commands(commands, scope=BotCommandScopeDefault())
-        await application.bot.set_my_commands(commands, scope=BotCommandScopeAllPrivateChats())
+        try:
+            await application.bot.delete_my_commands()
+            await application.bot.set_my_commands(commands, scope=BotCommandScopeDefault())
+            await application.bot.set_my_commands(commands, scope=BotCommandScopeAllPrivateChats())
+        except (TimedOut, NetworkError) as e:
+            logger.warning("bot commands sync skipped: %s", e)
         try:
             await telegram_handlers.recover_pending_turns_after_restart(application)
         except Exception:
             logger.exception("pending turn recovery failed")
 
+    def _tg_http() -> HTTPXRequest:
+        return HTTPXRequest(
+            connect_timeout=30.0,
+            read_timeout=30.0,
+            write_timeout=30.0,
+            pool_timeout=10.0,
+        )
+
     app = (
         Application.builder()
         .token(cfg.BOT_TOKEN)
+        .request(_tg_http())
+        .get_updates_request(_tg_http())
         .concurrent_updates(True)
         .post_init(_post_init)
         .build()
@@ -125,7 +139,7 @@ def main():
     logger.info("handlers registered (text/voice/photo/document/video_note/callbacks)")
 
     try:
-        app.run_polling(allowed_updates=Update.ALL_TYPES)
+        app.run_polling(allowed_updates=Update.ALL_TYPES, bootstrap_retries=-1)
     except Conflict:
         logger.error("Conflict: another bot instance is running. Stop other instances and start only one.")
         sys.exit(1)

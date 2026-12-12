@@ -6,5 +6,19 @@ sleep 2
 # leftover zombies / path variants
 pgrep -f "[Pp]ython.*bot\.py" >/dev/null 2>&1 && pkill -9 -f "[Pp]ython.*bot\.py" 2>/dev/null || true
 sleep 1
-nohup .venv/bin/python bot.py >> bot.log 2>&1 &
-echo "bot restarted pid=$!"
+# new session so IDE/agent shell teardown does not SIGTERM the bot
+.venv/bin/python - <<'PY'
+import subprocess
+from pathlib import Path
+root = Path(".").resolve()
+log = open(root / "bot.log", "a", encoding="utf-8")
+proc = subprocess.Popen(
+    [str(root / ".venv/bin/python"), "-u", "bot.py"],
+    cwd=str(root),
+    stdout=log,
+    stderr=subprocess.STDOUT,
+    stdin=subprocess.DEVNULL,
+    start_new_session=True,
+)
+print(f"bot restarted pid={proc.pid}")
+PY

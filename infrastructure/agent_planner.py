@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import contextvars
 import json
+import logging
 import threading
 import uuid
 from typing import Any, Callable  # noqa: F401 — Any used in signatures
+
+log = logging.getLogger(__name__)
 
 _LOCK = threading.Lock()
 _PLANS: dict[str, dict[str, Any]] = {}
@@ -12,6 +15,83 @@ _ON_CHANGE: contextvars.ContextVar[Callable[[dict[str, Any]], None] | None] = co
     "plan_on_change",
     default=None,
 )
+
+
+def _runtime_key(user_id: int | str, turn_id: str = "") -> str:
+    return f"agent_plan:{_key(user_id, turn_id)}"
+
+
+def _runtime_latest_key(user_id: int | str) -> str:
+    return f"agent_plan:{int(user_id)}:latest"
+
+
+def _persist_plan(plan: dict[str, Any]) -> None:
+    try:
+        from infrastructure.usage_tracker import _pg_set_runtime, _use_postgres
+
+        if not _use_postgres(None):
+            return
+        uid = int(plan.get("user_id") or 0)
+        tid = str(plan.get("turn_id") or "default")
+        _pg_set_runtime(_runtime_key(uid, tid), plan)
+        _pg_set_runtime(_runtime_latest_key(uid), plan)
+    except Exception:
+        log.debug("plan persist skipped", exc_info=True)
+
+
+def _load_persisted_plan(user_id: int | str, turn_id: str = "") -> dict[str, Any] | None:
+    try:
+        from infrastructure.usage_tracker import _pg_get_runtime, _use_postgres
+
+        if not _use_postgres(None):
+            return None
+        raw = _pg_get_runtime(_runtime_key(user_id, turn_id))
+        if isinstance(raw, dict) and raw.get("steps"):
+            return dict(raw)
+        # Follow-up turn / cot_continue: reuse latest active plan for this user.
+        latest = _pg_get_runtime(_runtime_latest_key(user_id))
+        if isinstance(latest, dict) and latest.get("steps") and latest.get("active"):
+            plan = dict(latest)
+            plan["turn_id"] = (turn_id or "").strip() or "default"
+            return plan
+        return None
+    except Exception:
+        return None
+
+
+def _clear_persisted_plan(user_id: int | str, turn_id: str = "") -> None:
+    try:
+        from infrastructure.usage_tracker import _pg_set_runtime, _use_postgres
+
+        if not _use_postgres(None):
+            return
+        _pg_set_runtime(_runtime_key(user_id, turn_id), None)
+        # Keep :latest until explicitly replaced; only clear if it matches this turn.
+        latest = _pg_get_runtime(_runtime_latest_key(user_id))
+        if isinstance(latest, dict):
+            same = str(latest.get("turn_id") or "") == ((turn_id or "").strip() or "default")
+            if same:
+                _pg_set_runtime(_runtime_latest_key(user_id), None)
+    except Exception:
+        pass
+
+
+def _compact_plan_status(plan: dict[str, Any], *, step_id: int | None = None) -> dict[str, Any]:
+    steps = list(plan.get("steps") or [])
+    done = sum(1 for s in steps if str(s.get("status") or "").lower() == "done")
+    out: dict[str, Any] = {
+        "ok": True,
+        "plan_id": plan.get("plan_id"),
+        "done_count": done,
+        "total": len(steps),
+        "steps": steps,
+    }
+    if step_id is not None and 0 <= int(step_id) < len(steps):
+        step = steps[int(step_id)]
+        out["step_id"] = int(step_id)
+        out["status"] = step.get("status")
+        out["evidence"] = step.get("evidence") or ""
+    return out
 
 
 def set_plan_change_hook(hook: Callable[[dict[str, Any]], None] | None) -> None:
@@ -65,6 +145,7 @@ def plan_write(
     }
     with _LOCK:
         _PLANS[_key(user_id, turn_id)] = plan
+    _persist_plan(plan)
     _notify(plan)
     return plan
 
@@ -81,7 +162,13 @@ def plan_update(
     if st not in {"pending", "in_progress", "done", "failed"}:
         st = "pending"
     with _LOCK:
-        plan = _PLANS.get(_key(user_id, turn_id))
+        key = _key(user_id, turn_id)
+        plan = _PLANS.get(key)
+        if not plan:
+            loaded = _load_persisted_plan(user_id, turn_id)
+            if loaded:
+                plan = loaded
+                _PLANS[key] = plan
         if not plan:
             return None
         steps = list(plan.get("steps") or [])
@@ -96,8 +183,9 @@ def plan_update(
         if evidence:
             steps[sid]["evidence"] = str(evidence)[:500]
         plan["steps"] = steps
-        _PLANS[_key(user_id, turn_id)] = plan
+        _PLANS[key] = plan
         out = dict(plan)
+    _persist_plan(out)
     _notify(out)
     return out
 
@@ -105,12 +193,20 @@ def plan_update(
 def get_plan(user_id: int | str, *, turn_id: str = "") -> dict[str, Any] | None:
     with _LOCK:
         plan = _PLANS.get(_key(user_id, turn_id))
-        return dict(plan) if plan else None
+        if plan:
+            return dict(plan)
+    loaded = _load_persisted_plan(user_id, turn_id)
+    if loaded:
+        with _LOCK:
+            _PLANS[_key(user_id, turn_id)] = loaded
+        return dict(loaded)
+    return None
 
 
 def plan_clear(user_id: int | str, *, turn_id: str = "") -> None:
     with _LOCK:
         _PLANS.pop(_key(user_id, turn_id), None)
+    _clear_persisted_plan(user_id, turn_id)
 
 
 def clear_all_for_user(user_id: int | str) -> None:
@@ -205,10 +301,7 @@ def build_plan_tools(
         else:
             steps_list = list(steps or [])
         plan = plan_write(uid, steps_list, turn_id=tid, task=task_s)
-        return json.dumps(
-            {"ok": True, "plan_id": plan["plan_id"], "steps": plan["steps"]},
-            ensure_ascii=False,
-        )
+        return json.dumps(_compact_plan_status(plan), ensure_ascii=False)
 
     @tool
     def plan_update_(step_id: int, status: str, evidence: str = "") -> str:
@@ -217,6 +310,9 @@ def build_plan_tools(
         plan = plan_update(uid, int(step_id), status, evidence=evidence, turn_id=tid)
         if not plan:
             return json.dumps({"ok": False, "error": "no active plan"}, ensure_ascii=False)
-        return json.dumps({"ok": True, "steps": plan["steps"]}, ensure_ascii=False)
+        return json.dumps(
+            _compact_plan_status(plan, step_id=int(step_id)),
+            ensure_ascii=False,
+        )
 
     return [plan_write_, plan_update_]

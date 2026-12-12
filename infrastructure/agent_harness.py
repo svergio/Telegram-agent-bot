@@ -54,10 +54,7 @@ TOOL_JSON_OVERFLOW_REPAIR_MSG = (
     "Chat = 2–4 sentence summary + filename. Do NOT put the whole essay inside one tool arg."
 )
 
-OFFICE_AUTOSAVE_SUMMARY_RU = (
-    "Готово: реферат в Word. Кратко — обзор по экологии РФ "
-    "(климат, леса, Арктика, воды, правовая рамка)."
-)
+OFFICE_AUTOSAVE_SUMMARY_RU = "Готово: документ сохранён."
 
 TOOL_INTENTION_REPAIR_MSG = (
     "[Harness] Stop narrating. Do NOT write English planning prose. "
@@ -820,6 +817,8 @@ def _office_rescue_from_blobs(
     *blobs: str,
     data_dir: Path | None = None,
     chat_max: bool = False,
+    build: bool = True,
+    context_id: str = "",
 ) -> dict[str, Any] | None:
     try:
         from infrastructure.office_autosave import try_autosave_from_blobs
@@ -829,7 +828,8 @@ def _office_rescue_from_blobs(
             *blobs,
             data_dir=data_dir,
             chat_max=chat_max,
-            build=True,
+            build=bool(build),
+            context_id=context_id,
         )
     except Exception as exc:  # noqa: BLE001
         log.warning("[harness] office rescue failed: %s", exc)
@@ -853,15 +853,87 @@ def _merge_office_rescue(
     built = str(rescue.get("built_path") or "").strip()
     if built and built not in media:
         media.append(built)
-    if media and (
+    draft = str(rescue.get("draft_text") or "").strip()
+    mode = str(rescue.get("mode") or "")
+    bad_answer = (
         not (answer or "").strip()
         or looks_like_tool_json_overflow(answer or "")
         or looks_like_xml_tool_dump(answer or "")
         or looks_like_tool_intention_monologue(answer or "")
-    ):
-        name = Path(str(media[-1])).name
-        answer = f"{OFFICE_AUTOSAVE_SUMMARY_RU} Файл: `{name}`."
-    return media, answer, bool(media)
+    )
+    if bad_answer:
+        if mode != "office" and draft and len(draft) >= 40:
+            answer = draft
+        elif media:
+            try:
+                from infrastructure.office_autosave import draft_summary_ru
+
+                answer = draft_summary_ru(rescue)
+            except Exception:
+                name = Path(str(media[-1])).name
+                answer = f"{OFFICE_AUTOSAVE_SUMMARY_RU} Файл: `{name}`."
+        elif draft and len(draft) >= 40:
+            answer = draft
+    return media, answer, bool(media or draft)
+
+
+def _deliverable_fail_fallback(
+    *,
+    user_id: str | int,
+    task: str,
+    answer: str,
+    media_attachments: list[str],
+    data_dir: Path | None,
+    want_office: bool,
+) -> tuple[str, list[str]]:
+    """Prefer workspace draft + keep media over wiping the turn on gate failure."""
+    media = list(media_attachments or [])
+    draft = ""
+    if not want_office:
+        try:
+            from infrastructure.workspace_session_files import DRAFT_REL, read_draft_text
+
+            draft = (read_draft_text(user_id, data_dir=data_dir, rel=DRAFT_REL) or "").strip()
+        except Exception:
+            draft = ""
+        if not draft:
+            try:
+                from infrastructure.tools_workspace import ensure_workspace
+
+                root = ensure_workspace(user_id, data_dir=data_dir)
+                dl = root / "downloads"
+                if dl.is_dir():
+                    for p in sorted(dl.glob("*"), key=lambda x: x.stat().st_mtime, reverse=True):
+                        if p.suffix.lower() in {".md", ".txt", ".json"} and p.is_file():
+                            try:
+                                text = p.read_text(encoding="utf-8").strip()
+                            except OSError:
+                                continue
+                            if len(text) >= 40:
+                                draft = text
+                                break
+            except Exception:
+                pass
+    if draft and len(draft) >= 40:
+        return draft, media
+    if media and not want_office:
+        # Keep creatives; short notice instead of hard fail wipe.
+        if (answer or "").strip() and answer != DELIVERABLE_GATE_FAIL_RU:
+            return answer, media
+        return (
+            "Собрал материалы (см. вложения). Краткий текст ответа не собрался — "
+            "повтори запрос или уточни формат.",
+            media,
+        )
+    if media and want_office:
+        try:
+            from infrastructure.office_autosave import draft_summary_ru
+
+            return draft_summary_ru({"ok": True, "built_path": media[-1], "path": media[-1]}), media
+        except Exception:
+            name = Path(str(media[-1])).name
+            return f"{OFFICE_AUTOSAVE_SUMMARY_RU} Файл: `{name}`.", media
+    return DELIVERABLE_GATE_FAIL_RU, media
 
 
 def looks_like_tool_intention_monologue(text: str) -> bool:
@@ -1375,6 +1447,13 @@ def run_bot_agent_loop(
         prior = load_session_messages(user_id, context_id, data_dir=data_dir)
     invoke_messages: list[Any] = list(prior) + [HumanMessage(content=task)]
 
+    try:
+        from infrastructure.deliverable_preview import office_intent as _office_intent
+
+        want_office = bool(_office_intent(task))
+    except Exception:
+        want_office = False
+
     office_rescue: dict[str, Any] | None = None
     try:
         result = agent.invoke(
@@ -1389,6 +1468,8 @@ def run_bot_agent_loop(
                 str(exc),
                 data_dir=data_dir,
                 chat_max=bool(chat_max),
+                build=want_office,
+                context_id=context_id,
             )
             nudge = TOOL_JSON_OVERFLOW_REPAIR_MSG
             if office_rescue and office_rescue.get("ok"):
@@ -1407,12 +1488,24 @@ def run_bot_agent_loop(
                     config={"recursion_limit": max(64, max_steps * 12)},
                 )
             except Exception as exc2:  # noqa: BLE001
-                if office_rescue and office_rescue.get("media_attachments"):
+                if office_rescue and (
+                    office_rescue.get("media_attachments")
+                    or office_rescue.get("draft_text")
+                ):
                     media = list(office_rescue.get("media_attachments") or [])
-                    name = Path(str(media[-1])).name if media else "referat.docx"
+                    try:
+                        from infrastructure.office_autosave import draft_summary_ru
+
+                        ans = draft_summary_ru(office_rescue)
+                    except Exception:
+                        name = Path(str(media[-1])).name if media else "content.md"
+                        ans = f"{OFFICE_AUTOSAVE_SUMMARY_RU} Файл: `{name}`."
+                    draft = str(office_rescue.get("draft_text") or "").strip()
+                    if not want_office and draft and len(draft) >= 40:
+                        ans = draft
                     return {
                         "ok": True,
-                        "answer": f"{OFFICE_AUTOSAVE_SUMMARY_RU} Файл: `{name}`.",
+                        "answer": ans,
                         "steps": 0,
                         "trace": [],
                         "context_id": context_id,
@@ -1454,44 +1547,59 @@ def run_bot_agent_loop(
             if not isinstance(msg, AIMessage):
                 continue
             fixed, saved = maybe_rewrite_oversized_workspace_tool_calls(
-                msg, user_id=user_id, data_dir=data_dir
+                msg,
+                user_id=user_id,
+                data_dir=data_dir,
+                build=want_office,
+                context_id=context_id,
             )
             if saved and saved.get("ok"):
                 messages[i] = fixed
                 if office_rescue is None:
-                    try:
-                        from infrastructure.office_autosave import (
-                            CONTENT_REL,
-                            autosave_and_build_docx,
-                        )
-                        from infrastructure.tools_workspace import workspace_read
-
-                        body = workspace_read(
-                            user_id, CONTENT_REL, data_dir=data_dir
-                        )
-                        if body and not str(body).startswith("TOOL_ERROR"):
-                            office_rescue = autosave_and_build_docx(
-                                user_id,
-                                str(body),
-                                data_dir=data_dir,
-                                chat_max=bool(chat_max),
+                    if want_office:
+                        try:
+                            from infrastructure.office_autosave import (
+                                CONTENT_REL,
+                                autosave_and_build_docx,
                             )
-                        else:
+                            from infrastructure.tools_workspace import workspace_read
+
+                            body = workspace_read(
+                                user_id, CONTENT_REL, data_dir=data_dir
+                            )
+                            if body and not str(body).startswith("TOOL_ERROR"):
+                                office_rescue = autosave_and_build_docx(
+                                    user_id,
+                                    str(body),
+                                    data_dir=data_dir,
+                                    chat_max=bool(chat_max),
+                                    context_id=context_id,
+                                )
+                            else:
+                                office_rescue = saved
+                        except Exception as exc:  # noqa: BLE001
+                            log.warning("[harness] rebuild after rewrite failed: %s", exc)
                             office_rescue = saved
-                    except Exception as exc:  # noqa: BLE001
-                        log.warning("[harness] rebuild after rewrite failed: %s", exc)
+                    else:
                         office_rescue = saved
                 if on_step:
                     try:
                         on_step(
                             {
                                 "phase": "office_autosave",
-                                "detail": f"chars={saved.get('chars')}",
+                                "detail": (
+                                    f"chars={saved.get('chars')} "
+                                    f"mode={saved.get('mode') or ('office' if want_office else 'draft')}"
+                                ),
                             }
                         )
                     except Exception:
                         pass
-                if office_rescue and office_rescue.get("media_attachments"):
+                if office_rescue and (
+                    office_rescue.get("media_attachments")
+                    or office_rescue.get("draft_text")
+                    or office_rescue.get("ok")
+                ):
                     messages = list(messages) + [
                         HumanMessage(content=repair_nudge_after_autosave(office_rescue))
                     ]
@@ -1537,6 +1645,8 @@ def run_bot_agent_loop(
                 ),
                 data_dir=data_dir,
                 chat_max=bool(chat_max),
+                build=want_office,
+                context_id=context_id,
             )
         messages = _drop_trailing_monologue_ai(messages)
         nudge = TOOL_JSON_OVERFLOW_REPAIR_MSG
@@ -1547,8 +1657,18 @@ def run_bot_agent_loop(
                 nudge = repair_nudge_after_autosave(office_rescue)
             except Exception:
                 pass
-        # If file already built, skip another heavy tool loop — summary only.
-        if office_rescue and office_rescue.get("media_attachments"):
+        # If file already built (or draft ready for chat), skip heavy tool loop — summary only.
+        ready_summary = bool(
+            office_rescue
+            and (
+                office_rescue.get("media_attachments")
+                or (
+                    not want_office
+                    and str(office_rescue.get("draft_text") or "").strip()
+                )
+            )
+        )
+        if ready_summary:
             try:
                 cont_llm = resolved_llm
                 if hasattr(resolved_llm, "bind"):
@@ -1560,8 +1680,16 @@ def run_bot_agent_loop(
                 if piece and not looks_like_tool_json_overflow(piece):
                     answer = piece
                     messages = list(messages) + [resp]
+                elif not want_office:
+                    draft = str((office_rescue or {}).get("draft_text") or "").strip()
+                    if draft:
+                        answer = draft
             except Exception as exc:  # noqa: BLE001
                 log.warning("[harness] summary-after-autosave failed: %s", exc)
+                if not want_office:
+                    draft = str((office_rescue or {}).get("draft_text") or "").strip()
+                    if draft:
+                        answer = draft
         else:
             repair_messages = list(messages) + [HumanMessage(content=nudge)]
             try:
@@ -1599,6 +1727,8 @@ def run_bot_agent_loop(
                         answer or "",
                         data_dir=data_dir,
                         chat_max=bool(chat_max),
+                        build=want_office,
+                        context_id=context_id,
                     )
     media_attachments = collect_media_attachments_current_turn(messages)
     media_attachments, answer, _rescued = _merge_office_rescue(
@@ -1608,7 +1738,8 @@ def run_bot_agent_loop(
     )
     if _rescued and on_step:
         try:
-            on_step({"phase": "office_rescue", "detail": "docx_built"})
+            detail = "docx_built" if want_office else "draft_ready"
+            on_step({"phase": "office_rescue", "detail": detail})
         except Exception:
             pass
     clarify_payload = None
@@ -1908,8 +2039,14 @@ def run_bot_agent_loop(
                         "repaired": True,
                     }
                     if still_bad:
-                        answer = DELIVERABLE_GATE_FAIL_RU
-                        media_attachments = []
+                        answer, media_attachments = _deliverable_fail_fallback(
+                            user_id=user_id,
+                            task=task,
+                            answer=answer or "",
+                            media_attachments=list(media_attachments or []),
+                            data_dir=data_dir,
+                            want_office=want_office,
+                        )
                 except Exception as exc:  # noqa: BLE001
                     log.warning("[harness] deliverable gate repair failed: %s", exc)
                     deliverable_gate = {
@@ -1919,8 +2056,14 @@ def run_bot_agent_loop(
                         "repaired": False,
                         "error": str(exc)[:200],
                     }
-                    answer = DELIVERABLE_GATE_FAIL_RU
-                    media_attachments = []
+                    answer, media_attachments = _deliverable_fail_fallback(
+                        user_id=user_id,
+                        task=task,
+                        answer=answer or "",
+                        media_attachments=list(media_attachments or []),
+                        data_dir=data_dir,
+                        want_office=want_office,
+                    )
         except Exception:  # noqa: BLE001
             log.debug("deliverable gate skipped", exc_info=True)
 
@@ -1942,12 +2085,17 @@ def run_bot_agent_loop(
                 pass
 
     if not cot_continue_payload:
-        try:
-            from infrastructure import agent_planner
+        gate_failed = (
+            isinstance(deliverable_gate, dict) and deliverable_gate.get("ok") is False
+        )
+        # Keep plan across follow-ups when delivery failed (user will retry).
+        if not gate_failed and answer != DELIVERABLE_GATE_FAIL_RU:
+            try:
+                from infrastructure import agent_planner
 
-            agent_planner.plan_clear(user_id, turn_id=tid)
-        except Exception:
-            pass
+                agent_planner.plan_clear(user_id, turn_id=tid)
+            except Exception:
+                pass
 
     media_attachments, answer, rescued_final = _merge_office_rescue(
         media_attachments=list(media_attachments or []),
@@ -1959,9 +2107,10 @@ def run_bot_agent_loop(
         final_answer = ""
     elif cot_continue_payload:
         final_answer = COT_CONTINUE_FALLBACK_RU
-    elif rescued_final and media_attachments:
-        name = Path(str(media_attachments[-1])).name
-        # Prefer short product summary over monologue / overflow dump.
+    elif rescued_final and (
+        media_attachments or str((office_rescue or {}).get("draft_text") or "").strip()
+    ):
+        # Prefer short product summary / draft over monologue / overflow dump.
         if (
             not final_answer
             or looks_like_tool_json_overflow(final_answer)
@@ -1969,7 +2118,21 @@ def run_bot_agent_loop(
             or looks_like_tool_intention_monologue(final_answer)
             or final_answer == DELIVERABLE_GATE_FAIL_RU
         ):
-            final_answer = f"{OFFICE_AUTOSAVE_SUMMARY_RU} Файл: `{name}`."
+            draft = str((office_rescue or {}).get("draft_text") or "").strip()
+            if not want_office and draft and len(draft) >= 40:
+                final_answer = draft
+            else:
+                try:
+                    from infrastructure.office_autosave import draft_summary_ru
+
+                    final_answer = draft_summary_ru(office_rescue)
+                except Exception:
+                    name = (
+                        Path(str(media_attachments[-1])).name
+                        if media_attachments
+                        else "content.md"
+                    )
+                    final_answer = f"{OFFICE_AUTOSAVE_SUMMARY_RU} Файл: `{name}`."
     elif answer == DELIVERABLE_GATE_FAIL_RU:
         final_answer = DELIVERABLE_GATE_FAIL_RU
     out = {
