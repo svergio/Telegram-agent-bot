@@ -1,34 +1,34 @@
-# Releases & GHCR packages
+# Релизы и пакеты GHCR
 
-## Branches
+## Ветки
 
-| Branch | Role |
+| Ветка | Роль |
 |---|---|
-| `test` | Integration / staging |
-| `main` | Release source for tags `v*` |
+| `test` | Интеграция / staging, фиксы |
+| `main` | Источник релиза, теги `v*` |
 
-Editions are **not** separate git branches. One tree, two artifacts via `BOT_EDITION` / Docker `EDITION`. Policy details: [editions.md](./editions.md).
+Редакции — **не** отдельные git-ветки. Одно дерево, два артефакта через `BOT_EDITION` / Docker `EDITION`. Политика: [editions.md](./editions.md).
 
-## Editions
+## Редакции
 
-| `BOT_EDITION` / image tag | Defaults |
+| `BOT_EDITION` / тег образа | По умолчанию |
 |---|---|
-| `paywall` → `paywall-<ver>`, `paywall-latest` | QuotaPolicy: quotas, referrals, shop/partners, ToS gate |
-| `personal` → `personal-<ver>`, `personal-latest` | UnlimitedPolicy: `PAYWALL_ENABLED=0`, no Partners admin, paywall modules not imported at runtime |
+| `paywall` → `paywall-<ver>`, `paywall-latest` | QuotaPolicy: квоты, рефералы, shop/partners, ToS |
+| `personal` → `personal-<ver>`, `personal-latest` | UnlimitedPolicy: `PAYWALL_ENABLED=0`, без Partners, paywall-модули не импортируются |
 
-## Images
+## Образы
 
 ```
 ghcr.io/svergio/telegram-agent-bot/bot:<edition>-<version>
 ghcr.io/svergio/telegram-agent-bot/web:<edition>-<version>
 ```
 
-Example: `ghcr.io/svergio/telegram-agent-bot/bot:paywall-0.1.0`
+Пример: `ghcr.io/svergio/telegram-agent-bot/bot:paywall-0.1.0`
 
-## Publish
+## Публикация
 
-1. Land changes on `test` → `main` (CI green for both editions).
-2. Tag from `main`:
+1. Правки на `test` → merge в `main` (CI зелёный для обеих редакций).
+2. Тег с `main`:
 
 ```bash
 git checkout main
@@ -37,11 +37,11 @@ git tag -a v0.1.0 -m "Adamat v0.1.0"
 git push origin v0.1.0
 ```
 
-3. Workflow [`.github/workflows/release.yml`](../.github/workflows/release.yml) builds all 4 images from `main` and opens/updates the GitHub Release.
+3. Workflow [`.github/workflows/release.yml`](../.github/workflows/release.yml) собирает 4 образа из `main` и открывает/обновляет GitHub Release.
 
-Manual re-run: Actions → Release → Run workflow → version `0.1.0`.
+Ручной перезапуск: Actions → Release → Run workflow → version `0.1.0`.
 
-## Local build
+## Локальная сборка
 
 ```bash
 EDITION=paywall docker compose -f docker/docker-compose.yml build

@@ -1,16 +1,16 @@
-# Editions: paywall vs personal
+# Редакции: paywall и personal
 
-One git tree (`main` / `test`). Two runtime artifacts via `BOT_EDITION` (Docker build-arg `EDITION`).
+Одно git-дерево (`main` / `test`). Два рантайм-артефакта через `BOT_EDITION` (Docker build-arg `EDITION`).
 
-There are **no** `paywall-*` / `personal-*` branches. Editions share handlers, harness, and tools; billing UI and quotas are behind an access policy.
+Веток `paywall-*` / `personal-*` **нет**. Handlers, harness и tools общие; биллинг и квоты — за политикой доступа.
 
-## Switch
+## Переключение
 
-| Env | Effect |
+| Env | Эффект |
 |---|---|
-| `BOT_EDITION=paywall` | Default commercial build: quotas, ToS, shop/partners admin |
-| `BOT_EDITION=personal` | Unlimited access; Partners tab off; paywall modules must not import |
-| `PAYWALL_ENABLED=0` | Compat: treated like personal when `BOT_EDITION` unset |
+| `BOT_EDITION=paywall` | Коммерческая сборка: квоты, ToS, админка shop/partners |
+| `BOT_EDITION=personal` | Безлимит; вкладка Partners выкл.; paywall-модули не должны импортироваться |
+| `PAYWALL_ENABLED=0` | Совместимость: как personal, если `BOT_EDITION` не задан |
 
 Docker / compose:
 
@@ -19,7 +19,7 @@ EDITION=paywall docker compose -f docker/docker-compose.yml up -d --build
 EDITION=personal docker compose -f docker/docker-compose.yml up -d --build
 ```
 
-Images: see [release.md](./release.md).
+Образы: [release.md](./release.md).
 
 ## AccessPolicy
 
@@ -37,42 +37,42 @@ UnlimitedPolicy   QuotaPolicy
 
 | | `UnlimitedPolicy` | `QuotaPolicy` |
 |---|---|---|
-| Module | [`infrastructure/policy_personal.py`](../infrastructure/policy_personal.py) | [`infrastructure/policy_paywall.py`](../infrastructure/policy_paywall.py) |
-| Quotas | always allow | `check_quota` / `consume_quota` |
-| Shop / upsell / referrals | stubs / disabled | `domain.shop`, `domain.upsell` |
-| Admin `/partners` | not registered (404) | registered |
-| Nav | `show_partners_nav=false` | `show_partners_nav=true` |
+| Модуль | [`infrastructure/policy_personal.py`](../infrastructure/policy_personal.py) | [`infrastructure/policy_paywall.py`](../infrastructure/policy_paywall.py) |
+| Квоты | всегда разрешено | `check_quota` / `consume_quota` |
+| Магазин / upsell / рефералы | заглушки / выкл. | `domain.shop`, `domain.upsell` |
+| Админ `/partners` | не регистрируется (404) | регистрируется |
+| Навигация | `show_partners_nav=false` | `show_partners_nav=true` |
 
-Factory: [`domain/access.py`](../domain/access.py) — personal loads only `UnlimitedPolicy`; paywall **lazily** imports `QuotaPolicy` (and thus shop/upsell).
+Фабрика: [`domain/access.py`](../domain/access.py) — personal грузит только `UnlimitedPolicy`; paywall **лениво** импортирует `QuotaPolicy` (и shop/upsell).
 
-`usage_tracker` stays in core for both editions (neutral metering). The harness does not know about billing.
+`usage_tracker` остаётся в ядре обеих редакций (нейтральный учёт). Харнес про биллинг не знает.
 
 ## Import guard (personal)
 
-These modules raise if imported while `BOT_EDITION=personal` (unless `ALLOW_PAYWALL_IMPORT_IN_PERSONAL=1` for unit tests):
+Эти модули падают при импорте, если `BOT_EDITION=personal` (кроме `ALLOW_PAYWALL_IMPORT_IN_PERSONAL=1` для юнит-тестов):
 
 - `domain.shop`
 - `domain.shop_catalog`
 - `domain.upsell`
 - `infrastructure.policy_paywall`
 
-CI runs a matrix (`paywall` \| `personal`). Isolation is asserted by [`tests/test_edition_isolation.py`](../tests/test_edition_isolation.py) in a clean subprocess (no `ALLOW_*`).
+CI гоняет матрицу (`paywall` \| `personal`). Изоляцию проверяет [`tests/test_edition_isolation.py`](../tests/test_edition_isolation.py) в чистом subprocess (без `ALLOW_*`).
 
-## Dialog «Сбросить»
+## Диалог «Сбросить»
 
-Clears for the active mode:
+Для активного режима очищает:
 
-1. Session history (file / Redis / `session_turns`)
-2. Chat RAG memory + agent plans
-3. **Full user workspace** on host + best-effort sandbox mirror (`scripts/`, `downloads/`, `state.json`, …)
-4. All `media_blobs` for that user
+1. Историю сессии (файл / Redis / `session_turns`)
+2. Chat RAG memory + планы агента
+3. **Весь user workspace** на хосте + best-effort mirror в sandbox (`scripts/`, `downloads/`, `state.json`, …)
+4. Все `media_blobs` этого пользователя
 
-Telegram message history is **not** deleted (chat feed). See also [PRIVACY.md](../PRIVACY.md).
+Лента сообщений в Telegram **не** удаляется. См. [PRIVACY.md](../PRIVACY.md).
 
-## Operator checklist
+## Чеклист оператора
 
-| Goal | Set |
+| Цель | Выставить |
 |---|---|
-| Commercial bot | `BOT_EDITION=paywall`, `PAYWALL_ENABLED=1`, ToS URLs / `LEGAL_CONTACT` |
-| Personal / family | `BOT_EDITION=personal` (paywall stays off) |
-| Local pytest both editions | `BOT_EDITION=paywall` or `personal` as in CI matrix |
+| Коммерческий бот | `BOT_EDITION=paywall`, `PAYWALL_ENABLED=1`, ToS URL / `LEGAL_CONTACT` |
+| Личный / семейный | `BOT_EDITION=personal` (пейволл выкл.) |
+| Локальный pytest обеих редакций | `BOT_EDITION=paywall` или `personal`, как в CI-матрице |

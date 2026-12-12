@@ -195,11 +195,13 @@ BOT_EDITION=personal PAYWALL_ENABLED=0 .venv/bin/python -m pytest tests/test_edi
 
 ## Документация
 
+Оглавление (русский): [docs/README.md](./docs/README.md).
+
 | Документ | Тема |
 |---|---|
-| [docs/editions.md](./docs/editions.md) | AccessPolicy, paywall vs personal, «Сбросить», CI isolation |
-| [docs/release.md](./docs/release.md) | GHCR tags, publish flow |
-| [docs/skills.md](./docs/skills.md) | Откуда skills, allowlist, backends «как у нас» |
+| [docs/editions.md](./docs/editions.md) | AccessPolicy, paywall / personal, «Сбросить», CI isolation |
+| [docs/release.md](./docs/release.md) | Теги GHCR, публикация |
+| [docs/skills.md](./docs/skills.md) | Откуда skills, allowlist, бэкенды «как у нас» |
 | [PRIVACY.md](./PRIVACY.md) | Данные и self-host |
 | [SECURITY.md](./SECURITY.md) | Отчёты об уязвимостях |
 
