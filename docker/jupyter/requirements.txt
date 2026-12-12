@@ -1,0 +1,12 @@
+# Pin to duckdb-mcp (tools/duckdb-mcp ==1.5.6); storage format must match shared analytics.duckdb
+duckdb==1.5.6
+jupysql>=0.10.0
+seaborn>=0.13.0
+plotly>=5.24.0
+pyarrow>=17.0.0
+openpyxl>=3.1.0
+duckdb-engine>=0.13.0
+ipython-sql>=0.5.0
+# Required for jupyter-mcp cell tools (--jupyterlab true uses YDoc/RTC)
+jupyter-collaboration
+jupyter-mcp-tools>=0.1.7

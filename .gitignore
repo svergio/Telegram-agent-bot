@@ -20,3 +20,4 @@ reminders/
 .DS_Store
 .env.personal
 docker/docker-compose.*.local.yml
+docker/docker-compose.*.vds.yml
