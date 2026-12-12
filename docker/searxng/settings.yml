@@ -1,0 +1,41 @@
+use_default_settings: true
+
+general:
+  instance_name: searxng
+
+search:
+  safe_search: 0
+  autocomplete: ""
+  default_lang: ru-RU
+  formats:
+    - html
+    - json
+
+server:
+  port: 8080
+  bind_address: 0.0.0.0
+  secret_key: "change-me-searxng-web"
+  limiter: false
+  public_instance: false
+  image_proxy: false
+  method: GET
+
+engines:
+  - name: bing
+    disabled: false
+  - name: wikipedia
+    disabled: false
+  - name: startpage
+    disabled: false
+  - name: duckduckgo
+    disabled: false
+  - name: google_images
+    disabled: false
+  - name: bing_images
+    disabled: false
+  - name: duckduckgo_images
+    disabled: false
+  - name: qwant_images
+    disabled: false
+  - name: unsplash
+    disabled: false

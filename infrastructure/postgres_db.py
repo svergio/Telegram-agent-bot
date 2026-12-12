@@ -199,8 +199,13 @@ def admin_database_url() -> str:
     if raw:
         return raw
     url = database_url()
+    # Compose stack uses POSTGRES_USER=postgres; legacy local stack used role "adamat".
     if "adamat_app" in url:
-        return url.replace("adamat_app", "adamat")
+        admin_user = (os.getenv("POSTGRES_USER") or "postgres").strip() or "postgres"
+        admin_pass = (os.getenv("POSTGRES_PASSWORD") or "postgres").strip() or "postgres"
+        return url.replace("adamat_app:adamat", f"{admin_user}:{admin_pass}").replace(
+            "adamat_app", admin_user
+        )
     return url
 
 

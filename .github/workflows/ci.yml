@@ -47,6 +47,6 @@ jobs:
           REDIS_URL: ""
           DATABASE_URL: ""
         run: |
-          # Exclude network/LLM hangs and redis/live cases; keep offline unit suite green.
+          # Exclude redis / heavy optional stacks; unit suite is offline (no live LLM).
           PYTHONPATH=. pytest tests/ -q --tb=short \
-            -k 'not redis and not live and not summarize_and_fold and not generate_image_mock and not run_deep_research_rounds and not run_deep_research_two and not searxng_images_compose and not search_danbooru and not skills_allowlist and not preload_profiles and not sandbox_coding_skill and not sentence_transformers'
+            -k 'not redis and not summarize_and_fold and not generate_image_mock and not run_deep_research_rounds and not run_deep_research_two and not searxng_images_compose and not search_danbooru and not skills_allowlist and not preload_profiles and not sandbox_coding_skill and not sentence_transformers'
