@@ -159,3 +159,33 @@ def test_jev_verify_deliverable_disabled(monkeypatch: pytest.MonkeyPatch) -> Non
     out = jev_gates.jev_verify_deliverable("task", "answer", "(no files)")
     assert out.get("disabled") is True
     assert out.get("ok") is True
+
+
+def test_pg_media_preview_counts_as_file_ok():
+    from unittest.mock import patch
+
+    from infrastructure.deliverable_preview import (
+        heuristic_deliverable_check,
+        preview_one,
+    )
+
+    blob = {
+        "media_id": "abc",
+        "user_id": 1,
+        "filename": "img.png",
+        "mime_type": "image/png",
+        "data": b"\x89PNG" + b"0" * 100,
+        "meta": {},
+        "uri": "pg://media/abc",
+    }
+    with patch("infrastructure.postgres_db.load_media_blob", return_value=blob):
+        prev = preview_one("pg://media/abc")
+    assert prev["exists"] is True
+    out = heuristic_deliverable_check(
+        task="сделай мем Держи",
+        answer="Готово — мем с надписью ДЕРЖИ.",
+        media_paths=["pg://media/abc"],
+        previews=[prev],
+    )
+    assert out["ok"] is True
+    assert out["files_ok"] >= 1
