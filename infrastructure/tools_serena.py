@@ -119,12 +119,13 @@ def build_serena_tools(
 
     @tool("serena_repl")
     def serena_repl_(code: str) -> str:
-        """Serena IDE REPL in the sandbox for workspace code AND structured data/drafts.
-        Prefer over blind workspace_edit for multi-file Python/JS/Markdown/JSON.
-        Good for editing scripts/state.json, scripts/content.md section-by-section
-        (facts, ad copy) so large payloads stay on disk, not in one tool-arg.
-        Use progressive disclosure: print(s.info('lsp.find_symbol')) then call APIs.
-        Project root is the user workspace. Do NOT use for office binary builds (docx/pdf)."""
+        """Serena IDE REPL for LSP/refactor on files ALREADY in the user workspace.
+        Prefer over blind workspace_edit for symbol-aware Python/JS/Markdown/JSON edits.
+        NOT for greenfield multi-artifact jobs (schema+seed+HTML+ads) — use
+        delegate_subagent(role=code|write|research) for those workstreams.
+        OK for section edits of scripts/state.json / content.md after they exist.
+        Progressive disclosure: print(s.info('lsp.find_symbol')) then call APIs.
+        Do NOT use for office binary builds (docx/pdf) or downloads/ deliverables."""
         try:
             return serena_repl(uid, code, data_dir=ddir, context_id=ctx)
         except Exception as exc:  # noqa: BLE001

@@ -328,9 +328,10 @@ def build_plan_tools(
         """Create/replace the solution checklist for a hard multi-step user task.
         steps = milestones of SOLVING the problem itself (algorithm, cases, proof),
         not meta process («write file», «run sandbox», «answer user»).
-        For independent research/writing/coding workstreams, include steps that call
-        delegate_subagent(role=research|write|code); parent keeps images/deep_research/final reply.
-        Rewrite via plan_write_ again if the problem turns out harder than expected."""
+        When ≥2 independent research/writing/coding workstreams exist, steps MUST
+        literally include 'delegate_subagent(role=research|write|code)' — then CALL
+        that tool. serena_repl is not a substitute. Parent keeps images/deep_research/
+        final reply. Rewrite via plan_write_ again if scope grows."""
         if isinstance(steps, str):
             try:
                 parsed = json.loads(steps)
@@ -340,7 +341,16 @@ def build_plan_tools(
         else:
             steps_list = list(steps or [])
         plan = plan_write(uid, steps_list, turn_id=tid, task=task_s)
-        return json.dumps(_compact_plan_status(plan), ensure_ascii=False)
+        out = _compact_plan_status(plan)
+        joined = " ".join(str(s) for s in steps_list).lower()
+        if len(steps_list) >= 3 and "delegate_subagent" not in joined:
+            out["nudge"] = (
+                "HARD multi-step plan without delegate_subagent steps. "
+                "Rewrite plan_write_ to assign research/write/code workstreams to "
+                "delegate_subagent(role=...), then CALL that tool — do not solo via "
+                "serena_repl/workspace_*."
+            )
+        return json.dumps(out, ensure_ascii=False)
 
     @tool
     def plan_update_(step_id: int, status: str, evidence: str = "") -> str:
