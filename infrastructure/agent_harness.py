@@ -96,6 +96,12 @@ DELIVERABLE_GATE_FAIL_RU = (
     "Повтори запрос или уточни формат (например: docx + краткое резюме)."
 )
 
+DELIVERABLE_GATE_FAIL_CODE_RU = (
+    "Не смог доставить артефакты в чат: в downloads/ пусто или ответ сломался на tool-call. "
+    "Повтори: пиши CSV/HTML/SQL/PY через workspace_write в downloads/ кусками ≤2k "
+    "(не весь скрипт в один tool-arg и не в /workspace/data песочницы)."
+)
+
 _TOOL_INTENTION_RE = re.compile(
     r"(?is)(?:let me (?:call|make|write|invoke)|i(?:'ll| will) (?:call|make)|"
     r"actually[, ]+(?:i |let |wait)|i need to (?:call|check|be careful)|"
@@ -888,13 +894,44 @@ def _merge_office_rescue(
 
 def _answer_looks_usable(answer: str) -> bool:
     text = (answer or "").strip()
-    if len(text) < 8 or text == DELIVERABLE_GATE_FAIL_RU:
+    if len(text) < 8 or text in {
+        DELIVERABLE_GATE_FAIL_RU,
+        DELIVERABLE_GATE_FAIL_CODE_RU,
+    }:
         return False
     if looks_like_xml_tool_dump(text) or looks_like_tool_json_overflow(text):
         return False
     if looks_like_tool_intention_monologue(text):
         return False
     return True
+
+
+def _salvage_answer_prefix(answer: str) -> str:
+    """Keep a short human prefix when the model appended a tool/code dump."""
+    text = (answer or "").strip()
+    if not text:
+        return ""
+    cut_at = len(text)
+    for sep in (
+        "\n{",
+        "\nimport ",
+        "\nfrom ",
+        "\n```",
+        "\nworkspace_write",
+        "\n<tool_call>",
+        "\ndef ",
+        '\n{"',
+        "\nos.makedirs",
+    ):
+        i = text.find(sep)
+        if 40 <= i < cut_at:
+            cut_at = i
+    if cut_at >= len(text):
+        return text if _answer_looks_usable(text) else ""
+    prefix = text[:cut_at].strip()
+    if _answer_looks_usable(prefix):
+        return prefix
+    return ""
 
 
 def _deliverable_fail_fallback(
@@ -923,7 +960,15 @@ def _deliverable_fail_fallback(
             dl = root / "downloads"
             if dl.is_dir():
                 for p in sorted(dl.glob("*"), key=lambda x: x.stat().st_mtime, reverse=True):
-                    if p.suffix.lower() in {".md", ".txt", ".json", ".sql", ".csv"} and p.is_file():
+                    if p.suffix.lower() in {
+                        ".md",
+                        ".txt",
+                        ".json",
+                        ".sql",
+                        ".csv",
+                        ".html",
+                        ".py",
+                    } and p.is_file():
                         try:
                             text = p.read_text(encoding="utf-8").strip()
                         except OSError:
@@ -933,6 +978,9 @@ def _deliverable_fail_fallback(
                             break
         except Exception:
             pass
+    salvaged = _salvage_answer_prefix(answer)
+    if salvaged:
+        return salvaged, media
     if _answer_looks_usable(answer):
         return (answer or "").strip(), media
     if draft and len(draft) >= 40:
@@ -951,7 +999,10 @@ def _deliverable_fail_fallback(
         except Exception:
             name = Path(str(media[-1])).name
             return f"{OFFICE_AUTOSAVE_SUMMARY_RU} Файл: `{name}`.", media
-    return DELIVERABLE_GATE_FAIL_RU, media
+    # Never show the office/docx hint for code/data tasks.
+    if want_office:
+        return DELIVERABLE_GATE_FAIL_RU, media
+    return DELIVERABLE_GATE_FAIL_CODE_RU, media
 
 
 def looks_like_tool_intention_monologue(text: str) -> bool:
@@ -2208,6 +2259,7 @@ def run_bot_agent_loop(
             or looks_like_xml_tool_dump(final_answer)
             or looks_like_tool_intention_monologue(final_answer)
             or final_answer == DELIVERABLE_GATE_FAIL_RU
+            or final_answer == DELIVERABLE_GATE_FAIL_CODE_RU
         ):
             draft = str((office_rescue or {}).get("draft_text") or "").strip()
             if not want_office and draft and len(draft) >= 40:
@@ -2224,12 +2276,13 @@ def run_bot_agent_loop(
                         else "content.md"
                     )
                     final_answer = f"{OFFICE_AUTOSAVE_SUMMARY_RU} Файл: `{name}`."
-    elif answer == DELIVERABLE_GATE_FAIL_RU:
-        final_answer = DELIVERABLE_GATE_FAIL_RU
+    elif answer in {DELIVERABLE_GATE_FAIL_RU, DELIVERABLE_GATE_FAIL_CODE_RU}:
+        final_answer = answer
     deliverable_failed = (
         final_answer
         in {
             DELIVERABLE_GATE_FAIL_RU,
+            DELIVERABLE_GATE_FAIL_CODE_RU,
             XML_TOOL_FALLBACK_RU,
             COT_MONOLOGUE_FALLBACK_RU,
             COT_CONTINUE_FALLBACK_RU,

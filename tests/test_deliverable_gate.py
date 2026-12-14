@@ -200,6 +200,7 @@ def test_pg_media_preview_counts_as_file_ok():
 
 def test_deliverable_fail_fallback_keeps_usable_answer(tmp_path: Path) -> None:
     from infrastructure.agent_harness import (
+        DELIVERABLE_GATE_FAIL_CODE_RU,
         DELIVERABLE_GATE_FAIL_RU,
         _deliverable_fail_fallback,
     )
@@ -214,6 +215,31 @@ def test_deliverable_fail_fallback_keeps_usable_answer(tmp_path: Path) -> None:
     )
     assert answer != DELIVERABLE_GATE_FAIL_RU
     assert "SQL-модель" in answer
+
+    code_fail, _ = _deliverable_fail_fallback(
+        user_id=1,
+        task="E-Commerce CSV DuckDB Plotly dashboard.html",
+        answer="",
+        media_attachments=[],
+        data_dir=tmp_path,
+        want_office=False,
+    )
+    assert code_fail == DELIVERABLE_GATE_FAIL_CODE_RU
+    assert "docx" not in code_fail.lower()
+
+    salvaged, _ = _deliverable_fail_fallback(
+        user_id=1,
+        task="E-Commerce CSV DuckDB",
+        answer=(
+            "Готово: метрики посчитаны, см. downloads/analytics.csv.\n"
+            "import os\nos.makedirs('/workspace/data')"
+        ),
+        media_attachments=[],
+        data_dir=tmp_path,
+        want_office=False,
+    )
+    assert "метрики" in salvaged
+    assert "import os" not in salvaged
 
 
 def test_collect_media_survives_repair_human_message(tmp_path: Path) -> None:
