@@ -63,7 +63,8 @@ def test_plan_message_survives_tool_start_and_stop():
         await anim.stop(delete_status=True)
         assert anim._status_message_id is None
         assert anim._plan_message_id == 20
-        assert anim._plan_done is True
+        # Pending steps must not claim «Готово».
+        assert anim._plan_done is False
 
     asyncio.run(_run())
     assert bot.delete_message.await_count >= 1
@@ -72,4 +73,56 @@ def test_plan_message_survives_tool_start_and_stop():
         or (c.args[2] if c.args and len(c.args) > 2 else "")
         for c in bot.edit_message_text.await_args_list
     ]
+    assert not any("Готово" in (t or "") for t in edits)
+
+
+def test_plan_gotovo_only_when_all_done():
+    bot = MagicMock()
+    status_msg = MagicMock()
+    status_msg.message_id = 10
+    plan_msg = MagicMock()
+    plan_msg.message_id = 20
+    bot.send_message = AsyncMock(side_effect=[status_msg, plan_msg])
+    bot.edit_message_text = AsyncMock()
+    bot.delete_message = AsyncMock()
+    bot.send_chat_action = AsyncMock()
+
+    anim = ThinkingAnimator(bot, chat_id=1, debug_tools=False)
+
+    async def _run() -> None:
+        await anim.start()
+        await anim.set_plan_checklist(
+            [
+                {"id": 0, "title": "A", "status": "done"},
+                {"id": 1, "title": "B", "status": "done"},
+            ]
+        )
+        await anim.stop(delete_status=True)
+        assert anim._plan_done is True
+
+    asyncio.run(_run())
+    edits = [
+        (c.kwargs.get("text") if c.kwargs else None)
+        or (c.args[2] if c.args and len(c.args) > 2 else "")
+        for c in bot.edit_message_text.await_args_list
+    ]
     assert any("Готово" in (t or "") for t in edits)
+
+
+def test_apply_jev_plan_scores_marks_done():
+    from infrastructure import agent_planner
+
+    agent_planner.plan_clear(77, turn_id="t-auto")
+    agent_planner.plan_write(77, ["A", "B", "C"], turn_id="t-auto", task="task")
+    gate = {
+        "disabled": False,
+        "ok": False,
+        "failed_steps": [2],
+        "step_scores": {"0": 0.9, "1": 0.8, "2": 0.1},
+    }
+    plan = agent_planner.apply_jev_plan_scores(77, gate, turn_id="t-auto")
+    assert plan is not None
+    assert plan["steps"][0]["status"] == "done"
+    assert plan["steps"][1]["status"] == "done"
+    assert plan["steps"][2]["status"] != "done"
+    agent_planner.plan_clear(77, turn_id="t-auto")

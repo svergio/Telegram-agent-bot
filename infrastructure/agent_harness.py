@@ -475,6 +475,15 @@ class ToolBudgetMiddleware(AgentMiddleware):
     def _hard_limit(self) -> int:
         return max(self.max_tool_steps, self.max_tool_steps * 2)
 
+    def grant_repair_budget(self, extra_steps: int = 6) -> None:
+        """Allow gate repair rounds to call tools after the main loop hit the soft/hard cap."""
+        bump = max(0, int(extra_steps))
+        if bump <= 0:
+            return
+        self.max_tool_steps = int(self.max_tool_steps) + bump
+        self.counter.pop("over_budget_emitted", None)
+        self.counter["doom_loop"] = 0
+
     def _maybe_emit_over_budget(self, n: int) -> None:
         soft = self._soft_limit()
         if n <= soft or self.counter.get("over_budget_emitted"):
@@ -877,6 +886,17 @@ def _merge_office_rescue(
     return media, answer, bool(media or draft)
 
 
+def _answer_looks_usable(answer: str) -> bool:
+    text = (answer or "").strip()
+    if len(text) < 8 or text == DELIVERABLE_GATE_FAIL_RU:
+        return False
+    if looks_like_xml_tool_dump(text) or looks_like_tool_json_overflow(text):
+        return False
+    if looks_like_tool_intention_monologue(text):
+        return False
+    return True
+
+
 def _deliverable_fail_fallback(
     *,
     user_id: str | int,
@@ -889,37 +909,35 @@ def _deliverable_fail_fallback(
     """Prefer workspace draft + keep media over wiping the turn on gate failure."""
     media = list(media_attachments or [])
     draft = ""
-    if not want_office:
+    try:
+        from infrastructure.workspace_session_files import DRAFT_REL, read_draft_text
+
+        draft = (read_draft_text(user_id, data_dir=data_dir, rel=DRAFT_REL) or "").strip()
+    except Exception:
+        draft = ""
+    if not draft:
         try:
-            from infrastructure.workspace_session_files import DRAFT_REL, read_draft_text
+            from infrastructure.tools_workspace import ensure_workspace
 
-            draft = (read_draft_text(user_id, data_dir=data_dir, rel=DRAFT_REL) or "").strip()
+            root = ensure_workspace(user_id, data_dir=data_dir)
+            dl = root / "downloads"
+            if dl.is_dir():
+                for p in sorted(dl.glob("*"), key=lambda x: x.stat().st_mtime, reverse=True):
+                    if p.suffix.lower() in {".md", ".txt", ".json", ".sql", ".csv"} and p.is_file():
+                        try:
+                            text = p.read_text(encoding="utf-8").strip()
+                        except OSError:
+                            continue
+                        if len(text) >= 40:
+                            draft = text
+                            break
         except Exception:
-            draft = ""
-        if not draft:
-            try:
-                from infrastructure.tools_workspace import ensure_workspace
-
-                root = ensure_workspace(user_id, data_dir=data_dir)
-                dl = root / "downloads"
-                if dl.is_dir():
-                    for p in sorted(dl.glob("*"), key=lambda x: x.stat().st_mtime, reverse=True):
-                        if p.suffix.lower() in {".md", ".txt", ".json"} and p.is_file():
-                            try:
-                                text = p.read_text(encoding="utf-8").strip()
-                            except OSError:
-                                continue
-                            if len(text) >= 40:
-                                draft = text
-                                break
-            except Exception:
-                pass
+            pass
+    if _answer_looks_usable(answer):
+        return (answer or "").strip(), media
     if draft and len(draft) >= 40:
         return draft, media
     if media and not want_office:
-        # Keep creatives; short notice instead of hard fail wipe.
-        if (answer or "").strip() and answer != DELIVERABLE_GATE_FAIL_RU:
-            return answer, media
         return (
             "Собрал материалы (см. вложения). Краткий текст ответа не собрался — "
             "повтори запрос или уточни формат.",
@@ -1144,7 +1162,32 @@ _MEDIA_ATTACH_RE = re.compile(
     r'"media_attachments"\s*:\s*\[(.*?)\]',
     re.DOTALL,
 )
-_MEDIA_PATH_QUOTED_RE = re.compile(r'"(pg://media/[^"]+|[^"]+\.(?:png|jpg|jpeg|webp|gif|pdf|txt|md|csv|docx|xlsx|zip))"')
+_MEDIA_PATH_QUOTED_RE = re.compile(
+    r'"(pg://media/[^"]+|[^"]+\.(?:png|jpg|jpeg|webp|gif|pdf|txt|md|csv|docx|xlsx|zip|'
+    r'py|sql|json|yaml|yml|html|toml|xml))"'
+)
+_MEDIA_SUFFIXES = {
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".gif",
+    ".pdf",
+    ".docx",
+    ".xlsx",
+    ".txt",
+    ".md",
+    ".csv",
+    ".py",
+    ".sql",
+    ".json",
+    ".yaml",
+    ".yml",
+    ".html",
+    ".zip",
+    ".toml",
+    ".xml",
+}
 
 
 def collect_media_attachments(messages: list[Any]) -> list[str]:
@@ -1178,19 +1221,11 @@ def collect_media_attachments(messages: list[Any]) -> list[str]:
                 _add(str(data.get(key) or ""))
             # path only if it looks like media / downloads deliverable
             p = str(data.get("path") or "").strip()
-            if p.startswith("pg://") or p.startswith("downloads/") or Path(p).suffix.lower() in {
-                ".png",
-                ".jpg",
-                ".jpeg",
-                ".webp",
-                ".gif",
-                ".pdf",
-                ".docx",
-                ".xlsx",
-                ".txt",
-                ".md",
-                ".csv",
-            }:
+            if (
+                p.startswith("pg://")
+                or p.startswith("downloads/")
+                or Path(p).suffix.lower() in _MEDIA_SUFFIXES
+            ):
                 if p.startswith("downloads/") or p.startswith("pg://") or Path(p).is_file():
                     _add(p)
         else:
@@ -1206,8 +1241,20 @@ def collect_media_attachments(messages: list[Any]) -> list[str]:
     return paths
 
 
-def collect_media_attachments_current_turn(messages: list[Any]) -> list[str]:
-    """Only ToolMessage media after the latest HumanMessage — not stale plots from session history."""
+def collect_media_attachments_current_turn(
+    messages: list[Any],
+    *,
+    after_index: int | None = None,
+) -> list[str]:
+    """ToolMessage media for this turn.
+
+    Prefer ``after_index`` = len(prior) so gate/repair HumanMessages do not drop
+    files produced earlier in the same turn. Falls back to the last HumanMessage
+    only when after_index is unset.
+    """
+    if after_index is not None:
+        start = max(0, int(after_index))
+        return collect_media_attachments(messages[start:])
     start = 0
     for i, msg in enumerate(messages):
         if isinstance(msg, HumanMessage):
@@ -1445,7 +1492,15 @@ def run_bot_agent_loop(
         except Exception:  # noqa: BLE001
             pass
         prior = load_session_messages(user_id, context_id, data_dir=data_dir)
+    prior_len = len(prior)
     invoke_messages: list[Any] = list(prior) + [HumanMessage(content=task)]
+    turn_start_mtime_ns = 0
+    try:
+        import time as _time
+
+        turn_start_mtime_ns = int(_time.time_ns())
+    except Exception:
+        turn_start_mtime_ns = 0
 
     try:
         from infrastructure.deliverable_preview import office_intent as _office_intent
@@ -1730,7 +1785,7 @@ def run_bot_agent_loop(
                         build=want_office,
                         context_id=context_id,
                     )
-    media_attachments = collect_media_attachments_current_turn(messages)
+    media_attachments = collect_media_attachments_current_turn(messages, after_index=prior_len)
     media_attachments, answer, _rescued = _merge_office_rescue(
         media_attachments=media_attachments,
         answer=answer or "",
@@ -1755,6 +1810,7 @@ def run_bot_agent_loop(
     sandbox_gate: dict[str, Any] | None = None
 
     if trace_has_sandbox_failures(trace):
+        budget_mw.grant_repair_budget(6)
         sandbox_gate = {"ok": False, "summary": sandbox_fail_summary(trace)}
         if on_step:
             try:
@@ -1780,7 +1836,7 @@ def run_bot_agent_loop(
                 messages=messages,
                 max_continuations=1,
             )
-            media_attachments = collect_media_attachments_current_turn(messages)
+            media_attachments = collect_media_attachments_current_turn(messages, after_index=prior_len)
             sandbox_gate = {
                 "ok": not trace_has_sandbox_failures(trace),
                 "summary": sandbox_fail_summary(trace),
@@ -1802,6 +1858,7 @@ def run_bot_agent_loop(
                 return_model=chosen,
             )
             if isinstance(plan_gate, dict) and plan_gate.get("ok") is False:
+                budget_mw.grant_repair_budget(6)
                 failed = list(plan_gate.get("failed_steps") or [])
                 feedback = agent_planner.feedback_for_failed_steps(plan, failed)
                 if trace_has_sandbox_failures(trace):
@@ -1842,7 +1899,9 @@ def run_bot_agent_loop(
                         messages=messages,
                         max_continuations=1,
                     )
-                    media_attachments = collect_media_attachments_current_turn(messages)
+                    media_attachments = collect_media_attachments_current_turn(
+                        messages, after_index=prior_len
+                    )
                     plan_gate = agent_planner.verify_plan_completion_with_jev(
                         user_id,
                         turn_id=tid,
@@ -1852,6 +1911,18 @@ def run_bot_agent_loop(
                     )
                 except Exception as exc:  # noqa: BLE001
                     log.warning("plan gate repair failed: %s", exc)
+            if isinstance(plan_gate, dict):
+                try:
+                    agent_planner.apply_jev_plan_scores(user_id, plan_gate, turn_id=tid)
+                    if on_step:
+                        on_step(
+                            {
+                                "phase": "plan",
+                                "plan": agent_planner.get_plan(user_id, turn_id=tid),
+                            }
+                        )
+                except Exception:
+                    log.debug("plan auto-done skipped", exc_info=True)
     except Exception:  # noqa: BLE001
         log.debug("plan gate skipped", exc_info=True)
 
@@ -1894,7 +1965,7 @@ def run_bot_agent_loop(
                 messages=messages,
                 max_continuations=1,
             )
-            media_attachments = collect_media_attachments_current_turn(messages)
+            media_attachments = collect_media_attachments_current_turn(messages, after_index=prior_len)
             plan_now = agent_planner.get_plan(user_id, turn_id=tid)
             open_titles = _open_plan_step_titles(plan_now)
             still_mono = _last_ai_is_monologue(messages) or looks_like_tool_intention_monologue(
@@ -1977,6 +2048,7 @@ def run_bot_agent_loop(
                 except Exception:
                     pass
             if need_repair:
+                budget_mw.grant_repair_budget(6)
                 feedback = str(heur.get("feedback") or "").strip()
                 if not feedback:
                     feedback = (
@@ -2012,7 +2084,7 @@ def run_bot_agent_loop(
                         max_continuations=1,
                     )
                     # Gate HumanMessage truncates "current turn" — keep prior media.
-                    media_after = collect_media_attachments_current_turn(messages)
+                    media_after = collect_media_attachments_current_turn(messages, after_index=prior_len)
                     media_attachments = list(
                         dict.fromkeys([*media_before_gate, *media_after])
                     )
@@ -2102,18 +2174,19 @@ def run_bot_agent_loop(
             except Exception:  # noqa: BLE001
                 pass
 
-    if not cot_continue_payload:
-        gate_failed = (
-            isinstance(deliverable_gate, dict) and deliverable_gate.get("ok") is False
-        )
-        # Keep plan across follow-ups when delivery failed (user will retry).
-        if not gate_failed and answer != DELIVERABLE_GATE_FAIL_RU:
-            try:
-                from infrastructure import agent_planner
+    # Plan stays active until telegram_handlers finishes batch_rethink / finally clear.
 
-                agent_planner.plan_clear(user_id, turn_id=tid)
-            except Exception:
-                pass
+    try:
+        from infrastructure.tools_workspace import ensure_workspace, list_fresh_downloads
+
+        root = ensure_workspace(user_id, data_dir=data_dir)
+        fresh = list_fresh_downloads(root, since_mtime_ns=turn_start_mtime_ns)
+        if fresh:
+            media_attachments = list(
+                dict.fromkeys([*(media_attachments or []), *fresh])
+            )
+    except Exception:
+        log.debug("fresh downloads merge skipped", exc_info=True)
 
     media_attachments, answer, rescued_final = _merge_office_rescue(
         media_attachments=list(media_attachments or []),
@@ -2153,6 +2226,17 @@ def run_bot_agent_loop(
                     final_answer = f"{OFFICE_AUTOSAVE_SUMMARY_RU} Файл: `{name}`."
     elif answer == DELIVERABLE_GATE_FAIL_RU:
         final_answer = DELIVERABLE_GATE_FAIL_RU
+    deliverable_failed = (
+        final_answer
+        in {
+            DELIVERABLE_GATE_FAIL_RU,
+            XML_TOOL_FALLBACK_RU,
+            COT_MONOLOGUE_FALLBACK_RU,
+            COT_CONTINUE_FALLBACK_RU,
+        }
+        and not media_attachments
+        and not (clarify_payload and clarify_payload.get("questions"))
+    )
     out = {
         "ok": True,
         "answer": final_answer,
@@ -2164,6 +2248,7 @@ def run_bot_agent_loop(
         "max_tokens": dyn_max,
         "doom_loop": bool(tool_step.get("doom_loop")),
         "media_attachments": media_attachments,
+        "deliverable_failed": bool(deliverable_failed),
     }
     if office_rescue:
         out["office_rescue"] = {

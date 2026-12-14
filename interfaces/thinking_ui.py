@@ -346,6 +346,14 @@ class ThinkingAnimator:
             lines.append(f"<i>{html.escape(self._last_recovery)}</i>")
         return "\n".join(lines)
 
+    def _plan_all_done(self) -> bool:
+        if not self._plan_steps:
+            return False
+        for step in self._plan_steps:
+            if str(step.get("status") or "pending").lower() != "done":
+                return False
+        return True
+
     def _render_plan(self, *, done: bool = False) -> str:
         lines = ["<b>План</b>"]
         for step in self._plan_steps:
@@ -360,7 +368,8 @@ class ThinkingAnimator:
             else:
                 mark = "☐"
             lines.append(f"{mark} {title}")
-        if done:
+        # Only claim «Готово» when every checklist step is actually done.
+        if done and self._plan_all_done():
             lines.append("")
             lines.append("<i>Готово</i>")
         return "\n".join(lines)
@@ -758,9 +767,9 @@ class ThinkingAnimator:
             self._flush_task.cancel()
             self._flush_task = None
         await self.delete_overtime_notice()
-        # Keep plan message in chat; mark done if we had steps.
+        # Keep plan message in chat; footer «Готово» only if all steps are done.
         if self._plan_steps and self._plan_message_id is not None:
-            self._plan_done = True
+            self._plan_done = self._plan_all_done()
             try:
                 await self._publish_plan()
             except Exception:
