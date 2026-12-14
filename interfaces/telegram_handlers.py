@@ -1696,6 +1696,41 @@ async def _resolve_media_paths(
     return out
 
 
+async def _tg_send_with_retry(coro_factory, *, label: str) -> None:
+    """Retry transient Telegram failures (Bad Gateway / timeout / flood)."""
+    from telegram.error import NetworkError, RetryAfter, TimedOut
+
+    from interfaces.tg_rate_limit import get_tg_write_gate
+
+    gate = get_tg_write_gate()
+    last_exc: BaseException | None = None
+    for attempt in range(1, 4):
+        try:
+            await gate.call(coro_factory, kind="deliver")
+            return
+        except RetryAfter as exc:
+            last_exc = exc
+            delay = float(getattr(exc, "retry_after", 1) or 1)
+            await asyncio.sleep(min(max(delay, 0.5), 120.0))
+        except (TimedOut, NetworkError) as exc:
+            last_exc = exc
+            logger.warning(
+                "tg media transient fail attempt=%s/%s label=%s err=%s",
+                attempt,
+                3,
+                label,
+                exc,
+            )
+            if attempt >= 3:
+                break
+            await asyncio.sleep(0.8 * attempt)
+        except Exception as exc:
+            last_exc = exc
+            break
+    assert last_exc is not None
+    raise last_exc
+
+
 async def _send_media(
     chat_id: int,
     context: ContextTypes.DEFAULT_TYPE,
@@ -1715,9 +1750,10 @@ async def _send_media(
     if paths and not resolved:
         logger.warning("media paths missing: %s", paths)
         try:
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text="Не удалось приложить картинку — попробуйте ещё раз.",
+            await _safe_send_message(
+                context.bot,
+                chat_id,
+                "Не удалось приложить картинку — файл не найден. Попробуй ещё раз.",
             )
         except Exception:
             logger.debug("media-missing notice failed", exc_info=True)
@@ -1728,13 +1764,28 @@ async def _send_media(
             data = item.get("data") or b""
             name = str(item.get("filename") or "media.bin")
             mime = str(item.get("mime_type") or "")
-            bio = io.BytesIO(data)
-            bio.name = name
+            as_image = mime.startswith("image/") or Path(name).suffix.lower() in _IMAGE_SUFFIXES
             try:
-                if mime.startswith("image/") or Path(name).suffix.lower() in _IMAGE_SUFFIXES:
-                    await context.bot.send_photo(chat_id=chat_id, photo=bio)
+
+                async def _pg_photo(_data=data, _name=name):
+                    bio = io.BytesIO(_data)
+                    bio.name = _name
+                    return await context.bot.send_photo(chat_id=chat_id, photo=bio)
+
+                async def _pg_doc(_data=data, _name=name):
+                    bio = io.BytesIO(_data)
+                    bio.name = _name
+                    return await context.bot.send_document(
+                        chat_id=chat_id, document=bio, filename=_name
+                    )
+
+                if as_image:
+                    try:
+                        await _tg_send_with_retry(_pg_photo, label=f"pg-photo:{name}")
+                    except Exception:
+                        await _tg_send_with_retry(_pg_doc, label=f"pg-doc:{name}")
                 else:
-                    await context.bot.send_document(chat_id=chat_id, document=bio, filename=name)
+                    await _tg_send_with_retry(_pg_doc, label=f"pg-doc:{name}")
                 sent += 1
             except Exception:
                 logger.exception("send pg media failed %s", name)
@@ -1742,22 +1793,65 @@ async def _send_media(
         path = item
         if path.suffix.lower() in _IMAGE_SUFFIXES:
             try:
-                with path.open("rb") as fh:
-                    await context.bot.send_photo(chat_id=chat_id, photo=fh)
+
+                async def _file_photo(_path=path):
+                    with _path.open("rb") as fh:
+                        return await context.bot.send_photo(chat_id=chat_id, photo=fh)
+
+                await _tg_send_with_retry(_file_photo, label=f"photo:{path.name}")
                 sent += 1
                 continue
             except Exception:
                 logger.exception("send_photo failed %s — trying document", path)
         try:
-            with path.open("rb") as fh:
-                await context.bot.send_document(
-                    chat_id=chat_id,
-                    document=fh,
-                    filename=path.name,
-                )
+
+            async def _file_doc(_path=path):
+                with _path.open("rb") as fh:
+                    return await context.bot.send_document(
+                        chat_id=chat_id,
+                        document=fh,
+                        filename=_path.name,
+                    )
+
+            await _tg_send_with_retry(_file_doc, label=f"doc:{path.name}")
             sent += 1
         except Exception:
             logger.exception("send_document failed %s", path)
+    return sent
+
+
+async def _send_media_or_warn(
+    chat_id: int,
+    context: ContextTypes.DEFAULT_TYPE,
+    paths: list[str],
+    *,
+    user_id: int = 0,
+    ui_mode: int = 0,
+) -> int:
+    """Send media and tell the user if Telegram delivery failed after retries."""
+    wanted = len([p for p in (paths or []) if str(p).strip()])
+    if wanted <= 0:
+        return 0
+    sent = await _send_media(
+        chat_id, context, paths, user_id=user_id, ui_mode=ui_mode
+    )
+    if sent < wanted:
+        logger.error(
+            "media deliver incomplete chat_id=%s sent=%s wanted=%s paths=%s",
+            chat_id,
+            sent,
+            wanted,
+            paths,
+        )
+        try:
+            await _safe_send_message(
+                context.bot,
+                chat_id,
+                "Картинка сгенерирована, но вложение в Telegram не дошло "
+                "(сеть/API). Напиши «пришли ещё раз» — повторю отправку.",
+            )
+        except Exception:
+            logger.debug("media-fail notice failed", exc_info=True)
     return sent
 
 
@@ -2072,7 +2166,9 @@ async def _deliver_outcome(
     if outcome.paused == "cot_continue":
         if media:
             uid = update.effective_user.id if update.effective_user else 0
-            await _send_media(chat_id, context, media, user_id=uid, ui_mode=ui_mode)
+            await _send_media_or_warn(
+                chat_id, context, media, user_id=uid, ui_mode=ui_mode
+            )
         payload = dict(outcome.cot_continue or {})
         if not payload.get("task"):
             payload["task"] = original_task or (context.user_data.get("last_user_task") or "")
@@ -2157,8 +2253,9 @@ async def _deliver_outcome(
                 reply_markup=reply_kb,
             )
         if media:
-            uid = user_id
-            await _send_media(chat_id, context, media, user_id=uid, ui_mode=ui_mode)
+            await _send_media_or_warn(
+                chat_id, context, media, user_id=user_id, ui_mode=ui_mode
+            )
         if user_id:
             clear_pending(chat_id=chat_id, user_id=user_id, data_dir=data_dir)
     except Exception as exc:
@@ -4033,7 +4130,7 @@ async def recover_pending_turns_after_restart(application: Any) -> None:
                 if media:
                     try:
                         ctx = type("Ctx", (), {"bot": bot})()
-                        await _send_media(
+                        await _send_media_or_warn(
                             _chat_id,
                             ctx,
                             media,
