@@ -28,6 +28,7 @@ from infrastructure.tools_image import build_image_tools
 from infrastructure.tools_internal import InternalToolsContext, build_internal_tools
 from infrastructure.tools_obsidian import ObsidianToolsContext, build_obsidian_tools
 from infrastructure.tools_openosint import build_openosint_tools
+from infrastructure.tools_subagent import build_subagent_tools
 from infrastructure.tools_workspace import build_workspace_tools
 
 _EMBED_IMAGE_RE = re.compile(r"!\[\[([^\]]+)\]\]")
@@ -168,11 +169,14 @@ def system_prompt_base_for_mode(ui_mode: int, *, chat_max: bool = False) -> str:
         return (
             f"{who} "
             "Capabilities: чат, поиск/браузер, код в sandbox, Jupyter/DuckDB, картинки, "
-            "deep_research, OSINT, напоминания/память; пользователь может писать текстом, "
-            "голосом, фото или файлом. "
+            "deep_research, OSINT, delegate_subagent, напоминания/память; пользователь может "
+            "писать текстом, голосом, фото или файлом. "
             "Tools: web/browser/Jupyter/DuckDB, workspace_*, list_skills/load_skill, "
             "search_danbooru_tags (только аниме), deep_research, "
+            "delegate_subagent(role=research|write|code), "
             "openosint_list_tools/openosint_run, generate_image_qwen, generate_image_anime. "
+            "MAX: можно параллелить несколько delegate_subagent (тот же Qwen, без Inkling); "
+            "картинки, deep_research, plan/clarify — только у тебя. "
             "Workspace: scripts/ (.py/.js/.c/.cpp), downloads/, inbox/ — "
             "list/grep/read/write/run/download/send (C/C++ через g++). "
             "Запрещено писать <tool_call>/<function= в тексте — только native tool call. "
@@ -223,8 +227,11 @@ def system_prompt_base_for_mode(ui_mode: int, *, chat_max: bool = False) -> str:
         )
     return (
         f"{who} "
-        "Capabilities: чат, поиск, код, обычные картинки (Qwen), deep_research, напоминания/память; "
+        "Capabilities: чат, поиск, код, обычные картинки (Qwen), deep_research, "
+        "delegate_subagent, напоминания/память; "
         "пользователь может писать текстом, голосом, фото или файлом. "
+        "Один delegate_subagent(role=research|write|code) за раз на том же Qwen (не Inkling); "
+        "параллель саб-агентов — только в MAX. Картинки, deep_research, plan/clarify — у тебя. "
         "Workspace: scripts/ (.py/.js/.c/.cpp), downloads/, inbox/ — "
         "workspace_list/grep/read/write/run/download/send (C/C++ via g++). "
         "Tool ↔ skill: обычная картинка/реклама/продукт/лого → generate_image_qwen "
@@ -284,6 +291,7 @@ def _mode4_tools(
     *,
     chat_max: bool = False,
     context_id: str = "",
+    on_step: Callable[[dict[str, Any]], None] | None = None,
 ) -> list:
     from infrastructure.tools_clarify import build_clarify_tools
 
@@ -304,9 +312,24 @@ def _mode4_tools(
         serena = build_serena_tools(int_ctx.user_id, context_id=context_id)
     except Exception:
         serena = []
-    deep = build_deep_research_tool(user_id=int_ctx.user_id, chat_max=bool(chat_max))
+    deep = build_deep_research_tool(
+        user_id=int_ctx.user_id, chat_max=bool(chat_max), on_step=on_step
+    )
+    subagents = build_subagent_tools(
+        user_id=int_ctx.user_id, chat_max=bool(chat_max), on_step=on_step
+    )
     clarify = build_clarify_tools()
-    tools = external + extra + images + skills + workspace + list(serena) + clarify + [deep]
+    tools = (
+        external
+        + extra
+        + images
+        + skills
+        + workspace
+        + list(serena)
+        + clarify
+        + [deep]
+        + list(subagents)
+    )
     if chat_max:
         tools = tools + build_openosint_tools(user_id=int_ctx.user_id)
     return tools
@@ -342,6 +365,7 @@ def build_tools_for_mode(
     turn_id: str = "",
     task: str = "",
     on_plan_change: Any = None,
+    on_step: Callable[[dict[str, Any]], None] | None = None,
 ) -> list:
     mode = normalize_ui_mode(ui_mode)
     if mode == 1:
@@ -361,7 +385,10 @@ def build_tools_for_mode(
     int_ctx = InternalToolsContext(user_id=user_id, chat_id=chat_id, backend=backend)
     ctx_id = resolve_context_id(mode, chat_max=bool(chat_max) and mode == 4)
     tools = _mode4_tools(
-        int_ctx, chat_max=bool(chat_max) and mode == 4, context_id=ctx_id
+        int_ctx,
+        chat_max=bool(chat_max) and mode == 4,
+        context_id=ctx_id,
+        on_step=on_step,
     )
     try:
         from infrastructure.agent_planner import build_plan_tools
@@ -550,6 +577,7 @@ def run_agent_turn(
         turn_id=tid,
         task=task,
         on_plan_change=on_plan_change,
+        on_step=on_step,
     )
     if max_steps is not None:
         steps = max_steps

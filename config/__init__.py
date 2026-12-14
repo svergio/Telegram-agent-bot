@@ -492,6 +492,40 @@ def research_scout_model(*, chat_max: bool = False) -> str:
     )
 
 
+def subagent_max_parallel() -> int:
+    """MAX mode parallel cap (env). Normal chat is always 1 — see effective_subagent_parallel."""
+    raw = env("BOT_SUBAGENT_MAX_PARALLEL", "2")
+    try:
+        return max(1, min(8, int(raw)))
+    except ValueError:
+        return 2
+
+
+def effective_subagent_parallel(*, chat_max: bool = False) -> int:
+    if not chat_max:
+        return 1
+    return subagent_max_parallel()
+
+
+def subagent_max_steps() -> int:
+    raw = env("BOT_SUBAGENT_MAX_STEPS", "10")
+    try:
+        return max(4, min(20, int(raw)))
+    except ValueError:
+        return 10
+
+
+def subagent_model(*, chat_max: bool = False) -> str:
+    """Child loop model. Empty BOT_SUBAGENT_MODEL → same as chat. Never Inkling."""
+    explicit = (env("BOT_SUBAGENT_MODEL", "") or "").strip()
+    lead = chat_model(chat_max=bool(chat_max))
+    if not explicit:
+        return lead
+    if "inkling" in explicit.casefold():
+        return lead
+    return explicit
+
+
 def jev_enabled() -> bool:
     raw = env("JEV_ENABLED", "1").strip().lower()
     return raw not in {"0", "false", "no", "off"}
