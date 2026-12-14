@@ -65,9 +65,11 @@ def test_mode4_registers_deep_research_tool() -> None:
 
     names = {t.name for t in build_tools_for_mode(4, user_id=1, chat_id=1, backend="/tmp")}
     assert "deep_research" in names
+    assert "delegate_subagent" in names
     assert "image_search" in names
     assert "deep_research" in system_prompt_for_mode(4)
     assert "deep_research" in system_prompt_for_mode(4, chat_max=True)
+    assert "delegate_subagent" in system_prompt_for_mode(4)
 
 
 def test_resolve_scout_falls_back_when_unavailable() -> None:
