@@ -339,7 +339,8 @@ def build_subagent_tools(
         """Spawn a castrated subagent on the same chat model (not Inkling).
 
         Roles: research (search/scrape), write (essay/referat draft), code (sandbox script).
-        Use for independent google/write/code chunks. Keep images, deep_research, plan, clarify
+        REQUIRED for hard multi-artifact jobs (≥2 independent workstreams) — do not solo
+        via serena_repl/workspace_* instead. Keep images, deep_research, plan, clarify
         on the parent. Returns JSON: ok, role, summary, files.
         """
         result = run_subagent(
