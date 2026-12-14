@@ -255,6 +255,43 @@ def verify_plan_completion_with_jev(
     )
 
 
+def apply_jev_plan_scores(
+    user_id: int | str,
+    plan_gate: dict[str, Any] | None,
+    *,
+    turn_id: str = "",
+) -> dict[str, Any] | None:
+    """Mark confirmed steps done from JEV scores / whole-plan ok."""
+    if not isinstance(plan_gate, dict) or plan_gate.get("disabled"):
+        return get_plan(user_id, turn_id=turn_id)
+    plan = get_plan(user_id, turn_id=turn_id)
+    if not plan:
+        return None
+    scores = plan_gate.get("step_scores") or {}
+    failed = {int(x) for x in (plan_gate.get("failed_steps") or [])}
+    steps = list(plan.get("steps") or [])
+    whole_ok = bool(plan_gate.get("ok")) and not failed
+    for i, step in enumerate(steps):
+        if i in failed:
+            continue
+        st = str(step.get("status") or "").strip().lower()
+        if st == "done":
+            continue
+        try:
+            score = float(scores.get(str(i))) if scores.get(str(i)) is not None else None
+        except (TypeError, ValueError):
+            score = None
+        if whole_ok or (score is not None and score >= 0.5):
+            plan_update(
+                user_id,
+                i,
+                "done",
+                evidence="jev_plan_gate",
+                turn_id=turn_id,
+            )
+    return get_plan(user_id, turn_id=turn_id)
+
+
 def feedback_for_failed_steps(plan: dict[str, Any], failed: list[int]) -> str:
     titles = []
     steps = list(plan.get("steps") or [])
@@ -291,6 +328,8 @@ def build_plan_tools(
         """Create/replace the solution checklist for a hard multi-step user task.
         steps = milestones of SOLVING the problem itself (algorithm, cases, proof),
         not meta process («write file», «run sandbox», «answer user»).
+        For independent research/writing/coding workstreams, include steps that call
+        delegate_subagent(role=research|write|code); parent keeps images/deep_research/final reply.
         Rewrite via plan_write_ again if the problem turns out harder than expected."""
         if isinstance(steps, str):
             try:

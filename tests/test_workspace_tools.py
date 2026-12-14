@@ -33,6 +33,14 @@ def test_write_allowed_extensions(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         )
     )
     assert out_cpp["path"] == "scripts/median.cpp"
+    out_sql = json.loads(
+        ws.workspace_write(7, "model.sql", "SELECT 1;\n", data_dir=tmp_path)
+    )
+    assert out_sql["path"] == "scripts/model.sql"
+    out_yml = json.loads(
+        ws.workspace_write(7, "config.yaml", "a: 1\n", data_dir=tmp_path)
+    )
+    assert out_yml["path"] == "scripts/config.yaml"
     with pytest.raises(ValueError, match="extension"):
         ws.workspace_write(7, "nope.exe", "x", data_dir=tmp_path)
     dl = json.loads(
@@ -44,6 +52,21 @@ def test_write_allowed_extensions(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert sent.is_file()
     assert sent.read_text(encoding="utf-8").startswith("hello")
     assert sent.name == "ad.txt"
+
+
+def test_list_fresh_downloads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    monkeypatch.setenv("TELEGRAM_BOT_WORKSPACE_DIR", str(tmp_path / "ws"))
+    monkeypatch.setenv("CODE_SANDBOX_REQUIRE", "0")
+    root = ws.ensure_workspace(7, data_dir=tmp_path)
+    before = time.time_ns()
+    time.sleep(0.01)
+    ws.workspace_write(7, "downloads/report.sql", "SELECT 1;\n", data_dir=tmp_path)
+    fresh = ws.list_fresh_downloads(root, since_mtime_ns=before)
+    assert any(p.endswith("report.sql") for p in fresh)
+    stale = ws.list_fresh_downloads(root, since_mtime_ns=time.time_ns() + 10_000_000)
+    assert stale == []
 
 
 def test_run_cpp_local(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

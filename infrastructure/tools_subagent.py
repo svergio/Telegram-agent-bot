@@ -67,19 +67,22 @@ _ROLE_TOOL_NAMES: dict[str, frozenset[str]] = {
 
 _ROLE_SYSTEM: dict[str, str] = {
     "research": (
-        "Ты кастрированный research-саб-агент. Ищи факты через web_search/fetch/scrape/browser. "
-        "Не выдумывай URL. Не генерируй картинки. Не вызывай deep_research. "
-        "В финале — сжатый конспект: факты, цифры, URL. При нужде сохрани заметку в workspace."
+        "You are a castrated research subagent. Find facts via web_search/fetch/scrape/browser. "
+        "Do not invent URLs. No images. No deep_research. No delegate_subagent. "
+        "Final answer: compact notes — facts, numbers, URLs. Save a workspace note if useful. "
+        "User-facing language may be Russian when summarizing."
     ),
     "write": (
-        "Ты кастрированный write-саб-агент. Пиши эссе/реферат/длинный текст. "
-        "Черновик клади в scripts/content.md или downloads/ кусками; цитаты — через fetch_url. "
-        "Не генерируй картинки. Не вызывай deep_research. В финале — краткое резюме + пути файлов."
+        "You are a castrated write subagent. Draft essays/referats/long text. "
+        "Put drafts in scripts/content.md or downloads/ in ≤2k chunks; cite via fetch_url. "
+        "No images. No deep_research. No delegate_subagent. "
+        "Final answer: short summary + file paths. Draft body language: Russian when the task is RU."
     ),
     "code": (
-        "Ты кастрированный code-саб-агент. Пиши и запускай небольшой скрипт в workspace/jupyter. "
-        "Docs — web_search/fetch только если без них нельзя. Сначала код, потом прогон. "
-        "Не генерируй картинки. Не вызывай deep_research. В финале — итог прогона + пути файлов."
+        "You are a castrated code subagent. Write and run a small script in workspace/jupyter. "
+        "Docs via web_search/fetch only if required. Code first, then execute. "
+        "No images. No deep_research. No delegate_subagent. "
+        "Final answer: run outcome + file paths (.py/.sql/etc under scripts/ or downloads/)."
     ),
 }
 
@@ -209,8 +212,8 @@ def run_subagent(
     tools = build_child_tools(normalized, user_id=user_id, chat_max=bool(chat_max))
     system = _ROLE_SYSTEM[normalized]
     child_task = (
-        f"Роль: {normalized}. Выполни задачу инструментами и верни сжатый итог.\n"
-        f"Задача:\n{brief}"
+        f"Role: {normalized}. Complete the task with tools and return a compact result.\n"
+        f"Task:\n{brief}"
     )
     timeout_sec = max(120.0, float(max_steps) * 40.0)
 

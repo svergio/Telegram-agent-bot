@@ -88,7 +88,12 @@ def test_system_prompt_qwen_default_anime_on_demand():
     normal = system_prompt_for_mode(4, chat_max=False)
     mx = system_prompt_for_mode(4, chat_max=True)
     assert "generate_image_qwen" in normal
-    assert "generate_image_anime" not in normal or "недоступн" in normal.lower()
+    assert (
+        "generate_image_anime" not in normal
+        or "недоступн" in normal.lower()
+        or "max-only" in normal.lower()
+        or "unavailable" in normal.lower()
+    )
     assert "sdcpp-qwen-image" in normal or "QWEN_PROMPT" in normal
     assert "generate_image_qwen" in mx
     assert "generate_image_anime" in mx

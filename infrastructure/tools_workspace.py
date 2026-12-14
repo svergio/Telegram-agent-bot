@@ -62,6 +62,12 @@ _WRITE_EXTS = {
     ".cxx",
     ".h",
     ".hpp",
+    ".sql",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".ini",
+    ".xml",
 }
 _BINARY_DELIVER_EXTS = {".pdf", ".docx", ".xlsx"}
 _RUN_EXTS = {".py", ".js", ".mjs", ".ts"}
@@ -293,6 +299,36 @@ def _changed_download_paths(root: Path, before: dict[str, int]) -> list[str]:
             continue
         paths.append(path_str)
     return paths
+
+
+def list_fresh_downloads(
+    root: Path,
+    *,
+    since_mtime_ns: int = 0,
+) -> list[str]:
+    """Absolute paths under downloads/ with mtime_ns >= since_mtime_ns."""
+    dl = root / "downloads"
+    if not dl.is_dir():
+        return []
+    out: list[str] = []
+    root_res = root.resolve()
+    floor = max(0, int(since_mtime_ns or 0))
+    for path in dl.rglob("*"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            resolved = path.resolve()
+            resolved.relative_to(root_res)
+            st = path.stat()
+            if int(st.st_mtime_ns) < floor:
+                continue
+            if st.st_size <= 0 or st.st_size > _ATTACH_MAX_BYTES:
+                continue
+        except (OSError, ValueError):
+            continue
+        out.append(str(resolved))
+    out.sort(key=lambda p: Path(p).stat().st_mtime_ns if Path(p).is_file() else 0, reverse=True)
+    return out
 
 
 def _merge_media_attachments(

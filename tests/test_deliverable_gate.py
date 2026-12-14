@@ -21,6 +21,13 @@ def test_office_intent() -> None:
     assert not office_intent(
         "Сделай объявления для Авито и ВК, креатив картинкой."
     )
+    # SQL/ETL briefs mention Excel/tables/отчёт but are not Word/Excel deliverables.
+    assert not office_intent(
+        "Практическое задание: Enterprise Data Platform Hard Senior SQL. "
+        "5 источников (ERP/PostgreSQL, Finance/Excel). "
+        "SQL-модель: fact-таблицы + отчёт quality-layer. Streamlit dashboard."
+    )
+    assert office_intent("Сделай excel документ с таблицей продаж в xlsx")
 
 
 def test_heuristic_rejects_office_without_file() -> None:
@@ -189,3 +196,45 @@ def test_pg_media_preview_counts_as_file_ok():
     )
     assert out["ok"] is True
     assert out["files_ok"] >= 1
+
+
+def test_deliverable_fail_fallback_keeps_usable_answer(tmp_path: Path) -> None:
+    from infrastructure.agent_harness import (
+        DELIVERABLE_GATE_FAIL_RU,
+        _deliverable_fail_fallback,
+    )
+
+    answer, media = _deliverable_fail_fallback(
+        user_id=1,
+        task="Enterprise Data Platform SQL with Excel source and fact-таблицы",
+        answer="Собрал SQL-модель и пайплайн ETL. См. scripts/model.sql.",
+        media_attachments=[],
+        data_dir=tmp_path,
+        want_office=True,
+    )
+    assert answer != DELIVERABLE_GATE_FAIL_RU
+    assert "SQL-модель" in answer
+
+
+def test_collect_media_survives_repair_human_message(tmp_path: Path) -> None:
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+    from infrastructure.agent_harness import collect_media_attachments_current_turn
+
+    prior = [HumanMessage(content="old")]
+    turn = [
+        HumanMessage(content="task"),
+        AIMessage(content="", tool_calls=[{"name": "workspace_write", "args": {}, "id": "1"}]),
+        ToolMessage(
+            content='{"ok": true, "path": "downloads/model.sql", "media_attachments": ["downloads/model.sql"]}',
+            tool_call_id="1",
+        ),
+        HumanMessage(content="[Deliverable Gate]: fix"),
+        AIMessage(content="готово"),
+    ]
+    msgs = prior + turn
+    paths = collect_media_attachments_current_turn(msgs, after_index=len(prior))
+    assert any("model.sql" in p for p in paths)
+    # Last-HumanMessage boundary would drop the ToolMessage — after_index must not.
+    late_only = collect_media_attachments_current_turn(msgs)
+    assert not any("model.sql" in p for p in late_only)

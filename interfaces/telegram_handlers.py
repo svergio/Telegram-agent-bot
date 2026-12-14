@@ -2774,7 +2774,9 @@ async def _run_user_task(
                     )
                 follow = batcher.drain_followup(user_id)
                 if not follow:
-                    if outcome.ok and quota_kind:
+                    # Skip consume only when harness flagged a failed deliverable turn.
+                    skip_quota = bool(getattr(outcome, "deliverable_failed", False))
+                    if outcome.ok and quota_kind and not skip_quota:
                         policy.consume(user_id, quota_kind)
                         mark_referral_trial(user_id)
                         nudge = policy.low_quota_nudge(user_id, quota_kind)

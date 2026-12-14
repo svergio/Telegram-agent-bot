@@ -31,6 +31,7 @@ _TEXT_EXTS = {
     ".rs",
     ".go",
     ".sh",
+    ".sql",
 }
 
 _OFFICE_TASK_RE = re.compile(
@@ -39,6 +40,30 @@ _OFFICE_TASK_RE = re.compile(
     r"реферат|отчет|отчёт|доклад|"
     r"файл[\-\s]?отч[её]т\w*|документ|"
     r"таблиц\w*|презентац\w*"
+    r")\b"
+)
+
+_EXPLICIT_OFFICE_FILE_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:docx|xlsx|pdf)\b|"
+    r"\.docx|\.xlsx|\.pdf|"
+    r"\bword\b|"
+    r"реферат|"
+    r"файл[\-\s]?отч[её]т\w*|"
+    r"презентац\w*|"
+    r"(?:сделай|нужен|нужна|создай|сгенерируй|выгрузи|сохрани)\s+"
+    r"(?:в\s+)?(?:word|excel|docx|xlsx|pdf)\b|"
+    r"(?:word|excel)\s+документ\w*"
+    r")"
+)
+
+_CODE_DATA_NEGATE_RE = re.compile(
+    r"(?i)\b("
+    r"sql|etl|postgres|postgresql|clickhouse|duckdb|"
+    r"dim_\w*|fact_\w*|streamlit|dbt|airflow|"
+    r"sandbox|пайплайн|pipeline|скрипт\w*|код\w*|"
+    r"jupyter|dataframe|staging|marts?|"
+    r"data\s+platform|enterprise\s+data"
     r")\b"
 )
 
@@ -71,7 +96,12 @@ def office_intent(task: str) -> bool:
         return False
     if _OFFICE_NEGATE_RE.search(cleaned):
         return False
-    return bool(_OFFICE_TASK_RE.search(cleaned))
+    if not _OFFICE_TASK_RE.search(cleaned):
+        return False
+    # SQL/ETL/data-platform briefs often mention Excel/tables/отчёт without wanting Word/Excel files.
+    if _CODE_DATA_NEGATE_RE.search(cleaned) and not _EXPLICIT_OFFICE_FILE_RE.search(cleaned):
+        return False
+    return True
 
 
 def _truncate(text: str, limit: int = _PREVIEW_MAX) -> str:
