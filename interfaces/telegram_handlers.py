@@ -1731,6 +1731,27 @@ async def _tg_send_with_retry(coro_factory, *, label: str) -> None:
     raise last_exc
 
 
+def _media_log_item(item) -> str:
+    if isinstance(item, dict):
+        data = item.get("data") or b""
+        size = len(data) if isinstance(data, (bytes, bytearray)) else 0
+        return (
+            f"pg://media/{item.get('media_id')}"
+            f" name={item.get('filename')}"
+            f" mime={item.get('mime_type')}"
+            f" bytes={size}"
+        )
+    return str(item)
+
+
+_TG_MEDIA_TIMEOUTS = {
+    "read_timeout": 120.0,
+    "write_timeout": 120.0,
+    "connect_timeout": 30.0,
+    "pool_timeout": 30.0,
+}
+
+
 async def _send_media(
     chat_id: int,
     context: ContextTypes.DEFAULT_TYPE,
@@ -1744,7 +1765,7 @@ async def _send_media(
     logger.info(
         "send_media count=%s resolved=%s raw=%s",
         len(resolved),
-        [r if isinstance(r, dict) else str(r) for r in resolved],
+        [_media_log_item(r) for r in resolved],
         paths,
     )
     if paths and not resolved:
@@ -1770,13 +1791,20 @@ async def _send_media(
                 async def _pg_photo(_data=data, _name=name):
                     bio = io.BytesIO(_data)
                     bio.name = _name
-                    return await context.bot.send_photo(chat_id=chat_id, photo=bio)
+                    bio.seek(0)
+                    return await context.bot.send_photo(
+                        chat_id=chat_id, photo=bio, **_TG_MEDIA_TIMEOUTS
+                    )
 
                 async def _pg_doc(_data=data, _name=name):
                     bio = io.BytesIO(_data)
                     bio.name = _name
+                    bio.seek(0)
                     return await context.bot.send_document(
-                        chat_id=chat_id, document=bio, filename=_name
+                        chat_id=chat_id,
+                        document=bio,
+                        filename=_name,
+                        **_TG_MEDIA_TIMEOUTS,
                     )
 
                 if as_image:
@@ -1796,7 +1824,9 @@ async def _send_media(
 
                 async def _file_photo(_path=path):
                     with _path.open("rb") as fh:
-                        return await context.bot.send_photo(chat_id=chat_id, photo=fh)
+                        return await context.bot.send_photo(
+                            chat_id=chat_id, photo=fh, **_TG_MEDIA_TIMEOUTS
+                        )
 
                 await _tg_send_with_retry(_file_photo, label=f"photo:{path.name}")
                 sent += 1
@@ -1811,6 +1841,7 @@ async def _send_media(
                         chat_id=chat_id,
                         document=fh,
                         filename=_path.name,
+                        **_TG_MEDIA_TIMEOUTS,
                     )
 
             await _tg_send_with_retry(_file_doc, label=f"doc:{path.name}")
