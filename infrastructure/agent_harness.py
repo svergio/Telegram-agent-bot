@@ -1948,9 +1948,15 @@ def run_bot_agent_loop(
                     )
                 except Exception as exc:  # noqa: BLE001
                     log.debug("deliverable jev skipped: %s", exc)
-            need_repair = (not heur.get("ok")) or (
-                not jev_d.get("disabled") and jev_d.get("action") == "redo"
+            media_before_gate = list(media_attachments or [])
+            has_media = bool(media_before_gate) or int(heur.get("files_ok") or 0) > 0
+            # Image/pg creatives already attached: ignore JEV "redo" (it was wiping memes).
+            jev_redo = (
+                not jev_d.get("disabled")
+                and jev_d.get("action") == "redo"
+                and not (bool(heur.get("ok")) and has_media and not want_office)
             )
+            need_repair = (not heur.get("ok")) or jev_redo
             deliverable_gate = {
                 "ok": not need_repair,
                 "heuristic": heur,
@@ -2005,7 +2011,11 @@ def run_bot_agent_loop(
                         messages=messages,
                         max_continuations=1,
                     )
-                    media_attachments = collect_media_attachments_current_turn(messages)
+                    # Gate HumanMessage truncates "current turn" — keep prior media.
+                    media_after = collect_media_attachments_current_turn(messages)
+                    media_attachments = list(
+                        dict.fromkeys([*media_before_gate, *media_after])
+                    )
                     previews = preview_media_list(
                         list(media_attachments or []),
                         workspace=ws,
@@ -2029,9 +2039,17 @@ def run_bot_agent_loop(
                             )
                         except Exception:  # noqa: BLE001
                             pass
-                    still_bad = (not heur2.get("ok")) or (
-                        not jev2.get("disabled") and jev2.get("action") == "redo"
+                    has_media2 = bool(media_attachments) or int(
+                        heur2.get("files_ok") or 0
+                    ) > 0
+                    jev2_redo = (
+                        not jev2.get("disabled")
+                        and jev2.get("action") == "redo"
+                        and not (
+                            bool(heur2.get("ok")) and has_media2 and not want_office
+                        )
                     )
+                    still_bad = (not heur2.get("ok")) or jev2_redo
                     deliverable_gate = {
                         "ok": not still_bad,
                         "heuristic": heur2,
@@ -2060,7 +2078,7 @@ def run_bot_agent_loop(
                         user_id=user_id,
                         task=task,
                         answer=answer or "",
-                        media_attachments=list(media_attachments or []),
+                        media_attachments=list(media_before_gate or media_attachments or []),
                         data_dir=data_dir,
                         want_office=want_office,
                     )

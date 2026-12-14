@@ -194,8 +194,48 @@ def preview_one(
     workspace: Path | None = None,
     trace: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    raw = str(path or "").strip()
+    # Generated images live as pg://media/<id> — not on the workspace disk.
+    if raw.startswith("pg://media/"):
+        mid = raw[len("pg://media/") :].strip()
+        info: dict[str, Any] = {
+            "path": raw,
+            "resolved": raw,
+            "name": f"{mid[:12] or 'media'}.png",
+            "ext": ".png",
+            "exists": False,
+            "size_bytes": 0,
+            "preview": "",
+            "error": "",
+        }
+        try:
+            from infrastructure.postgres_db import load_media_blob
+
+            blob = load_media_blob(raw, user_id=None, is_admin=True)
+            if not blob:
+                info["error"] = "missing"
+                return info
+            data = blob.get("data") or b""
+            name = str(blob.get("filename") or info["name"])
+            info["name"] = name
+            info["ext"] = Path(name).suffix.lower() or ".png"
+            info["exists"] = bool(data)
+            info["size_bytes"] = len(data)
+            if info["size_bytes"] <= 0:
+                info["error"] = "empty"
+                return info
+            if info["ext"] in _IMAGE_EXTS:
+                seen = _what_i_see_from_trace(trace, raw)
+                info["preview"] = seen or f"(image {name}, {info['size_bytes']} bytes)"
+            else:
+                info["preview"] = f"(pg media {name}, {info['size_bytes']} bytes)"
+            return info
+        except Exception as exc:  # noqa: BLE001
+            info["error"] = f"pg: {exc}"
+            return info
+
     resolved = resolve_media_path(path, workspace=workspace)
-    info: dict[str, Any] = {
+    info = {
         "path": path,
         "resolved": str(resolved) if resolved else "",
         "name": Path(path).name,
