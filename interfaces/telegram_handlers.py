@@ -32,6 +32,7 @@ from domain.user_profile import (
     ensure_ref_link_created,
     format_limits_compact,
     format_quota_badge,
+    format_quota_layers_compact,
     format_quota_layers_line,
     free_5h_reset_available,
     get_or_create_profile,
@@ -117,6 +118,10 @@ from interfaces.keyboards import (
     CB_RESET5H_PAID,
     CB_SHOP_BUY,
     CB_TOPUP,
+    CB_TOPUP_CANCEL,
+    CB_TOPUP_PAY,
+    CB_TOPUP_START,
+    CB_LIMITS,
     CB_TOS_ACCEPT,
     CB_TOS_READ,
     CB_UPSELL_SNOOZE,
@@ -159,7 +164,9 @@ from interfaces.keyboards import (
     reset5h_inline_keyboard,
     shop_inline_keyboard,
     tos_consent_keyboard,
+    topup_providers_inline_keyboard,
     upsell_inline_keyboard,
+    BTN_LIMITS,
     reminder_confirm_keyboard,
     reminders_list_keyboard,
     reminders_reply_keyboard,
@@ -747,17 +754,17 @@ def _build_paywall_screen(user_id: int) -> tuple[str, Any]:
     text = "\n".join(
         [
             f"<b>{_html_escape(brand.upper())} — ТАРИФЫ</b>",
-            f"<i>Текущий план: {_html_escape(plan)}. Баланс: {bal} ₽ (демо-оплата).</i>",
+            f"<i>Текущий план: {_html_escape(plan)}. Баланс: {bal} ₽.</i>",
             "",
             "<b>Подписки</b>",
             _pre_tree(
                 [
-                    ("VIP ×5", "30 дней · умный/MAX/арт ×5"),
-                    ("MAX ×20", "30 дней · все лимиты ×20"),
+                    ("VIP ×5", "2990 ₽ · 30 дней · лимиты ×5"),
+                    ("MAX ×20", "14990 ₽ · 30 дней · лимиты ×20"),
                 ]
             ),
             "",
-            "<i>Покупка списывает баланс бота. Пополните баланс в Профиле или активируйте промокод.</i>",
+            "<i>Покупка списывает баланс. Пополните баланс или активируйте промокод.</i>",
         ]
     )
     return text, paywall_inline_keyboard(payment_url=payment_url())
@@ -785,7 +792,7 @@ def _build_balance_screen(user_id: int) -> tuple[str, Any]:
     ledger = list(ps.get("shop_ledger") or [])[:5]
     lines = [
         f"<b>БАЛАНС</b>",
-        f"<i>Сейчас: {bal} ₽ · пополнение демо (без эквайринга).</i>",
+        f"<i>Сейчас: {bal} ₽ · пополнение: сумма → способ оплаты → код.</i>",
         "",
         "<b>Последние операции</b>",
     ]
@@ -800,6 +807,32 @@ def _build_balance_screen(user_id: int) -> tuple[str, Any]:
                 f"{row.get('amount')} ₽ · {_html_escape(str(row.get('note') or ''))}"
             )
     return "\n".join(lines), balance_inline_keyboard()
+
+
+def _build_limits_screen(user_id: int) -> str:
+    prof = get_or_create_profile(user_id)
+    plan = tariff_label(prof)
+    until = _sub_until_line(prof)
+    rows = [
+        ("План", plan),
+        ("Баланс", f"{int(prof.get('balance_rub') or 0)} ₽"),
+    ]
+    if until:
+        rows.append(("До", until))
+    rows.extend(
+        [
+            ("Умный чат", format_quota_layers_line(prof, "smart_chat")),
+            ("Режим MAX", format_quota_layers_line(prof, "max_chat")),
+            ("Арт / ИИ", format_quota_layers_line(prof, "images")),
+            ("Таймеры", format_quota_layers_line(prof, "reminders")),
+        ]
+    )
+    return "\n".join(
+        [
+            "<b>ЛИМИТЫ (5ч · День · Месяц)</b>",
+            _pre_tree(rows),
+        ]
+    )
 
 
 def _build_gift_screen(user_id: int) -> tuple[str, Any]:
@@ -825,7 +858,7 @@ def _build_reset5h_screen(user_id: int) -> tuple[str, Any]:
             "<i>Обнуляет только окно 5ч. День и месяц не трогаем.</i>",
             "",
             f"Бесплатный сброс сегодня: {'доступен' if free_ok else 'уже использован'}.",
-            "Платный сброс — 49 ₽ с баланса.",
+            "Платный сброс — 149 ₽ с баланса.",
         ]
     )
     return text, reset5h_inline_keyboard(free_available=free_ok)
@@ -1239,8 +1272,8 @@ def _dialog_keyboard_for(user_id: int, ui_mode: int, context: ContextTypes.DEFAU
         show_max_toggle=(ui_mode == 4),
         deep_research=get_deep_research(context.user_data),
         show_deep_research=(ui_mode == 4),
-        smart_quota=format_quota_badge(prof, "smart_chat"),
-        max_quota=format_quota_badge(prof, "max_chat"),
+        smart_quota=format_quota_layers_compact(prof, "smart_chat"),
+        max_quota=format_quota_layers_compact(prof, "max_chat"),
         tariff_short=tariff_label(prof, short=True),
     )
 
@@ -1252,7 +1285,7 @@ def _reminders_keyboard_for(user_id: int, context: ContextTypes.DEFAULT_TYPE):
     prof = get_or_create_profile(user_id)
     return reminders_reply_keyboard(
         clear_badge=short,
-        rem_quota=format_quota_badge(prof, "reminders"),
+        rem_quota=format_quota_layers_compact(prof, "reminders"),
     )
 
 
@@ -1269,9 +1302,9 @@ def _mode_menu_for(user_id: int, context: ContextTypes.DEFAULT_TYPE):
     return mode_menu_keyboard(
         badges=_mode_badges(user_id, context),
         quota_badges={
-            "reminders": format_quota_badge(prof, "reminders"),
-            "smart_chat": format_quota_badge(prof, "smart_chat"),
-            "max_chat": format_quota_badge(prof, "max_chat"),
+            "reminders": format_quota_layers_compact(prof, "reminders"),
+            "smart_chat": format_quota_layers_compact(prof, "smart_chat"),
+            "max_chat": format_quota_layers_compact(prof, "max_chat"),
         },
         tariff_short=tariff_label(prof, short=True),
         obsidian_unlocked=_obsidian_unlocked(user_id),
@@ -2915,6 +2948,51 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await _send_profile_card(update, context)
         return
 
+    if ud.get("state") == "waiting_topup_amount":
+        from config import topup_max_amount
+
+        raw = text.replace(" ", "").replace("₽", "").strip()
+        try:
+            amt = int(raw)
+        except ValueError:
+            amt = 0
+        cap = topup_max_amount()
+        if amt <= 0:
+            await update.message.reply_text("Пришлите сумму пополнения числом, например 2990.")
+            return
+        if cap > 0 and amt > cap:
+            await update.message.reply_text(f"Максимум пополнения: {cap} ₽.")
+            return
+        ud["topup_amount"] = amt
+        ud["state"] = "waiting_topup_provider"
+        await update.message.reply_text(
+            f"Сумма: <b>{amt} ₽</b>\nВыберите способ оплаты:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=topup_providers_inline_keyboard(),
+        )
+        return
+
+    if ud.get("state") == "waiting_topup_confirm":
+        from domain import shop as shop_mod
+
+        ok, msg = shop_mod.confirm_topup(user_id, text)
+        if ok:
+            ud.pop("state", None)
+            ud.pop("topup_amount", None)
+            await update.message.reply_text(msg)
+            await _send_balance_screen(update, context)
+            await _sync_reply_keyboard(update, context, user_id=user_id)
+        else:
+            await update.message.reply_text(msg)
+        return
+
+    if text == BTN_LIMITS or text.startswith("Лимиты"):
+        await update.message.reply_text(
+            _build_limits_screen(user_id),
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
     if ud.get("state") == "waiting_partner_requisites":
         ud.pop("state", None)
         parts = [p.strip() for p in text.replace(":", "|").split("|", 1)]
@@ -3748,6 +3826,57 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await _send_shop_screen(update, context, edit_message=q.message)
         return
 
+    if data == CB_TOPUP_START:
+        user = update.effective_user
+        if not user:
+            return
+        ud = context.user_data
+        ud["state"] = "waiting_topup_amount"
+        ud.pop("topup_amount", None)
+        await q.message.reply_text(
+            "Введите сумму пополнения в рублях (числом).\n"
+            "Дальше: способ оплаты → код подтверждения."
+        )
+        return
+
+    if data == CB_TOPUP_CANCEL:
+        from domain import shop as shop_mod
+
+        user = update.effective_user
+        ud = context.user_data
+        ud.pop("state", None)
+        ud.pop("topup_amount", None)
+        if user:
+            shop_mod.clear_pending_topup(user.id)
+        await q.message.reply_text("Пополнение отменено.")
+        await _send_balance_screen(update, context, edit_message=q.message)
+        return
+
+    if data.startswith(CB_TOPUP_PAY):
+        from domain import shop as shop_mod
+
+        user = update.effective_user
+        if not user:
+            return
+        ud = context.user_data
+        provider_id = data[len(CB_TOPUP_PAY) :].strip()
+        amt = int(ud.get("topup_amount") or 0)
+        if amt <= 0:
+            ud["state"] = "waiting_topup_amount"
+            await q.message.reply_text("Сначала введите сумму пополнения числом.")
+            return
+        ok, instructions, _pending = shop_mod.start_topup(user.id, amt, provider_id)
+        if not ok:
+            await q.message.reply_text(instructions)
+            return
+        ud["state"] = "waiting_topup_confirm"
+        await q.message.reply_text(
+            instructions,
+            parse_mode=ParseMode.HTML,
+        )
+        await q.message.reply_text("Пришлите код подтверждения одним сообщением.")
+        return
+
     if data.startswith(CB_TOPUP):
         user = update.effective_user
         if not user:
@@ -3760,6 +3889,16 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         ok, msg = get_access_policy().demo_topup(user.id, amt)
         await q.message.reply_text(msg)
         await _send_balance_screen(update, context, edit_message=q.message)
+        return
+
+    if data == CB_LIMITS:
+        user = update.effective_user
+        if not user:
+            return
+        await q.message.reply_text(
+            _build_limits_screen(user.id),
+            parse_mode=ParseMode.HTML,
+        )
         return
 
     if data == CB_RESET5H_FREE:
