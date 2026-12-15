@@ -97,17 +97,18 @@ def test_triple_caps_and_5h_reset(tmp_profiles):
     # paid reset needs balance
     ok, msg = user_profile.reset_window_5h(10, paid=True)
     assert ok is False
-    shop.demo_topup(10, 100)
+    shop.demo_topup(10, price_for("reset_5h"))
     ok, msg = user_profile.reset_window_5h(10, paid=True)
     assert ok is True
 
 
 def test_shop_purchase_and_topup_affiliate(tmp_profiles):
     user_profile.apply_referral(2, 1)
-    ok, _ = shop.demo_topup(2, 540)
+    vip_price = price_for("sub_vip_30")
+    ok, _ = shop.demo_topup(2, vip_price)
     assert ok
     payer = user_profile.get_or_create_profile(2)
-    assert payer["balance_rub"] == 540
+    assert payer["balance_rub"] == vip_price
     # Demo top-ups must never create affiliate payouts.
     ref = user_profile.get_or_create_profile(1)
     ps = ref["partner_state"]
@@ -127,7 +128,7 @@ def test_demo_topup_disabled_by_default(tmp_profiles, monkeypatch):
 
 
 def test_one_shot_and_packs(tmp_profiles):
-    shop.demo_topup(3, 1000)
+    shop.demo_topup(3, 5000)
     ok, _ = shop.purchase(3, "one_smart")
     assert ok
     prof = user_profile.get_or_create_profile(3)
@@ -140,7 +141,7 @@ def test_one_shot_and_packs(tmp_profiles):
 
 
 def test_gift_issue_and_redeem(tmp_profiles, tmp_auth_file):
-    shop.demo_topup(4, 600)
+    shop.demo_topup(4, price_for("gift_vip_30"))
     ok, msg = shop.issue_gift(4, "gift_vip_30")
     assert ok
     assert "GIFT-" in msg
@@ -191,6 +192,43 @@ def test_vip_promo_not_unlimited(tmp_profiles, tmp_auth_file):
     limits = user_profile.day_limits(prof)
     assert limits["smart_chat"] == 25
     assert limits["smart_chat"] is not None
+    assert user_profile.profile_has_unlimited(prof) is False
+
+
+def test_unlimited_promo(tmp_profiles, tmp_auth_file, monkeypatch):
+    monkeypatch.setenv("PAYWALL_UNLIMITED_CODE", "ADMIN_UNLIM")
+    ok, msg = user_profile.redeem_code(41, "ADMIN_UNLIM")
+    assert ok
+    assert "безлимит" in msg.lower() or "∞" in msg
+    prof = user_profile.get_or_create_profile(41)
+    assert user_profile.profile_has_unlimited(prof) is True
+    assert user_profile.day_limits(prof)["smart_chat"] is None
+    assert user_profile.tariff_label(prof, short=True) == "ADMIN"
+    ok, err = user_profile.check_quota(41, "smart_chat")
+    assert ok and err is None
+
+
+def test_stub_topup_flow_credits_and_affiliate(tmp_profiles, monkeypatch):
+    monkeypatch.setenv("PAYWALL_UNLIMITED_CODE", "ADMIN_PAY")
+    user_profile.apply_referral(62, 61)
+    ok, instructions, pending = shop.start_topup(62, 3000, "sbp")
+    assert ok
+    assert pending is not None
+    code = str(pending["confirm_code"])
+    assert code in instructions
+    ok, msg = shop.confirm_topup(62, code)
+    assert ok
+    payer = user_profile.get_or_create_profile(62)
+    assert payer["balance_rub"] == 3000
+    ref = user_profile.get_or_create_profile(61)
+    assert float(ref["partner_state"].get("balance_rub") or 0) == 1500.0
+    # Admin code also confirms a second pending topup
+    ok, _, pending2 = shop.start_topup(62, 500, "card")
+    assert ok
+    ok, msg = shop.confirm_topup(62, "ADMIN_PAY")
+    assert ok
+    payer = user_profile.get_or_create_profile(62)
+    assert payer["balance_rub"] == 3500
 
 
 def test_upsell_exhausted_and_snooze(tmp_profiles):
@@ -203,5 +241,7 @@ def test_upsell_exhausted_and_snooze(tmp_profiles):
 
 def test_catalog_prices():
     assert get_sku("sub_vip_30") is not None
-    assert price_for("reset_5h") == 49
-    assert price_for("one_img_anime") == 55
+    assert price_for("sub_vip_30") == 2990
+    assert price_for("sub_max_30") == 14990
+    assert price_for("reset_5h") == 149
+    assert price_for("one_img_anime") == 190

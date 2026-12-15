@@ -15,7 +15,8 @@ log = logging.getLogger(__name__)
 THINK_STRIP_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
 HEADROOM_MIN_CHARS = 8_000
-HEADROOM_MODEL_LIMIT = 131_072
+HEADROOM_MODEL_LIMIT = 100_000
+HEADROOM_MODEL_LIMIT_MAX = 200_000
 TOOL_COMPACT_MAX_CHARS = 2_000
 POST_TURN_TOOL_MAX_CHARS = 900
 AGGRESSIVE_TOOL_MAX_CHARS = 600
@@ -45,7 +46,15 @@ def headroom_mode() -> str:
     return (os.environ.get("TELEGRAM_BOT_HEADROOM_MODE") or "agent").strip().lower() or "agent"
 
 
-def headroom_model_limit() -> int:
+def headroom_model_limit(*, chat_max: bool = False) -> int:
+    if chat_max:
+        raw = (os.environ.get("TELEGRAM_BOT_HEADROOM_MODEL_LIMIT_MAX") or "").strip()
+        if raw:
+            try:
+                return max(4_096, int(raw))
+            except ValueError:
+                pass
+        return HEADROOM_MODEL_LIMIT_MAX
     raw = (os.environ.get("TELEGRAM_BOT_HEADROOM_MODEL_LIMIT") or "").strip()
     if raw:
         try:

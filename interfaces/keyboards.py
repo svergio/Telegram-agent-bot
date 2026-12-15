@@ -49,6 +49,10 @@ CB_PROFILE_GIFT = "profile:gift"
 CB_PROFILE_RESET5H = "profile:reset5h"
 CB_SHOP_BUY = "shop:buy:"
 CB_TOPUP = "shop:topup:"
+CB_TOPUP_START = "shop:topup_start"
+CB_TOPUP_PAY = "shop:topup_pay:"
+CB_TOPUP_CANCEL = "shop:topup_cancel"
+CB_LIMITS = "ui:limits"
 CB_RESET5H_FREE = "shop:reset5h:free"
 CB_RESET5H_PAID = "shop:reset5h:paid"
 CB_PARTNER_WITHDRAW = "partner:withdraw"
@@ -72,6 +76,7 @@ BTN_PROFILE = "Профиль"
 BTN_DIALOG_STOP = "Меню"
 BTN_DIALOG_CLEAR = "Сбросить"
 BTN_DIALOG_STATS = "Память"
+BTN_LIMITS = "Лимиты"
 BTN_REM_LIST = "Мои напоминания"
 BTN_CHAT_MAX = "MAX"
 BTN_CHAT_NORMAL = "Обычный чат"
@@ -212,7 +217,11 @@ def mode_menu_keyboard(
     chat_badge = " · ".join(chat_parts) if chat_parts else b.get(4, "")
     chat_label = _with_badge("4. Умный чат", chat_badge)
     profile_label = _clip_btn(f"Профиль · {tariff_short}")
-    profile_style = KeyboardButtonStyle.SUCCESS if tariff_short in {"VIP", "OPEN"} else KeyboardButtonStyle.PRIMARY
+    profile_style = (
+        KeyboardButtonStyle.SUCCESS
+        if tariff_short in {"VIP", "OPEN", "ADMIN", "MAX"}
+        else KeyboardButtonStyle.PRIMARY
+    )
     return ReplyKeyboardMarkup(
         [
             [KeyboardButton(rem_label), obs],
@@ -220,6 +229,7 @@ def mode_menu_keyboard(
                 KeyboardButton(chat_label, style=KeyboardButtonStyle.PRIMARY),
                 KeyboardButton(profile_label, style=profile_style),
             ],
+            [KeyboardButton(BTN_LIMITS)],
         ],
         resize_keyboard=True,
         is_persistent=True,
@@ -285,12 +295,19 @@ def dialog_reply_keyboard(
     if tariff_short:
         rows.append(
             [
+                KeyboardButton(BTN_LIMITS),
                 KeyboardButton(
                     _clip_btn(f"Профиль · {tariff_short}"),
-                    style=KeyboardButtonStyle.SUCCESS if tariff_short in {"VIP", "OPEN"} else KeyboardButtonStyle.PRIMARY,
-                )
+                    style=(
+                        KeyboardButtonStyle.SUCCESS
+                        if tariff_short in {"VIP", "OPEN", "ADMIN", "MAX"}
+                        else KeyboardButtonStyle.PRIMARY
+                    ),
+                ),
             ]
         )
+    else:
+        rows.append([KeyboardButton(BTN_LIMITS)])
     return ReplyKeyboardMarkup(
         rows,
         resize_keyboard=True,
@@ -513,7 +530,7 @@ def profile_inline_keyboard(
         rows.append(
             [
                 InlineKeyboardButton(
-                    "Сбросить лимит 5ч (Бесплатно / 49 ₽)",
+                    "Сбросить лимит 5ч (Бесплатно / 149 ₽)",
                     callback_data=CB_PROFILE_RESET5H,
                 )
             ]
@@ -595,17 +612,21 @@ def tos_consent_keyboard(
 
 
 def paywall_inline_keyboard(*, payment_url: str = "") -> InlineKeyboardMarkup:
+    from domain.shop_catalog import price_for
+
+    vip_p = price_for("sub_vip_30")
+    max_p = price_for("sub_max_30")
     rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(
-                "VIP ×5 · 30 дней (540 ₽)",
+                f"VIP ×5 · 30 дней ({vip_p} ₽)",
                 callback_data=f"{CB_SHOP_BUY}sub_vip_30",
                 style=KeyboardButtonStyle.SUCCESS,
             )
         ],
         [
             InlineKeyboardButton(
-                "MAX ×20 · 30 дней (1990 ₽)",
+                f"MAX ×20 · 30 дней ({max_p} ₽)",
                 callback_data=f"{CB_SHOP_BUY}sub_max_30",
                 style=KeyboardButtonStyle.PRIMARY,
             )
@@ -616,6 +637,7 @@ def paywall_inline_keyboard(*, payment_url: str = "") -> InlineKeyboardMarkup:
                 callback_data=CB_PROFILE_KEY,
             )
         ],
+        [InlineKeyboardButton("Пополнить баланс", callback_data=CB_TOPUP_START)],
         [InlineKeyboardButton("В Магазин", callback_data=CB_PROFILE_SHOP)],
         [InlineKeyboardButton("Партнёрка (50%)", callback_data=CB_PROFILE_REF)],
         [InlineKeyboardButton("Назад в Личный кабинет", callback_data=CB_PROFILE_BACK)],
@@ -658,19 +680,39 @@ def shop_inline_keyboard() -> InlineKeyboardMarkup:
 def balance_inline_keyboard() -> InlineKeyboardMarkup:
     from config import demo_topup_enabled
 
-    rows: list[list[InlineKeyboardButton]] = []
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                "Пополнить",
+                callback_data=CB_TOPUP_START,
+                style=KeyboardButtonStyle.SUCCESS,
+            )
+        ],
+    ]
     if demo_topup_enabled():
         rows.extend(
             [
                 [
                     InlineKeyboardButton("+100 ₽ (демо)", callback_data=f"{CB_TOPUP}100"),
-                    InlineKeyboardButton("+540 ₽ (демо)", callback_data=f"{CB_TOPUP}540"),
+                    InlineKeyboardButton("+2990 ₽ (демо)", callback_data=f"{CB_TOPUP}2990"),
                 ],
-                [InlineKeyboardButton("+2000 ₽ (демо)", callback_data=f"{CB_TOPUP}2000")],
+                [InlineKeyboardButton("+14990 ₽ (демо)", callback_data=f"{CB_TOPUP}14990")],
             ]
         )
     rows.append([InlineKeyboardButton("В Магазин", callback_data=CB_PROFILE_SHOP)])
     rows.append([InlineKeyboardButton("Назад в Личный кабинет", callback_data=CB_PROFILE_BACK)])
+    return InlineKeyboardMarkup(rows)
+
+
+def topup_providers_inline_keyboard() -> InlineKeyboardMarkup:
+    from domain.payments import list_providers
+
+    rows: list[list[InlineKeyboardButton]] = []
+    for p in list_providers():
+        rows.append(
+            [InlineKeyboardButton(p.title, callback_data=f"{CB_TOPUP_PAY}{p.id}")]
+        )
+    rows.append([InlineKeyboardButton("Отмена", callback_data=CB_TOPUP_CANCEL)])
     return InlineKeyboardMarkup(rows)
 
 
@@ -712,7 +754,7 @@ def reset5h_inline_keyboard(*, free_available: bool = True) -> InlineKeyboardMar
     rows.append(
         [
             InlineKeyboardButton(
-                "Сбросить окно 5ч за 49 ₽",
+                "Сбросить окно 5ч за 149 ₽",
                 callback_data=CB_RESET5H_PAID,
                 style=KeyboardButtonStyle.PRIMARY,
             )
@@ -739,7 +781,7 @@ def exhausted_inline_keyboard(*, free_reset: bool = False, layer: str = "day") -
         rows.append(
             [
                 InlineKeyboardButton(
-                    "Сбросить окно 5ч за 49 ₽",
+                    "Сбросить окно 5ч за 149 ₽",
                     callback_data=CB_RESET5H_PAID,
                     style=KeyboardButtonStyle.PRIMARY,
                 )

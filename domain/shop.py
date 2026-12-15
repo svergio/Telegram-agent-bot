@@ -43,6 +43,103 @@ def demo_topup(user_id: int, amount: int) -> tuple[bool, str]:
     return True, f"Баланс пополнен на {amt} ₽ (демо). Сейчас {prof['balance_rub']} ₽."
 
 
+def _credit_balance(
+    user_id: int,
+    amount: int,
+    *,
+    sku: str,
+    note: str,
+    affiliate: bool,
+) -> tuple[bool, str]:
+    amt = max(0, int(amount))
+    if amt <= 0:
+        return False, "Сумма пополнения должна быть больше 0."
+    with up.user_lock(int(user_id)):
+        prof = up.get_or_create_profile(int(user_id))
+        prof["balance_rub"] = int(prof.get("balance_rub") or 0) + amt
+        up.append_shop_ledger(prof, sku=sku, amount=amt, note=note)
+        up.get_profile_store().put(prof)
+        bal = int(prof["balance_rub"])
+    if affiliate:
+        _credit_referrer_on_topup(int(user_id), amt)
+    return True, f"Баланс пополнен на {amt} ₽. Сейчас {bal} ₽."
+
+
+def start_topup(user_id: int, amount: int, provider_id: str) -> tuple[bool, str, dict[str, Any] | None]:
+    from config import topup_max_amount
+    from domain.payments import get_provider
+
+    amt = max(0, int(amount))
+    if amt <= 0:
+        return False, "Сумма пополнения должна быть больше 0.", None
+    cap = topup_max_amount()
+    if cap > 0 and amt > cap:
+        return False, f"Максимум пополнения: {cap} ₽.", None
+    provider = get_provider(provider_id)
+    if not provider:
+        return False, "Неизвестный способ оплаты.", None
+    invoice = provider.create_invoice(amt)
+    pending = {
+        "amount": amt,
+        "provider": invoice.provider_id,
+        "confirm_code": invoice.confirm_code,
+        "status": "pending",
+        "created_at": _now(),
+    }
+    with up.user_lock(int(user_id)):
+        prof = up.get_or_create_profile(int(user_id))
+        ps = prof.setdefault("partner_state", {})
+        ps["pending_topup"] = pending
+        up.get_profile_store().put(prof)
+    return True, invoice.instructions, pending
+
+
+def confirm_topup(user_id: int, code: str) -> tuple[bool, str]:
+    from config import paywall_unlimited_code
+
+    attempt = (code or "").strip()
+    if not attempt:
+        return False, "Пришлите код подтверждения оплаты."
+    uid = int(user_id)
+    with up.user_lock(uid):
+        prof = up.get_or_create_profile(uid)
+        ps = prof.get("partner_state") if isinstance(prof.get("partner_state"), dict) else {}
+        pending = ps.get("pending_topup") if isinstance(ps.get("pending_topup"), dict) else None
+        if not pending or str(pending.get("status") or "") != "pending":
+            return False, "Нет ожидающего пополнения. Откройте Баланс → Пополнить."
+        expect = str(pending.get("confirm_code") or "").strip()
+        admin = (paywall_unlimited_code() or "").strip()
+        ok_code = attempt.upper() == expect.upper() or (admin and attempt == admin)
+        if not ok_code:
+            return False, "Код не совпал. Проверьте код из инструкции или админский код пополнения."
+        amt = int(pending.get("amount") or 0)
+        provider = str(pending.get("provider") or "stub")
+        pending["status"] = "paid"
+        pending["paid_at"] = _now()
+        ps["pending_topup"] = pending
+        prof["balance_rub"] = int(prof.get("balance_rub") or 0) + amt
+        up.append_shop_ledger(
+            prof,
+            sku=f"topup_{provider}_{amt}",
+            amount=amt,
+            note=f"topup via {provider}",
+        )
+        up.get_profile_store().put(prof)
+        bal = int(prof["balance_rub"])
+    _credit_referrer_on_topup(uid, amt)
+    return True, f"Оплата подтверждена. +{amt} ₽. Баланс: {bal} ₽."
+
+
+def clear_pending_topup(user_id: int) -> None:
+    with up.user_lock(int(user_id)):
+        prof = up.get_or_create_profile(int(user_id))
+        ps = prof.get("partner_state") if isinstance(prof.get("partner_state"), dict) else None
+        if not ps:
+            return
+        ps.pop("pending_topup", None)
+        up.get_profile_store().put(prof)
+
+
 def _credit_referrer_on_topup(payer_id: int, amount: int) -> None:
     payer = up.get_or_create_profile(int(payer_id))
     ref = payer.get("referred_by")

@@ -130,7 +130,7 @@ def estimate_context_breakdown(
     mode = normalize_ui_mode(ui_mode)
     chat_max_flag = bool(chat_max) and mode == 4
     context_id = resolve_context_id(mode, chat_max=chat_max_flag)
-    limit = headroom_model_limit()
+    limit = headroom_model_limit(chat_max=chat_max_flag)
 
     system_text = system_prompt_base_for_mode(mode, chat_max=chat_max_flag)
     skills_text = skills_append_for_mode(mode, chat_max=chat_max_flag)
