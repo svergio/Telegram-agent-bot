@@ -779,9 +779,35 @@ def tool_jupyter_exec(code: str, timeout_sec: int = 30) -> str:
     code_s = (code or "").strip()
     if not code_s:
         raise ValueError("code required")
+    try:
+        from infrastructure.code_autosave import jupyter_code_too_large
+
+        oversized = jupyter_code_too_large(code_s)
+        if oversized:
+            return oversized
+    except Exception:
+        pass
     timeout = max(5, min(int(timeout_sec or 30), 180))
+    # Align cwd with bot workspace so relative output/scripts resolve.
+    chdir_prefix = ""
+    try:
+        uid = int(get_media_user_id() or 0)
+        if uid > 0:
+            chdir_prefix = (
+                "import os as _os\n"
+                f"_ws=_os.path.join('/workspace', '{uid}')\n"
+                "try:\n"
+                "    if _os.path.isdir(_ws):\n"
+                "        _os.chdir(_ws)\n"
+                "        _os.makedirs(_os.path.join(_ws, 'output'), exist_ok=True)\n"
+                "        _os.makedirs(_os.path.join(_ws, 'downloads'), exist_ok=True)\n"
+                "except Exception:\n"
+                "    pass\n"
+            )
+    except Exception:
+        chdir_prefix = ""
     # Jupyter MCP returns stdout only (no display image/png). Hook dumps figures as b64.
-    wrapped = f"{_JUPYTER_PLOT_HOOK}\n{code_s}\n{_JUPYTER_PLOT_FOOTER}"
+    wrapped = f"{chdir_prefix}{_JUPYTER_PLOT_HOOK}\n{code_s}\n{_JUPYTER_PLOT_FOOTER}"
     try:
         text = mcp_http_call(
             jupyter_mcp_url(),
@@ -904,8 +930,10 @@ def build_external_tools() -> list:
     @tool
     def jupyter_exec(code: str, timeout_sec: int = 30) -> str:
         """Run Python in the live Jupyter kernel (stateful REPL).
-        Follow skill jupyter-python (preload / load_skill). Print results; short cells.
-        Matplotlib figs auto-attach to Telegram. Durable PASS/FAIL scripts → sandbox-coding."""
+        Follow skill jupyter-python. Print results; keep cells reasonable (<~8k chars).
+        NEVER embed multi-CSV tables here — write via serena_repl / workspace_write
+        (CSV chunks ≤1.5k skeleton→append; one code module ≤~8k), then workspace_run.
+        Matplotlib figs auto-attach. Durable PASS/FAIL → sandbox-coding."""
         return _wrap("jupyter_exec", tool_jupyter_exec)(code=code, timeout_sec=timeout_sec)
 
     @tool

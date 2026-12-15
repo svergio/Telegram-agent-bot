@@ -2227,7 +2227,10 @@ async def _deliver_outcome(
             files = ", ".join(f"`{n}`" for n in media_names[:3])
             answer = f"Вот файл — держи: {files}"
         elif source == "clarify_resume" or context.user_data.get("clarify_block"):
-            answer = "Продолжаю по твоим уточнениям."
+            answer = (
+                "Не получилось собрать файлы в downloads/|output/. "
+                "Продолжи задачу — положи продукт через workspace_run в output/."
+            )
         else:
             answer = "Готово." if outcome.ok else "Не удалось обработать запрос."
     elif media_names and not any(n in answer for n in media_names):
@@ -2428,9 +2431,18 @@ async def _run_agent_once(
                 chat_max=chat_max,
                 turn_id=turn_id,
                 on_plan_change=on_plan_change,
+                clarify_block=bool(
+                    source == "clarify_resume" or context.user_data.get("clarify_block")
+                ),
             )
-        except Exception:
+        except Exception as exc:
             logger.exception("agent turn failed user=%s mode=%s source=%s", user_id, ui_mode, source)
+            err_txt = str(exc or "").strip()
+            low = err_txt.lower()
+            if "timed out" in low or "timeout" in low:
+                err_label = f"timeout: {err_txt[:120]}"
+            else:
+                err_label = (err_txt[:120] if err_txt else "internal error")
             outcome = AgentRunOutcome(
                 ok=False,
                 answer="",
@@ -2439,13 +2451,17 @@ async def _run_agent_once(
                 reminder_ids=[],
                 draft_id=None,
                 vault_image_paths=[],
-                error="internal error",
+                error=err_label,
             )
     finally:
         err_code = None
         if not outcome.ok:
             raw_err = (outcome.error or "internal").strip().lower()
-            err_code = "timeout" if "timeout" in raw_err else "internal"
+            err_code = (
+                "timeout"
+                if ("timeout" in raw_err or "timed out" in raw_err)
+                else (outcome.error or "internal")[:120]
+            )
         end_turn(
             turn_id,
             ok=bool(outcome.ok),
@@ -2774,9 +2790,9 @@ async def _run_user_task(
                     )
                 follow = batcher.drain_followup(user_id)
                 if not follow:
-                    # Skip consume only when harness flagged a failed deliverable turn.
-                    skip_quota = bool(getattr(outcome, "deliverable_failed", False))
-                    if outcome.ok and quota_kind and not skip_quota:
+                    # Always consume after a finished turn (incl. deliverable_failed):
+                    # GPU/time already burned; free retries invite essay-without-files abuse.
+                    if outcome.ok and quota_kind:
                         policy.consume(user_id, quota_kind)
                         mark_referral_trial(user_id)
                         nudge = policy.low_quota_nudge(user_id, quota_kind)

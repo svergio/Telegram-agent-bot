@@ -82,6 +82,8 @@ services:
       DUCKDB_PATH: /home/jovyan/work/analytics.duckdb
     volumes:
       - jupyter_work:/home/jovyan/work
+      # Same named volume as docker-compose.yml (compose merge with bot/sandbox).
+      - workspace_data:/workspace
     restart: unless-stopped
 
   jupyter-mcp:
@@ -120,6 +122,7 @@ services:
       MCP_PORT: "8000"
     volumes:
       - jupyter_work:/data
+      - workspace_data:/workspace
     command:
       - --transport
       - http
@@ -149,3 +152,5 @@ volumes:
   jupyter_work:
   openosint_data:
   openosint_reports:
+  # Declared so merge with docker-compose.yml shares bot workspace_data.
+  workspace_data:

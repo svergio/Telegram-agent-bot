@@ -248,3 +248,6 @@ def test_system_prompt_file_deliverable_rule() -> None:
         assert "downloads/" in text
         assert "office-docs" in text
         assert ".pdf" in text or "PDF" in text
+        assert "serena_repl" in text
+        assert "plan_update_" in text
+        assert "not a substitute" not in text.lower()

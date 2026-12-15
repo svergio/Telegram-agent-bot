@@ -361,3 +361,102 @@ def test_summarize_and_fold_replaces_old_turns(monkeypatch: pytest.MonkeyPatch) 
     assert "web_search" in folded[0]["content"]
     assert folded[-1]["content"] == "ok recent"
     assert len(folded) < len(msgs)
+
+
+def test_open_plan_continue_without_monologue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Open pending plan steps force re-invoke even when the model wrote normal text."""
+    from infrastructure import agent_harness as harness_mod
+    from infrastructure import agent_planner
+    from infrastructure import jev_client
+
+    monkeypatch.setattr(jev_client, "jev_enabled", lambda: False)
+
+    uid = 4242
+    tid = "open-plan-cont"
+    agent_planner.plan_clear(uid, turn_id=tid)
+    agent_planner.plan_write(
+        uid,
+        ["Шаг один", "Шаг два", "Шаг три"],
+        turn_id=tid,
+        task="pipeline",
+    )
+    agent_planner.plan_update(uid, 0, "done", turn_id=tid, evidence="ok")
+
+    invoke_n = {"n": 0}
+    nudge_seen = {"ok": False}
+
+    class _FakeAgent:
+        def invoke(self, payload, **_k):
+            invoke_n["n"] += 1
+            msgs = list((payload or {}).get("messages") or [])
+            if invoke_n["n"] == 1:
+                return {
+                    "messages": [
+                        HumanMessage(content="pipeline"),
+                        AIMessage(
+                            content="",
+                            tool_calls=[
+                                {
+                                    "id": "p1",
+                                    "name": "plan_write_",
+                                    "args": {"steps": ["a", "b", "c"]},
+                                }
+                            ],
+                            response_metadata={"finish_reason": "tool_calls"},
+                        ),
+                        ToolMessage(content='{"ok":true}', tool_call_id="p1"),
+                        AIMessage(
+                            content="Кратко: шаг один сделан, остальное потом.",
+                            response_metadata={"finish_reason": "stop"},
+                        ),
+                    ]
+                }
+            blob = " ".join(str(getattr(m, "content", "") or "") for m in msgs)
+            if "[OpenCode Loop — Plan Incomplete]" in blob:
+                nudge_seen["ok"] = True
+                agent_planner.plan_update(uid, 1, "done", turn_id=tid, evidence="cont")
+                agent_planner.plan_update(uid, 2, "done", turn_id=tid, evidence="cont")
+            return {
+                "messages": msgs
+                + [
+                    AIMessage(
+                        content="Готово: все шаги плана закрыты.",
+                        response_metadata={"finish_reason": "stop"},
+                    )
+                ]
+            }
+
+    fake_llm = MagicMock()
+    fake_llm.invoke.return_value = AIMessage(
+        content="", response_metadata={"finish_reason": "stop"}
+    )
+    tool = MagicMock()
+    tool.name = "plan_write_"
+    tool.invoke = MagicMock(return_value='{"ok":true}')
+
+    with patch.object(harness_mod, "create_agent", lambda **_k: _FakeAgent()):
+        out = harness_mod.run_bot_agent_loop(
+            user_id=uid,
+            ui_mode=4,
+            task="pipeline",
+            tools=[tool],
+            llm=fake_llm,
+            system_prompt="sys",
+            max_steps=8,
+            enable_headroom=False,
+            enable_history=False,
+            data_dir=tmp_path / "data",
+            turn_id=tid,
+        )
+
+    assert nudge_seen["ok"] is True
+    assert invoke_n["n"] >= 2
+    assert out.get("ok") is True
+    assert out.get("paused") != "cot_continue"
+    open_left = harness_mod._open_plan_step_titles(
+        agent_planner.get_plan(uid, turn_id=tid)
+    )
+    assert open_left == []
+    agent_planner.plan_clear(uid, turn_id=tid)

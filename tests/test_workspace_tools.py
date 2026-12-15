@@ -52,6 +52,66 @@ def test_write_allowed_extensions(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert sent.is_file()
     assert sent.read_text(encoding="utf-8").startswith("hello")
     assert sent.name == "ad.txt"
+    outp = json.loads(
+        ws.workspace_write(
+            7, "output/dashboard.html", "<html>ok</html>\n", data_dir=tmp_path
+        )
+    )
+    assert outp["path"] == "output/dashboard.html"
+    root = ws.ensure_workspace(7, data_dir=tmp_path)
+    assert (root / "output" / "dashboard.html").is_file()
+    assert not (root / "scripts" / "dashboard.html").exists()
+    dotted = json.loads(
+        ws.workspace_write(
+            7, "./output/a.csv", "a,b\n1,2\n", data_dir=tmp_path
+        )
+    )
+    assert dotted["path"] == "output/a.csv"
+    absish = json.loads(
+        ws.workspace_write(
+            7,
+            f"/workspace/7/output/b.csv",
+            "a,b\n1,2\n",
+            data_dir=tmp_path,
+        )
+    )
+    assert absish["path"] == "output/b.csv"
+    bad = ws.workspace_write(
+        7,
+        "content.md",
+        "#!/usr/bin/env python3\nprint(1)\n",
+        data_dir=tmp_path,
+    )
+    assert "TOOL_ERROR" in bad
+    seed = json.loads(
+        ws.workspace_write(7, "seed.csv", "id\n1\n", data_dir=tmp_path)
+    )
+    assert seed["path"] == "scripts/seed.csv"
+    assert "NOT delivered" in str(seed.get("hint") or "")
+    huge = ws.workspace_write(
+        7, "big.py", "x = 1\n" * 2000, data_dir=tmp_path
+    )
+    assert "TOOL_ERROR" in huge and "oneshot too large" in huge
+    ok_append = json.loads(
+        ws.workspace_write(
+            7,
+            "chunk.py",
+            "def a():\n    return 1\n",
+            data_dir=tmp_path,
+            append=False,
+        )
+    )
+    assert ok_append["path"] == "scripts/chunk.py"
+    more = json.loads(
+        ws.workspace_write(
+            7,
+            "chunk.py",
+            "def b():\n    return 2\n",
+            data_dir=tmp_path,
+            append=True,
+        )
+    )
+    assert more.get("append") is True
 
 
 def test_list_fresh_downloads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -67,6 +127,53 @@ def test_list_fresh_downloads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     assert any(p.endswith("report.sql") for p in fresh)
     stale = ws.list_fresh_downloads(root, since_mtime_ns=time.time_ns() + 10_000_000)
     assert stale == []
+
+
+def test_ensure_workspace_dirs_and_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TELEGRAM_BOT_WORKSPACE_DIR", str(tmp_path / "ws"))
+    root = ws.ensure_workspace(7, data_dir=tmp_path)
+    for sub in ("scripts", "downloads", "inbox", "output", ".serena"):
+        assert (root / sub).is_dir()
+    mode = root.stat().st_mode & 0o777
+    assert mode == 0o777
+    assert (root / ".serena").stat().st_mode & 0o777 == 0o777
+
+
+def test_harvest_output_and_root_deliverables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    monkeypatch.setenv("TELEGRAM_BOT_WORKSPACE_DIR", str(tmp_path / "ws"))
+    monkeypatch.setenv("CODE_SANDBOX_REQUIRE", "0")
+    root = ws.ensure_workspace(7, data_dir=tmp_path)
+    before = time.time_ns()
+    time.sleep(0.01)
+    (root / "output" / "chart.png").write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    (root / "output" / "analysis.py").write_text("print(1)\n", encoding="utf-8")
+    (root / "summary.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    (root / "scripts" / "not_harvested.py").write_text("x=1\n", encoding="utf-8")
+    (root / "skip.py").write_text("print('root py skipped')\n", encoding="utf-8")
+
+    harvested = ws.harvest_workspace_deliverables(root, since_mtime_ns=before)
+    names = {Path(p).name for p in harvested}
+    assert "chart.png" in names
+    assert "analysis.py" in names
+    assert "summary.csv" in names
+    assert "not_harvested.py" not in names
+    assert "skip.py" not in names
+    assert (root / "downloads" / "chart.png").is_file()
+    assert (root / "downloads" / "summary.csv").is_file()
+
+    fresh = ws.list_fresh_downloads(root, since_mtime_ns=before)
+    assert any(p.endswith("chart.png") for p in fresh)
+    assert any(p.endswith("summary.csv") for p in fresh)
+
+    snap = ws._snapshot_downloads(root)
+    time.sleep(0.01)
+    (root / "output" / "chart.png").write_bytes(b"\x89PNG\r\n\x1a\nchanged")
+    changed = ws._changed_download_paths(root, snap)
+    assert any(Path(p).name.startswith("chart") for p in changed)
 
 
 def test_run_cpp_local(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

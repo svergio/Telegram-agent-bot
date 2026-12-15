@@ -104,7 +104,8 @@ jetbrains_plugin_server_address: 127.0.0.1
 jetbrains_launch_command:
 
 # the minimum log level for the GUI log window and the dashboard (10 = debug, 20 = info, 30 = warning, 40 = error)
-log_level: 20
+# WARNING+: quieter activation in offline sandbox (oneshot redirects stderr too).
+log_level: 30
 
 # whether to trace the communication between Serena and the language servers.
 # This is useful for debugging language server issues.

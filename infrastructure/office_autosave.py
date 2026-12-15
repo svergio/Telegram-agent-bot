@@ -12,7 +12,8 @@ CONTENT_REL = "scripts/content.md"
 BUILD_REL = "scripts/build_doc.py"
 OUT_REL = "downloads/referat.docx"
 
-TOOL_CONTENT_SOFT_CAP = 2000
+# Soft: oversized doc bodies get autosaved to content.md (not a micro-edit force).
+TOOL_CONTENT_SOFT_CAP = 12_000
 
 _DEFAULT_BUILD = '''\
 from pathlib import Path
@@ -82,12 +83,34 @@ print("PASS wrote " + str(OUT))
 '''
 
 
+def _looks_like_code_not_document(text: str) -> bool:
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    try:
+        from infrastructure.code_autosave import looks_like_code_data_blob
+
+        if looks_like_code_data_blob(raw):
+            return True
+    except Exception:
+        pass
+    head = raw.lstrip()[:240]
+    if head.startswith("#!") or head.startswith("import ") or head.startswith("from "):
+        return True
+    if "def " in raw[:1200] and ("os.makedirs" in raw or "csv" in raw.lower()):
+        return True
+    return False
+
+
 def looks_like_document_body(text: str) -> bool:
     raw = (text or "").strip()
     if len(raw) < 500:
         return False
+    # Python/ETL dumps must NOT become scripts/content.md.
+    if _looks_like_code_not_document(raw):
+        return False
     head = raw[:800]
-    if head.lstrip().startswith("#"):
+    if head.lstrip().startswith("#") and "import " not in head:
         return True
     markers = (
         "РЕФЕРАТ",
@@ -101,6 +124,8 @@ def looks_like_document_body(text: str) -> bool:
     if hits >= 2:
         return True
     if len(raw) > 2500 and (raw.count("\n") + raw.count("\\n")) > 35:
+        if _looks_like_code_not_document(raw):
+            return False
         return True
     return False
 
@@ -115,9 +140,13 @@ def extract_overflow_document_body(blob: str) -> str:
     if m:
         body = m.group(1)
         body = body.replace("\\n", "\n").replace('\\"', '"')
-        body = re.split(r"'\s*$", body)[0]
-        if looks_like_document_body(body) or len(body) > 800:
-            return body.strip()
+        body = re.split(r"'\s*$", body)[0].strip()
+        if _looks_like_code_not_document(body):
+            return ""
+        if looks_like_document_body(body) or (
+            len(body) > 800 and not _looks_like_code_not_document(body)
+        ):
+            return body
 
     m = re.search(
         r"<parameter\s*=\s*content\s*>\s*([\s\S]+?)(?:</parameter>|$)",
@@ -126,7 +155,11 @@ def extract_overflow_document_body(blob: str) -> str:
     )
     if m:
         body = m.group(1).strip()
-        if looks_like_document_body(body) or len(body) > 800:
+        if _looks_like_code_not_document(body):
+            return ""
+        if looks_like_document_body(body) or (
+            len(body) > 800 and not _looks_like_code_not_document(body)
+        ):
             return body
 
     m = re.search(r'"content"\s*:\s*"((?:\\.|[^"\\])*)', raw)
@@ -135,8 +168,13 @@ def extract_overflow_document_body(blob: str) -> str:
             body = json.loads(f'"{m.group(1)}"')
         except json.JSONDecodeError:
             body = m.group(1).replace("\\n", "\n").replace('\\"', '"')
-        if looks_like_document_body(str(body)) or len(str(body)) > 800:
-            return str(body).strip()
+        body_s = str(body).strip()
+        if _looks_like_code_not_document(body_s):
+            return ""
+        if looks_like_document_body(body_s) or (
+            len(body_s) > 800 and not _looks_like_code_not_document(body_s)
+        ):
+            return body_s
 
     if looks_like_document_body(raw):
         cleaned = re.sub(r"</?tool_call\s*>", "", raw, flags=re.IGNORECASE)
@@ -373,6 +411,9 @@ def try_autosave_from_blobs(
             break
     if not body or len(body) < 400:
         return None
+    if _looks_like_code_not_document(body):
+        log.info("[office_autosave] skip: body looks like code/ETL, not a document")
+        return None
     if build:
         return autosave_and_build_docx(
             user_id,
@@ -413,12 +454,33 @@ def maybe_rewrite_oversized_workspace_tool_calls(
         content = str((args or {}).get("content") or "")
         fname = str((args or {}).get("filename") or (args or {}).get("path") or "")
         is_write = "workspace_write" in name
+        body = content.replace("\\n", "\n")
+        if is_write and body and _looks_like_code_not_document(body):
+            try:
+                from infrastructure.code_autosave import salvage_code_blob_to_script
+
+                code_info = salvage_code_blob_to_script(
+                    user_id, body, data_dir=data_dir
+                )
+                if code_info and code_info.get("ok"):
+                    saved = {
+                        "ok": True,
+                        "path": code_info.get("path"),
+                        "chars": code_info.get("chars"),
+                        "mode": "code",
+                        "draft_text": "",
+                    }
+                    log.info(
+                        "[harness] routed oversized code workspace_write -> %s chars=%s",
+                        code_info.get("path"),
+                        code_info.get("chars"),
+                    )
+                    continue
+            except Exception as exc:  # noqa: BLE001
+                log.debug("code route from workspace_write failed: %s", exc)
         too_big = len(content) > TOOL_CONTENT_SOFT_CAP
-        doc_like = looks_like_document_body(content) or looks_like_document_body(
-            content.replace("\\n", "\n")
-        )
+        doc_like = looks_like_document_body(content) or looks_like_document_body(body)
         if is_write and (too_big or (doc_like and len(content) > 1200)):
-            body = content.replace("\\n", "\n")
             info = autosave_document_body(
                 user_id,
                 body,
