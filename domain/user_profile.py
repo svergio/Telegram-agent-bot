@@ -11,7 +11,8 @@ from zoneinfo import ZoneInfo
 
 from config import (
     obsidian_admin_code,
-    paywall_admin_code,
+    paywall_unlimited_code,
+    paywall_vip_code,
     paywall_enabled,
     paywall_free_5h_resets_per_day,
     paywall_limit_images,
@@ -110,6 +111,7 @@ def _empty_quota_state() -> dict[str, Any]:
         "bonus_pool": _empty_kind_counts(),
         "free_5h_reset_date": "",
         "upsell_state": {},
+        "unlimited_access": False,
     }
 
 
@@ -125,6 +127,7 @@ def _empty_partner_state() -> dict[str, Any]:
         "payouts": [],
         "shop_ledger": [],
         "gift_codes": [],
+        "pending_topup": None,
     }
 
 
@@ -179,7 +182,18 @@ def _normalize_quota_state(raw: Any) -> dict[str, Any]:
     base["free_5h_reset_date"] = str(src.get("free_5h_reset_date") or "").strip()
     upsell = src.get("upsell_state")
     base["upsell_state"] = dict(upsell) if isinstance(upsell, dict) else {}
+    base["unlimited_access"] = bool(src.get("unlimited_access"))
     return base
+
+
+def profile_has_unlimited(profile: dict[str, Any]) -> bool:
+    qs = profile.get("quota_state") if isinstance(profile.get("quota_state"), dict) else {}
+    return bool(qs.get("unlimited_access"))
+
+
+def grant_unlimited_access(profile: dict[str, Any]) -> None:
+    qs = profile.setdefault("quota_state", _empty_quota_state())
+    qs["unlimited_access"] = True
 
 
 def _normalize_partner_state(raw: Any) -> dict[str, Any]:
@@ -204,6 +218,8 @@ def _normalize_partner_state(raw: Any) -> dict[str, Any]:
     for key in ("accruals", "payouts", "shop_ledger", "gift_codes"):
         vals = src.get(key)
         base[key] = list(vals) if isinstance(vals, list) else []
+    pending = src.get("pending_topup")
+    base["pending_topup"] = dict(pending) if isinstance(pending, dict) else None
     return base
 
 
@@ -673,6 +689,8 @@ def _base_limits() -> dict[str, int]:
 def subscription_mult(profile: dict[str, Any]) -> int:
     if not paywall_enabled():
         return 0
+    if profile_has_unlimited(profile):
+        return 0
     now = _now_msk()
     max_until = _parse_iso(profile.get("max_until"))
     vip_until = _parse_iso(profile.get("vip_until"))
@@ -695,6 +713,8 @@ def _bonus_pool(profile: dict[str, Any]) -> dict[str, int]:
 
 def day_limits(profile: dict[str, Any]) -> dict[str, int | None]:
     if not paywall_enabled():
+        return {k: None for k in _base_limits()}
+    if profile_has_unlimited(profile):
         return {k: None for k in _base_limits()}
     mult = subscription_mult(profile)
     if mult <= 0:
@@ -769,6 +789,8 @@ def check_quota(user_id: int, kind: str) -> tuple[bool, str | None]:
         prof = get_or_create_profile(int(user_id))
         if not paywall_enabled():
             return True, None
+        if profile_has_unlimited(prof):
+            return True, None
         rem = layered_remaining(prof, kind)
         labels = {
             "smart_chat": "Умный чат",
@@ -815,7 +837,7 @@ def consume_quota(user_id: int, kind: str, amount: int = 1) -> None:
         return
     with user_lock(int(user_id)):
         prof = get_or_create_profile(int(user_id))
-        if not paywall_enabled():
+        if not paywall_enabled() or profile_has_unlimited(prof):
             return
         rem = layered_remaining(prof, kind)
         qs = prof.setdefault("quota_state", _empty_quota_state())
@@ -958,11 +980,21 @@ def redeem_code(user_id: int, code: str) -> tuple[bool, str]:
     if gift_ok:
         return True, gift_msg
 
-    vip_code = paywall_admin_code()
+    vip_code = paywall_vip_code()
+    unlimited_code = paywall_unlimited_code()
     obs_code = obsidian_admin_code()
     messages: list[str] = []
     changed = False
-    if vip_code and attempt == vip_code:
+    if unlimited_code and attempt == unlimited_code:
+        if not profile_has_unlimited(prof):
+            grant_unlimited_access(prof)
+            changed = True
+            messages.append(
+                f"{product_short_name()} ADMIN: безлимитный доступ активирован (квоты ∞)."
+            )
+        else:
+            messages.append("Безлимитный доступ уже активен.")
+    elif vip_code and attempt == vip_code:
         extend_subscription(prof, which="vip", days=30)
         changed = True
         messages.append(f"{product_short_name()} VIP активирован: ×5 лимитов на 30 дней.")
@@ -985,7 +1017,12 @@ def toggle_debug_tools(user_id: int) -> tuple[bool, bool]:
     with user_lock(int(user_id)):
         prof = get_or_create_profile(int(user_id))
         _sync_vip_flag(prof)
-        if not (prof.get("obsidian_unlocked") or prof.get("is_vip") or _max_active(prof)):
+        if not (
+            prof.get("obsidian_unlocked")
+            or prof.get("is_vip")
+            or _max_active(prof)
+            or profile_has_unlimited(prof)
+        ):
             current = bool(prof.get("debug_tools_enabled"))
             return False, current
         prof["debug_tools_enabled"] = not bool(prof.get("debug_tools_enabled"))
@@ -997,6 +1034,8 @@ def tariff_label(profile: dict[str, Any], *, short: bool = False) -> str:
     brand = product_short_name()
     if not paywall_enabled():
         return "OPEN" if short else f"{brand} Open"
+    if profile_has_unlimited(profile):
+        return "ADMIN" if short else f"{brand} Admin ∞"
     mult = subscription_mult(profile)
     if mult >= paywall_max_mult():
         return "MAX" if short else f"{brand} MAX ×{paywall_max_mult()}"
@@ -1050,10 +1089,20 @@ def format_quota_layers_line(profile: dict[str, Any], kind: str) -> str:
     )
 
 
+def format_quota_layers_compact(profile: dict[str, Any], kind: str) -> str:
+    rem = layered_remaining(profile, kind)
+    day = rem["day"]
+    win = rem["window_5h"]
+    mon = rem["month"]
+    if day["limit"] is None:
+        return "∞"
+    return f"5ч{win['left']}/{win['limit']}·д{day['left']}/{day['limit']}·м{mon['left']}/{mon['limit']}"
+
+
 def format_limits_compact(profile: dict[str, Any]) -> str:
     if not paywall_enabled():
         return "∞"
-    if subscription_mult(profile) <= 0:
+    if profile_has_unlimited(profile) or subscription_mult(profile) <= 0:
         return "∞"
     s = format_quota_badge(profile, "smart_chat")
     m = format_quota_badge(profile, "max_chat")

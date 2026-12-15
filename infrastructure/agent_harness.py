@@ -1933,10 +1933,11 @@ def run_bot_agent_loop(
     chosen = (model or "").strip() or "qwen4-35b-iq2"
     tid = (turn_id or "").strip()
     est_input = max(500, (len(system_prompt) + len(task)) // 4)
+    use_max_ctx = bool(chat_max) and int(ui_mode) == 4
     dyn_max = compute_dynamic_output_limit(
         max_tokens,
         input_tokens=est_input,
-        context_limit=headroom_model_limit(),
+        context_limit=headroom_model_limit(chat_max=use_max_ctx),
     )
     # One key for the whole turn so every LLM round / repair shares the same prefix route.
     # Headroom may shorten history mid-turn; system+tools schemas stay a stable prefix.
@@ -1969,7 +1970,12 @@ def run_bot_agent_loop(
     use_headroom = headroom_enabled() if enable_headroom is None else bool(enable_headroom)
     if use_headroom:
         middleware.append(
-            HeadroomCompressMiddleware(model_name=chosen, protect_recent=4, enabled=True)
+            HeadroomCompressMiddleware(
+                model_name=chosen,
+                model_limit=headroom_model_limit(chat_max=use_max_ctx),
+                protect_recent=4,
+                enabled=True,
+            )
         )
     middleware.append(budget_mw)
 

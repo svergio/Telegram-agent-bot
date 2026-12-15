@@ -592,7 +592,11 @@ def demo_topup_enabled() -> bool:
 
 
 def demo_topup_max_amount() -> int:
-    return max(0, _paywall_int("DEMO_TOPUP_MAX_AMOUNT", 2000))
+    return max(0, _paywall_int("DEMO_TOPUP_MAX_AMOUNT", 100000))
+
+
+def topup_max_amount() -> int:
+    return max(0, _paywall_int("TOPUP_MAX_AMOUNT", 100000))
 
 
 def tos_required() -> bool:
@@ -618,13 +622,25 @@ def privacy_url() -> str:
     return env("PRIVACY_URL", "").strip()
 
 
+def paywall_vip_code() -> str:
+    explicit = env("PAYWALL_VIP_CODE")
+    if explicit:
+        return explicit
+    return paywall_admin_code()
+
+
 def paywall_admin_code() -> str:
+    """Legacy VIP promo (kept for VDS). Prefer paywall_vip_code()."""
     explicit = env("PAYWALL_ADMIN_CODE")
     if explicit:
         return explicit
     if PASSWORD:
         return f"{PASSWORD}_vip"
     return "VIP_UNLIMITED"
+
+
+def paywall_unlimited_code() -> str:
+    return env("PAYWALL_UNLIMITED_CODE", "").strip()
 
 
 def obsidian_admin_code() -> str:
@@ -640,19 +656,19 @@ def _paywall_int(name: str, default: int) -> int:
 
 
 def paywall_limit_smart() -> int:
-    return _paywall_int("PAYWALL_LIMIT_SMART", 5)
+    return _paywall_int("PAYWALL_LIMIT_SMART", 10)
 
 
 def paywall_limit_max() -> int:
-    return _paywall_int("PAYWALL_LIMIT_MAX", 3)
+    return _paywall_int("PAYWALL_LIMIT_MAX", 5)
 
 
 def paywall_limit_images() -> int:
-    return _paywall_int("PAYWALL_LIMIT_IMAGES", 5)
+    return _paywall_int("PAYWALL_LIMIT_IMAGES", 8)
 
 
 def paywall_limit_reminders() -> int:
-    return _paywall_int("PAYWALL_LIMIT_REMINDERS", 10)
+    return _paywall_int("PAYWALL_LIMIT_REMINDERS", 20)
 
 
 def paywall_ref_bonus_smart() -> int:
