@@ -55,8 +55,7 @@ DEFAULT_CHAT_MODEL_MAX = "qwen4-35b-uncensored"
 DEFAULT_IMAGE_QWEN = "qwen-image-turbo"
 DEFAULT_IMAGE_ANIME = "sdxl-anime"
 DEFAULT_VISION_MODEL = "qwen25-vl-7b"
-# Installed gigaam package supports v1/v2 ids (not v4_*). Prefer v2_rnnt.
-DEFAULT_STT_MODEL = "v2_rnnt"
+DEFAULT_STT_MODEL = "whisper-1"
 VLM_MAX_EDGE = int(os.getenv("VLM_MAX_EDGE", "1280") or 1280)
 VLM_JPEG_QUALITY = int(os.getenv("VLM_JPEG_QUALITY", "70") or 70)
 VIDEO_NOTE_MAX_FRAMES = int(os.getenv("VIDEO_NOTE_MAX_FRAMES", "8") or 8)
@@ -185,17 +184,15 @@ def scrapling_bin_path() -> Path:
     raw = path_from_config("scrapling_bin", env_names=("SCRAPLING_CLI",))
     if raw:
         return Path(raw).expanduser()
-    candidates: list[Path] = []
+    candidates: list[Path] = [
+        Path(".venv-scrapling/bin/scrapling"),
+        Path("/usr/local/bin/scrapling"),
+    ]
     if _is_tools_nest():
-        candidates.append(
-            (PROJECT_ROOT.parent.parent / ".venv-scrapling" / "bin" / "scrapling").resolve()
+        candidates.insert(
+            0,
+            (PROJECT_ROOT.parent.parent / ".venv-scrapling" / "bin" / "scrapling").resolve(),
         )
-    candidates.extend(
-        [
-            (Path.home() / ".local-llm-agent" / ".venv-scrapling" / "bin" / "scrapling").resolve(),
-            Path(".venv-scrapling/bin/scrapling"),
-        ]
-    )
     for path in candidates:
         if path.is_file():
             return path
@@ -220,7 +217,7 @@ def vault_rag_db_path_cfg() -> Path | None:
 
 
 def normalize_api_base(raw: str) -> str:
-    base = raw.replace("host.docker.internal", "127.0.0.1").strip().rstrip("/")
+    base = raw.strip().rstrip("/")
     if not base:
         return ""
     if not base.endswith("/v1"):
@@ -433,12 +430,14 @@ def stt_model() -> str:
 
 
 def audio_backend() -> str:
-    raw = env("LOCAL_AUDIO_BACKEND", "auto").strip().lower()
+    raw = env("LOCAL_AUDIO_BACKEND", "openai").strip().lower()
     if raw in {"openai", "http", "api"}:
         return "openai"
     if raw in {"gigaam", "local", "native"}:
         return "gigaam"
-    return "auto"
+    if raw in {"auto", ""}:
+        return "openai"
+    return "openai"
 
 
 def stt_language() -> str:
@@ -491,6 +490,40 @@ def research_scout_model(*, chat_max: bool = False) -> str:
         "LOCAL_AGENT_MODEL",
         default="inkling-2-mini",
     )
+
+
+def subagent_max_parallel() -> int:
+    """MAX mode parallel cap (env). Normal chat is always 1 — see effective_subagent_parallel."""
+    raw = env("BOT_SUBAGENT_MAX_PARALLEL", "2")
+    try:
+        return max(1, min(8, int(raw)))
+    except ValueError:
+        return 2
+
+
+def effective_subagent_parallel(*, chat_max: bool = False) -> int:
+    if not chat_max:
+        return 1
+    return subagent_max_parallel()
+
+
+def subagent_max_steps() -> int:
+    raw = env("BOT_SUBAGENT_MAX_STEPS", "10")
+    try:
+        return max(4, min(20, int(raw)))
+    except ValueError:
+        return 10
+
+
+def subagent_model(*, chat_max: bool = False) -> str:
+    """Child loop model. Empty BOT_SUBAGENT_MODEL → same as chat. Never Inkling."""
+    explicit = (env("BOT_SUBAGENT_MODEL", "") or "").strip()
+    lead = chat_model(chat_max=bool(chat_max))
+    if not explicit:
+        return lead
+    if "inkling" in explicit.casefold():
+        return lead
+    return explicit
 
 
 def jev_enabled() -> bool:

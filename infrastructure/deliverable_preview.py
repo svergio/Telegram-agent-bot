@@ -31,6 +31,7 @@ _TEXT_EXTS = {
     ".rs",
     ".go",
     ".sh",
+    ".sql",
 }
 
 _OFFICE_TASK_RE = re.compile(
@@ -39,6 +40,58 @@ _OFFICE_TASK_RE = re.compile(
     r"реферат|отчет|отчёт|доклад|"
     r"файл[\-\s]?отч[её]т\w*|документ|"
     r"таблиц\w*|презентац\w*"
+    r")\b"
+)
+
+_EXPLICIT_OFFICE_FILE_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:docx|xlsx|pdf)\b|"
+    r"\.docx|\.xlsx|\.pdf|"
+    r"\bword\b|"
+    r"реферат|"
+    r"файл[\-\s]?отч[её]т\w*|"
+    r"презентац\w*|"
+    r"(?:сделай|нужен|нужна|создай|сгенерируй|выгрузи|сохрани)\s+"
+    r"(?:в\s+)?(?:word|excel|docx|xlsx|pdf)\b|"
+    r"(?:word|excel)\s+документ\w*"
+    r")"
+)
+
+_CODE_DATA_NEGATE_RE = re.compile(
+    r"(?i)\b("
+    r"sql|etl|postgres|postgresql|clickhouse|duckdb|"
+    r"dim_\w*|fact_\w*|streamlit|dbt|airflow|"
+    r"sandbox|пайплайн|pipeline|скрипт\w*|код\w*|"
+    r"jupyter|dataframe|staging|marts?|"
+    r"data\s+platform|enterprise\s+data|"
+    r"plotly|dashboard\.html|transform\.py|transactions\.csv|"
+    r"analytics\.csv|data_quality|csv|pandas|pytest|"
+    r"визуализац\w*|график\w*|тест\w*"
+    r")\b"
+)
+
+_FILE_ARTIFACT_RE = re.compile(
+    r"(?i)(?:"
+    # dirs: no trailing \b after / (broke «положи в output/»)
+    r"(?:downloads|output)/|"
+    r"\.(?:csv|sql|html|json|py|js|ts|md|xlsx|docx|pdf)\b|"
+    r"dashboard\.html|"
+    r"артефакт\w*|витрин\w*|выгруз\w*|прикрепи|вложен\w*|"
+    r"файл\w*\s+в\s+(?:downloads|output)|"
+    r"положи\s+в\s+(?:downloads|output)|"
+    r"(?:файл\w*|выгруз\w*|положи|пришли|выдай|создай|сгенерируй|скинь|прикреп\w*)"
+    r".{0,40}\b(?:csv|sql|html|json|py|js|ts)\b|"
+    r"\b(?:csv|sql|html|json)\b.{0,40}"
+    r"(?:файл\w*|выгруз\w*|положи|пришли|выдай|создай|сгенерируй)"
+    r")"
+)
+_DASHBOARD_ARTIFACT_RE = re.compile(
+    r"(?i)\b(?:дашборд\w*|dashboard|визуализ\w*|plotly)\b"
+)
+_LANG_FILE_CUE_RE = re.compile(
+    r"(?i)\b(?:"
+    r"python|javascript|typescript|\.py\b|\.js\b|\.ts\b|fastapi|"
+    r"скрипт\w*|pytest|sandbox|pipeline|пайплайн|etl|sql|jupyter"
     r")\b"
 )
 
@@ -56,7 +109,7 @@ _OFFICE_NEGATE_RE = re.compile(
 
 _HARNESS_BLOCK_RE = re.compile(
     r"(?is)\[(?:cot_continue|Harness|Deliverable\s+Gate|JEV\s+Plan\s+Gate|"
-    r"Sandbox\s+Gate|planner|clarify)\][^\[]*"
+    r"Sandbox\s+Gate|planner|clarify|CODING\s+TASK|MEDIA\s+TASK)\][^\[]*"
 )
 
 
@@ -71,7 +124,25 @@ def office_intent(task: str) -> bool:
         return False
     if _OFFICE_NEGATE_RE.search(cleaned):
         return False
-    return bool(_OFFICE_TASK_RE.search(cleaned))
+    if not _OFFICE_TASK_RE.search(cleaned):
+        return False
+    # SQL/ETL/data-platform briefs often mention Excel/tables/отчёт without wanting Word/Excel files.
+    if _CODE_DATA_NEGATE_RE.search(cleaned) and not _EXPLICIT_OFFICE_FILE_RE.search(cleaned):
+        return False
+    return True
+
+
+def file_artifact_intent(task: str) -> bool:
+    """True when the user asked for real files (CSV/SQL/HTML/PY/…) not chat-only."""
+    cleaned = strip_harness_task_noise(task or "")
+    if not cleaned:
+        return False
+    if _FILE_ARTIFACT_RE.search(cleaned):
+        return True
+    # dashboard/viz alone is weak; require a language/coding cue too
+    if _DASHBOARD_ARTIFACT_RE.search(cleaned) and _LANG_FILE_CUE_RE.search(cleaned):
+        return True
+    return False
 
 
 def _truncate(text: str, limit: int = _PREVIEW_MAX) -> str:
@@ -194,8 +265,48 @@ def preview_one(
     workspace: Path | None = None,
     trace: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    raw = str(path or "").strip()
+    # Generated images live as pg://media/<id> — not on the workspace disk.
+    if raw.startswith("pg://media/"):
+        mid = raw[len("pg://media/") :].strip()
+        info: dict[str, Any] = {
+            "path": raw,
+            "resolved": raw,
+            "name": f"{mid[:12] or 'media'}.png",
+            "ext": ".png",
+            "exists": False,
+            "size_bytes": 0,
+            "preview": "",
+            "error": "",
+        }
+        try:
+            from infrastructure.postgres_db import load_media_blob
+
+            blob = load_media_blob(raw, user_id=None, is_admin=True)
+            if not blob:
+                info["error"] = "missing"
+                return info
+            data = blob.get("data") or b""
+            name = str(blob.get("filename") or info["name"])
+            info["name"] = name
+            info["ext"] = Path(name).suffix.lower() or ".png"
+            info["exists"] = bool(data)
+            info["size_bytes"] = len(data)
+            if info["size_bytes"] <= 0:
+                info["error"] = "empty"
+                return info
+            if info["ext"] in _IMAGE_EXTS:
+                seen = _what_i_see_from_trace(trace, raw)
+                info["preview"] = seen or f"(image {name}, {info['size_bytes']} bytes)"
+            else:
+                info["preview"] = f"(pg media {name}, {info['size_bytes']} bytes)"
+            return info
+        except Exception as exc:  # noqa: BLE001
+            info["error"] = f"pg: {exc}"
+            return info
+
     resolved = resolve_media_path(path, workspace=workspace)
-    info: dict[str, Any] = {
+    info = {
         "path": path,
         "resolved": str(resolved) if resolved else "",
         "name": Path(path).name,
@@ -345,6 +456,12 @@ def heuristic_deliverable_check(
     if office_ok and len(text) > 1200:
         reasons.append("chat_essay_despite_file")
 
+    want_files = file_artifact_intent(task_s) and not want_office
+    if want_files and not any_ok and not paths:
+        reasons.append("artifact_intent_no_file")
+    if want_files and not any_ok and not paths and len(text) > 400:
+        reasons.append("essay_without_artifacts")
+
     ok = not reasons
     feedback = ""
     if not ok:
@@ -352,12 +469,20 @@ def heuristic_deliverable_check(
         if "office_intent_no_file" in reasons or "office_wall_of_text_no_file" in reasons:
             bits.append(
                 "Нужен реальный файл в downloads/ (.docx/.xlsx/.pdf): "
-                "TWO-STEP content.md кусками ≤2k → короткий build_*.py → workspace_run."
+                "TWO-STEP content.md (нормальные секции ≤~12k) → короткий build_*.py → "
+                "workspace_run."
             )
         if "office_file_broken" in reasons:
             bits.append("Файл битый/пустой — пересобери бинарник через workspace_run.")
         if "chat_essay_despite_file" in reasons:
             bits.append("В чат только краткое резюме 2–4 предложения + имя файла.")
+        if "artifact_intent_no_file" in reasons or "essay_without_artifacts" in reasons:
+            bits.append(
+                "Нужны файлы в downloads/|output/ (CSV/SQL/HTML/PY/JSON) — не текстовый "
+                "отчёт вместо артефактов. CSV/данные: skeleton→append ≤1.5k за вызов; "
+                "один модуль кода ≤~8k (hard ~16k) через workspace_write/serena_repl, "
+                "потом workspace_run; plan_update_ только с path evidence на диске."
+            )
         if "tool_json_overflow" in reasons or "xml_tool_dump" in reasons:
             bits.append("Не пихай весь документ в один tool-arg; исправь доставку файла.")
         if "tool_intention_monologue" in reasons or "meta_report_only" in reasons:

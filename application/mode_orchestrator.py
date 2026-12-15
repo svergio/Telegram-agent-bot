@@ -10,6 +10,8 @@ from typing import Any, Callable
 from config import chat_model, product_name
 from infrastructure.agent_harness import run_bot_agent_loop
 from infrastructure.bot_skills import (
+    PRELOAD_CODING,
+    PRELOAD_CODING_MAX,
     PRELOAD_MAX,
     PRELOAD_NORMAL,
     build_skill_tools,
@@ -28,6 +30,7 @@ from infrastructure.tools_image import build_image_tools
 from infrastructure.tools_internal import InternalToolsContext, build_internal_tools
 from infrastructure.tools_obsidian import ObsidianToolsContext, build_obsidian_tools
 from infrastructure.tools_openosint import build_openosint_tools
+from infrastructure.tools_subagent import build_subagent_tools
 from infrastructure.tools_workspace import build_workspace_tools
 
 _EMBED_IMAGE_RE = re.compile(r"!\[\[([^\]]+)\]\]")
@@ -100,6 +103,7 @@ class AgentRunOutcome:
     paused: str | None = None
     clarify: dict[str, Any] | None = None
     cot_continue: dict[str, Any] | None = None
+    deliverable_failed: bool = False
 
 
 def normalize_ui_mode(ui_mode: int) -> int:
@@ -148,7 +152,44 @@ def set_deep_research(user_data: dict, enabled: bool) -> None:
         user_data.pop("deep_research", None)
 
 
-def system_prompt_base_for_mode(ui_mode: int, *, chat_max: bool = False) -> str:
+_CODING_TURN_ENFORCEMENT = (
+    "CODING TURN. You MUST use tools to act: workspace_write/serena_repl to create files, "
+    "workspace_run to execute. A chat answer containing code is NOT a deliverable and will "
+    "be rejected. Every response = tool calls that make progress OR a 2–4 sentence summary "
+    "listing files that already exist in downloads/|output/. Never write a document, report "
+    "or markdown essay about the code. No content.md, no office-docs on this turn. "
+)
+
+_CODING_TOOL_SKILL_MAX = (
+    "Tool ↔ skill (preload/load_skill first): "
+    "Coding/ETL/CSV/SQL/HTML/dashboard → Hermes/sandbox packs: "
+    "dev-coding-router, agent-tool-discipline, sandbox-coding+SKELETON_APPEND, "
+    "verification-before-completion, jupyter-python, duckdb-analytics, frontend-design; "
+    "load_skill(tdd-iron|systematic-debugging|spike|simplify-code|"
+    "requesting-code-review|subagent-driven-development|csv-data-contract|"
+    "plotly-dashboard-html) when needed. "
+    "Follow skeleton→append → workspace_run → downloads/|output/. "
+    "Never office-docs / content.md as the product. "
+    "Python → jupyter_exec probes (<~8k, no multi-CSV dump); "
+    "ETL → one CSV/chunk ≤1.5k per call then workspace_run; "
+    "JS → workspace_write+workspace_run or serena_repl; "
+    "web search → web_search per telegram-web-research; "
+    "tabular → duckdb-analytics. "
+    "Never write <tool_call>/<function= in text — native tool calls only. "
+)
+
+_CODING_TOOL_SKILL_NORMAL = (
+    "Tool ↔ skill: coding/ETL/CSV/dashboard → sandbox-coding+SKELETON_APPEND, "
+    "verification-before-completion, jupyter/duckdb/frontend + load_skill Hermes packs; "
+    "never office-docs/content.md as product. "
+    "ETL → skeleton→append ≤1.5k then workspace_run. "
+    "Never write <tool_call>/<function= in text — native tool calls only. "
+)
+
+
+def system_prompt_base_for_mode(
+    ui_mode: int, *, chat_max: bool = False, coding: bool = False
+) -> str:
     mode = normalize_ui_mode(ui_mode)
     who = identity_for_mode(mode, chat_max=bool(chat_max) and mode == 4)
     if mode == 1:
@@ -164,101 +205,162 @@ def system_prompt_base_for_mode(ui_mode: int, *, chat_max: bool = False) -> str:
         )
     if mode == 2:
         return f"{who}\n{_UNIFIED_OBSIDIAN_PROMPT}"
+    if coding and mode == 4:
+        prefix = _CODING_TURN_ENFORCEMENT
+        skill_block = _CODING_TOOL_SKILL_MAX if chat_max else _CODING_TOOL_SKILL_NORMAL
+        return (
+            f"{who} {prefix}"
+            "Reply to the user in Russian, short and human. "
+            "OpenCode loop: "
+            "1) plan_write_ with 3–6 SOLUTION milestones (artifacts/cases/artifacts). "
+            "2) think → one coherent tool call → observe → plan_update_(…, evidence=path). "
+            "CSV/ETL/multi-file: skeleton ≤1.5k → append/s.edit ≤1.5k per chunk → "
+            "workspace_run. NEVER one giant tool-arg. "
+            "Code modules: ≤~8k soft per call (hard ~16k). "
+            "3) serena_repl = multi-file IDE; workspace_write/run for direct ops; "
+            "user files → downloads/ or output/ (harvested). "
+            "4) Never finish while plan steps pending, tests red, or files missing. "
+            f"{skill_block}"
+            "User answer = 2–4 sentence RU summary + filenames on disk, not meta PASS tables. "
+            "Missing critical details → clarify_ask_ once. Native tool_calls only."
+        )
     if chat_max:
         return (
             f"{who} "
-            "Capabilities: чат, поиск/браузер, код в sandbox, Jupyter/DuckDB, картинки, "
-            "deep_research, OSINT, напоминания/память; пользователь может писать текстом, "
-            "голосом, фото или файлом. "
+            "Reply to the user in Russian, short and human. "
+            "Capabilities: chat, web/browser, sandbox code, Jupyter/DuckDB, images, "
+            "deep_research, OSINT, delegate_subagent, reminders/memory; "
+            "user may send text, voice, photo, or files. "
             "Tools: web/browser/Jupyter/DuckDB, workspace_*, list_skills/load_skill, "
-            "search_danbooru_tags (только аниме), deep_research, "
+            "search_danbooru_tags (anime only), deep_research, serena_repl, "
+            "delegate_subagent(role=research|write|code), "
             "openosint_list_tools/openosint_run, generate_image_qwen, generate_image_anime. "
-            "Workspace: scripts/ (.py/.js/.c/.cpp), downloads/, inbox/ — "
-            "list/grep/read/write/run/download/send (C/C++ через g++). "
-            "Запрещено писать <tool_call>/<function= в тексте — только native tool call. "
-            "Tool ↔ skill (сначала preload/load_skill, не выдумывай пайплайн): "
-            "реклама/продукт/лого/обычная картинка → generate_image_qwen + skill sdcpp-qwen-image "
-            "+ QWEN_PROMPT_PATTERNS (preload); "
-            "аниме/вайфу/NSFW/WAI/«в стиле аниме» → load_skill(sdcpp-anime-wai) "
+            "OpenCode loop (hard multi-step): "
+            "1) plan_write_ with 3–6 SOLUTION milestones (algorithm/cases/invariants/"
+            "artifacts), not meta ('open tool', 'write file'). "
+            "2) For each step: think briefly → act with one coherent tool call → observe "
+            "stdout/files → plan_update_(step_id, 'done'|'failed', evidence=...). "
+            "CRITICAL sandbox write pattern for CSV/ETL/multi-file: "
+            "create SHORT skeleton file first (≤1.5k: header/imports/empty shell) → "
+            "then append=true / s.edit one chunk at a time (one CSV or one function, "
+            "≤1.5k) → workspace_run. NEVER stuff 6 tables + transform into ONE tool-arg "
+            "(JSON tool call WILL break; nothing lands on disk). "
+            "3) Tool roles (use BOTH appropriately — no conflict): "
+            "serena_repl = primary in-sandbox IDE for multi-file create/edit/search/run "
+            "via s.fs / s.edit / s.shell / s.lsp (pipelines, transform.py, SQL, HTML, "
+            "tests); "
+            "delegate_subagent = parallel independent workstreams (children also have "
+            "serena_repl + sandbox); MAX may run several in parallel (same Qwen, never "
+            "Inkling); when ≥2 truly independent chunks (research vs write vs code, or "
+            "schema vs seed vs HTML vs ads) name delegate_subagent(role=...) on those "
+            "plan steps and CALL it — sequential multi-file editing by parent via "
+            "serena_repl/workspace_* is correct; "
+            "workspace_write/run/send = direct file ops; user-facing deliverables "
+            "(CSV/HTML/SQL/PY/JSON) via workspace_write into downloads/ or output/ "
+            "(skeleton→append; output/ auto-harvested) — never "
+            "sandbox-only paths like /workspace/data. "
+            "4) Completion: never finish while plan steps are pending, tests are red, "
+            "or requested files are missing on disk. "
+            "Parent keeps images, deep_research, plan/clarify, final reply. "
+            "Workspace: scripts/ (.py/.js/.c/.cpp/.sql), downloads/, inbox/, output/ — "
+            "list/grep/read/write/run/download/send (C/C++ via g++). "
+            "Never write <tool_call>/<function= in text — native tool calls only. "
+            "Tool ↔ skill (preload/load_skill first, do not invent pipelines): "
+            "OFFICE vs CODE (hard split — never mix): "
+            "office-docs / scripts/content.md / build_*.py / .docx|.xlsx|.pdf ONLY when "
+            "user explicitly asked for реферат/доклад/Word/Excel/PDF document. "
+            "Coding/ETL/CSV/SQL/HTML/dashboard/plotly/tests → NEVER office path, NEVER "
+            "content.md as the product. Use sandbox-coding+SKELETON_APPEND + "
+            "load_skill Hermes packs (tdd-iron, systematic-debugging, …) as needed. "
+            "ads/product/logo/normal image → generate_image_qwen + sdcpp-qwen-image "
+            "+ QWEN_PROMPT_PATTERNS; "
+            "anime/waifu/NSFW/WAI/explicit anime style → load_skill(sdcpp-anime-wai) "
             "(+ DANBOORU_COMMON/GLOSSARY) → ≤2 search_danbooru_tags → generate_image_anime; "
-            "Python/алгоритм → jupyter_exec (jupyter-python, stateful REPL) или "
-            "TDD sandbox-coding (RED→GREEN→REFACTOR, workspace_write+run); "
-            "JS → workspace_write+workspace_run по sandbox-coding; "
-            "мультифайл код/доки/данные в workspace → serena_repl "
-            "(символьный find/rename/edit) или workspace_state_patch / "
-            "workspace_write(..., append=true) кусками ≤2k в scripts/state.json "
-            "и scripts/content.md — не держи длинный черновик только в памяти; "
-            "sandbox годится и для данных (JSON/MD), не только для кода; "
-            "PDF/Excel/Word/файл-отчёт ИЛИ явный запрос docx/xlsx/pdf → office-docs TWO-STEP: "
-            "сначала scripts/content.md (куски ≤2k), потом короткий "
-            "scripts/build_*.py → downloads/*.docx|xlsx|pdf + workspace_run; "
-            "НЕ пихай весь текст/скрипт в один tool-arg JSON; "
-            "не workspace_write .pdf/.docx/.xlsx текстом; "
-            "если юзер просит ответ в чат (не docx) — отдай текст из черновика в чат, "
-            "не гони referat.docx; для офиса в чат — краткое резюме 2–4 предложения; "
-            "при нужде load_skill(office-docs, ANTHROPIC_DOCX|XLSX|PDF.md); "
-            "поиск в сети → web_search (SearXNG) по skill telegram-web-research "
-            "(bangs, не цитировать сниппеты без fetch/scrape, cite URL); "
-            "OSINT domain/IP/org → openosint (preload) + openosint_run/list_tools, "
-            "каждый факт с цитатой tool; passive only; "
-            "не читай бинарники через workspace_read; файлы из downloads/ уходят юзеру автоматически; "
-            "табличная аналитика → duckdb-analytics. "
-            "Картинки: default = один generate_image_qwen; не вызывай оба движка без нужды. "
-            "Anime только при явных словах (аниме/вайфу/NSFW/«в стиле аниме») — "
-            "тогда load_skill(sdcpp-anime-wai) и следуй skill (Danbooru + negative_prompt). "
-            "После generate_image_* читай what_i_see; иначе ты слепой. "
-            "inspect_image(path) — перепроверить. Юзеру — продукт/копирайт, без дампа тегов. "
-            "VRAM swap после картинки — норм. "
-            "Код: не гугли решение домашки вместо прогона asserts в sandbox/jupyter. "
-            "Сложная задача: plan_write_ — чеклист РЕШЕНИЯ (алгоритм/кейсы/инварианты), "
-            "не мета («написать файл», «вызвать sandbox»). plan_update_ по ходу; "
-            "если сложнее — новый plan_write_. "
-            "В ответе пользователю — готовый продукт (реклама, код, вывод), "
-            "не мета-отчёт: без таблиц «Тест/PASS», Vision-QA, N/N PASS. "
-            "Служебный разбор фото/кружка — только внутренний контекст, не отчёт по кадрам. "
-            "Если не хватает критичных деталей (стиль/аудитория/формат/бренд) — "
-            "сначала clarify_ask_ (1–3 вопроса с вариантами) ОДИН раз за задачу; "
-            "после ответов пользователя не вызывай clarify_ask_ снова. "
-            "Не гадай и не пиши англ. монолог."
+            "Python/algorithms → jupyter_exec for probes/scripts (<~8k, no embedded "
+            "multi-CSV); ETL/pipelines → skeleton→append files (one CSV per call) then "
+            "workspace_run / TDD sandbox-coding; "
+            "JS → workspace_write+workspace_run or serena_repl; "
+            "chat drafts (not code) → workspace_state_patch / content.md sections; "
+            "explicit docx/xlsx/pdf / Word/Excel deliverable → load_skill(office-docs) "
+            "TWO-STEP: content.md sections → short build_*.py → downloads/* + "
+            "workspace_run; never workspace_write .pdf/.docx/.xlsx as text; "
+            "if user wants chat answer (not docx) — return draft text, do not force "
+            "referat.docx; office-to-chat = 2–4 sentence summary; "
+            "web search → web_search (SearXNG) per telegram-web-research "
+            "(bangs; do not cite snippets without fetch/scrape; cite URLs); "
+            "OSINT domain/IP/org → openosint + openosint_run/list_tools, cite each fact; "
+            "passive only; do not workspace_read binaries; downloads/ auto-send to user; "
+            "tabular analytics → duckdb-analytics. "
+            "Images: default one generate_image_qwen; do not call both engines without need. "
+            "Anime only on explicit anime/waifu/NSFW/'anime style' words — then follow "
+            "sdcpp-anime-wai (Danbooru + negative_prompt). "
+            "After generate_image_* read what_i_see; else you are blind. "
+            "inspect_image(path) to re-check. User gets product/copy, not tag dumps. "
+            "VRAM swap after images is normal. "
+            "Code: do not google homework solutions instead of running asserts. "
+            "If scope grows — new plan_write_. "
+            "User-facing answer = finished product (ad, code, output), not meta reports: "
+            "no Test/PASS tables, Vision-QA, N/N PASS. "
+            "Photo/circle service analysis is internal context only, not a frame report. "
+            "Missing critical details (style/audience/format/brand) → clarify_ask_ "
+            "(1–3 questions with options) ONCE per task; after answers do not clarify again. "
+            "No guessing; no English monologue instead of native tool_calls."
         )
     return (
         f"{who} "
-        "Capabilities: чат, поиск, код, обычные картинки (Qwen), deep_research, напоминания/память; "
-        "пользователь может писать текстом, голосом, фото или файлом. "
-        "Workspace: scripts/ (.py/.js/.c/.cpp), downloads/, inbox/ — "
+        "Reply to the user in Russian, short and human. "
+        "Capabilities: chat, search, code, normal images (Qwen), deep_research, "
+        "delegate_subagent, reminders/memory; "
+        "user may send text, voice, photo, or files. "
+        "Tools include workspace_*, serena_repl, jupyter_exec, "
+        "delegate_subagent(role=research|write|code). "
+        "One concurrent delegate_subagent on the same Qwen (never Inkling); "
+        "parallel subagents are MAX-only. "
+        "OpenCode loop (hard multi-step): "
+        "1) plan_write_ with 3–6 SOLUTION milestones. "
+        "2) For each step: think briefly → act with one coherent tool call → observe "
+        "stdout/files → plan_update_(step_id, 'done'|'failed', evidence=...). "
+        "CSV/ETL: skeleton file ≤1.5k first → append/s.edit chunks ≤1.5k "
+        "(one table/function per call) → workspace_run. NEVER one giant tool-arg. "
+        "3) Tool roles (use BOTH appropriately — no conflict): "
+        "serena_repl = primary in-sandbox IDE for multi-file create/edit/search/run "
+        "via s.fs / s.edit / s.shell / s.lsp; "
+        "delegate_subagent = parallel independent workstreams (children also have "
+        "serena_repl); when ≥2 independent research/write/code chunks, name "
+        "delegate_subagent(role=...) on those steps and CALL it — sequential "
+        "editing via serena_repl/workspace_* is OK; "
+        "workspace_write/run/send = direct file ops; user-facing files "
+        "(CSV/HTML/SQL/PY/JSON) → downloads/ or output/ via skeleton→append "
+        "(output/ auto-harvested); never /workspace/data. "
+        "4) Completion: never finish while plan steps are pending, tests are red, "
+        "or requested files are missing on disk. "
+        "Parent keeps images, deep_research, plan/clarify, final reply. "
+        "Workspace: scripts/ (.py/.js/.c/.cpp/.sql), downloads/, inbox/, output/ — "
         "workspace_list/grep/read/write/run/download/send (C/C++ via g++). "
-        "Tool ↔ skill: обычная картинка/реклама/продукт/лого → generate_image_qwen "
+        "Tool ↔ skill: OFFICE vs CODE hard split — office-docs/content.md/.docx ONLY "
+        "if user asked реферат/Word/Excel/PDF; coding/ETL/CSV/dashboard → sandbox "
+        "+ load_skill Hermes packs + skeleton→append (never office). "
+        "normal image/ad/product/logo → generate_image_qwen "
         "+ preload sdcpp-qwen-image / QWEN_PROMPT_PATTERNS; "
-        "Python → jupyter_exec (jupyter-python) или TDD sandbox-coding (workspace_*); "
-        "JS → workspace_write+workspace_run; "
-        "мультифайл код/доки/данные → serena_repl или workspace_state_patch / "
-        "workspace_write append≤2k в scripts/state.json и scripts/content.md; "
-        "sandbox — и для данных (JSON/MD), не только код; "
-        "PDF/Excel/Word/файл-отчёт или явный docx/xlsx/pdf → "
-        "office-docs TWO-STEP: content.md кусками ≤2k → короткий build_*.py → "
-        "downloads/ + workspace_run; не весь эссе в одном tool-arg; "
-        "ответ в чат без docx — отдай текст черновика, не собирай referat.docx; "
-        "для офиса в чат — краткое резюме 2–4 предложения; "
-        "load_skill(office-docs, ANTHROPIC_DOCX|XLSX|PDF.md) при сложном формате; "
-        "файл из Telegram в inbox/; ответный файл через downloads/ (авто-отправка). "
-        "OpenOSINT только в MAX. "
-        "Аниме/WAI недоступны в этом режиме. "
-        "Запрещено писать <tool_call>/<function= в тексте — только native tool call. "
-        "Не вызывай оба image-движка (anime недоступен). "
-        "После generate_image_qwen читай what_i_see. "
-        "Используй tools по необходимости; calendar_now и user_memory_search — для контекста. "
-        "Отвечай по-русски, по-человечески, коротко. "
-        "В ответе — продукт пользователю, не таблицы Тест/PASS / Vision-QA. "
-        "Если пользователь дописал сообщения в одном ходе — учитывай все вместе, приоритет у нового. "
-        "Если в задаче есть «служебный разбор» фото/кружка — это ТОЛЬКО внутренний контекст: "
-        "ответь по смыслу с опорой на него. Запрещено выдавать отчёт по кадрам, "
-        "таймкоды t=Ns, фразы «судя по описанию/кадрам», «на видео крупным планом», "
-        "«действия в кадре». "
-        "Сложная задача: plan_write_ = шаги РЕШЕНИЯ задачи (не «открыть tool/написать файл»); "
-        "обновляй plan_update_; при росте сложности — новый plan_write_. "
-        "Если не хватает критичных деталей — clarify_ask_ (вопросы с вариантами) "
-        "один раз за задачу; после ответов не вызывай clarify_ask_ снова. "
-        "Не гадай; запрещён англ. монолог «let me call…» вместо native tool_calls."
+        "Python → jupyter_exec probes/scripts (<~8k, no multi-CSV dumps); "
+        "ETL → skeleton→append CSV/script files then workspace_run / TDD sandbox-coding; "
+        "JS → workspace_write+workspace_run or serena_repl; "
+        "chat drafts (not code) → state.json / content.md; "
+        "explicit docx/xlsx/pdf → load_skill(office-docs) TWO-STEP; "
+        "chat-without-docx → return draft text, do not force referat.docx; "
+        "Telegram files land in inbox/; reply files via downloads/ (auto-send). "
+        "OpenOSINT and anime/WAI are MAX-only. "
+        "Never write <tool_call>/<function= in text — native tool calls only. "
+        "Do not call both image engines (anime unavailable here). "
+        "After generate_image_qwen read what_i_see. "
+        "Use tools as needed; calendar_now and user_memory_search for context. "
+        "If scope grows — new plan_write_. "
+        "User answer = product, not Test/PASS / Vision-QA tables. "
+        "Follow-up messages in one turn: merge them; newer wins. "
+        "If the task includes photo/circle 'service analysis' — internal context only: "
+        "answer by meaning; never frame reports, t=Ns timestamps, or 'judging by frames'. "
+        "Missing critical details → clarify_ask_ once with options; after answers do not "
+        "clarify again. No guessing; no English monologue instead of native tool_calls."
     )
 
 
@@ -270,13 +372,33 @@ def skills_append_for_mode(ui_mode: int, *, chat_max: bool = False) -> str:
     return build_skills_append(names, chat_max=bool(chat_max))
 
 
-def system_prompt_for_mode(ui_mode: int, *, chat_max: bool = False) -> str:
-    base = system_prompt_base_for_mode(ui_mode, chat_max=chat_max)
+def system_prompt_for_mode(
+    ui_mode: int,
+    *,
+    chat_max: bool = False,
+    coding: bool = False,
+) -> str:
+    base = system_prompt_base_for_mode(
+        ui_mode, chat_max=chat_max, coding=coding
+    )
     mode = normalize_ui_mode(ui_mode)
     if mode != 4:
         return base
+    if coding:
+        names = PRELOAD_CODING_MAX if chat_max else PRELOAD_CODING
+        return with_skills(
+            base,
+            names,
+            chat_max=bool(chat_max),
+            max_chars=24_000 if chat_max else 18_000,
+        )
     names = PRELOAD_MAX if chat_max else PRELOAD_NORMAL
     return with_skills(base, names, chat_max=bool(chat_max))
+
+
+_CLARIFY_RESUME_MARK_RE = re.compile(
+    r"(?is)\[clarify\]\s*(?:Уточнения пользователя|Пользователь пропустил)"
+)
 
 
 def _mode4_tools(
@@ -284,6 +406,8 @@ def _mode4_tools(
     *,
     chat_max: bool = False,
     context_id: str = "",
+    on_step: Callable[[dict[str, Any]], None] | None = None,
+    clarify_block: bool = False,
 ) -> list:
     from infrastructure.tools_clarify import build_clarify_tools
 
@@ -304,9 +428,24 @@ def _mode4_tools(
         serena = build_serena_tools(int_ctx.user_id, context_id=context_id)
     except Exception:
         serena = []
-    deep = build_deep_research_tool(user_id=int_ctx.user_id, chat_max=bool(chat_max))
-    clarify = build_clarify_tools()
-    tools = external + extra + images + skills + workspace + list(serena) + clarify + [deep]
+    deep = build_deep_research_tool(
+        user_id=int_ctx.user_id, chat_max=bool(chat_max), on_step=on_step
+    )
+    subagents = build_subagent_tools(
+        user_id=int_ctx.user_id, chat_max=bool(chat_max), on_step=on_step
+    )
+    clarify = [] if clarify_block else build_clarify_tools()
+    tools = (
+        external
+        + extra
+        + images
+        + skills
+        + workspace
+        + list(serena)
+        + clarify
+        + [deep]
+        + list(subagents)
+    )
     if chat_max:
         tools = tools + build_openosint_tools(user_id=int_ctx.user_id)
     return tools
@@ -338,30 +477,43 @@ def build_tools_for_mode(
     chat_id: int | None,
     backend: Any,
     drafts_dir: Path | None = None,
+    data_dir: Path | None = None,
     chat_max: bool = False,
     turn_id: str = "",
     task: str = "",
     on_plan_change: Any = None,
+    on_step: Callable[[dict[str, Any]], None] | None = None,
+    clarify_block: bool = False,
 ) -> list:
     mode = normalize_ui_mode(ui_mode)
+    block_clarify = bool(clarify_block) or bool(
+        _CLARIFY_RESUME_MARK_RE.search(task or "")
+    )
     if mode == 1:
         ctx = InternalToolsContext(user_id=user_id, chat_id=chat_id, backend=backend)
         return build_internal_tools(ctx)
     if mode == 2:
         from infrastructure.tools_clarify import build_clarify_tools
 
-        return list(
+        base = list(
             _unified_obsidian_tools(
                 user_id=user_id,
                 chat_id=chat_id,
                 backend=backend,
                 drafts_dir=drafts_dir,
             )
-        ) + build_clarify_tools()
+        )
+        if block_clarify:
+            return base
+        return base + build_clarify_tools()
     int_ctx = InternalToolsContext(user_id=user_id, chat_id=chat_id, backend=backend)
     ctx_id = resolve_context_id(mode, chat_max=bool(chat_max) and mode == 4)
     tools = _mode4_tools(
-        int_ctx, chat_max=bool(chat_max) and mode == 4, context_id=ctx_id
+        int_ctx,
+        chat_max=bool(chat_max) and mode == 4,
+        context_id=ctx_id,
+        on_step=on_step,
+        clarify_block=block_clarify,
     )
     try:
         from infrastructure.agent_planner import build_plan_tools
@@ -371,6 +523,7 @@ def build_tools_for_mode(
             turn_id=turn_id,
             task=task,
             on_change=on_plan_change,
+            data_dir=data_dir,
         )
     except Exception:
         pass
@@ -460,6 +613,33 @@ def task_needs_plan(task: str, triage: dict[str, Any] | None = None) -> dict[str
             "написать код",
             "findmediansortedarrays",
             "leetcode",
+            "csv",
+            "etl",
+            "sql",
+            "plotly",
+            "dashboard",
+            "transform.py",
+            "duckdb",
+            "pandas",
+            "pytest",
+            "sandbox",
+            "скрипт",
+            "пайплайн",
+            "pipeline",
+            "jupyter",
+            "output/",
+            "downloads/",
+            "визуализац",
+            "график",
+            "python",
+            "javascript",
+            "typescript",
+            "fastapi",
+            ".py",
+            "html",
+            "парсер",
+            "баг",
+            "функци",
         )
         if m in low
     )
@@ -477,9 +657,6 @@ def task_needs_plan(task: str, triage: dict[str, Any] | None = None) -> dict[str
             "illustration",
             "generate_image",
             "inspect_image",
-            "тест",
-            "checklist",
-            "проверь",
         )
         if m in low
     )
@@ -527,6 +704,7 @@ def run_agent_turn(
     chat_max: bool = False,
     turn_id: str = "",
     on_plan_change: Callable[[dict[str, Any]], None] | None = None,
+    clarify_block: bool = False,
 ) -> AgentRunOutcome:
     mode = normalize_ui_mode(ui_mode)
     use_max = bool(chat_max) and mode == 4
@@ -546,10 +724,13 @@ def run_agent_turn(
         chat_id=chat_id,
         backend=backend,
         drafts_dir=drafts_dir,
+        data_dir=data_dir,
         chat_max=use_max,
         turn_id=tid,
         task=task,
         on_plan_change=on_plan_change,
+        on_step=on_step,
+        clarify_block=clarify_block,
     )
     if max_steps is not None:
         steps = max_steps
@@ -579,7 +760,7 @@ def run_agent_turn(
     deliverable_hits = int(plan_flags["deliverable_hits"])
     if need_plan:
         if max_steps is None:
-            steps = max(steps, 16)
+            steps = max(steps, 32 if use_max else 24)
         # No generic seed checklist — model must plan_write_ solution steps itself.
         agent_task = (
             f"{task.rstrip()}\n\n"
@@ -589,12 +770,24 @@ def run_agent_turn(
             "По ходу plan_update_; если всплыла новая сложность — перепиши plan_write_."
         )
         if coding_hits >= 2:
-            agent_task += "\nПри коде сначала load_skill(sandbox-coding)."
-        if creative_hits >= 2 or deliverable_hits >= 2:
             agent_task += (
-                "\nЭто реклама/медиа: plan_write_ → generate_image_qwen "
+                "\n[CODING TASK] Preloaded: dev-coding-router, agent-tool-discipline, "
+                "sandbox-coding+SKELETON_APPEND, verification-before-completion, "
+                "jupyter-python, duckdb-analytics, frontend-design, "
+                "telegram-web-research. "
+                "Hermes packs via load_skill when needed: tdd-iron, "
+                "systematic-debugging, spike, simplify-code, requesting-code-review, "
+                "subagent-driven-development. "
+                "Follow skeleton→append → workspace_run → downloads/|output/. "
+                "Product = files on disk via tools; not a text report instead of files."
+            )
+        if coding_hits < 2 and (
+            creative_hits >= 2 or deliverable_hits >= 2
+        ):
+            agent_task += (
+                "\n[MEDIA TASK] Это реклама/медиа: plan_write_ → generate_image_qwen "
                 "(+ skill) → inspect/what_i_see → черновик в scripts/content.md "
-                "(куски ≤2k / state.json) → ответ в чат (docx только если просили); "
+                "(только текст объявления; office-файл только если явно просили); "
                 "не болтай вместо доставки."
             )
         if on_step:
@@ -621,6 +814,25 @@ def run_agent_turn(
                 )
         except Exception:
             pass
+    coding_turn = coding_hits >= 2
+    if (
+        not coding_turn
+        and coding_hits >= 1
+        and triage.get("task_complexity") == "multi_step_plan"
+    ):
+        coding_turn = True
+    if not coding_turn:
+        try:
+            from infrastructure.deliverable_preview import (
+                file_artifact_intent,
+                office_intent,
+            )
+
+            coding_turn = bool(file_artifact_intent(task)) and not bool(
+                office_intent(task)
+            )
+        except Exception:
+            pass
     result = run_bot_agent_loop(
         user_id=user_id,
         ui_mode=mode,
@@ -628,7 +840,11 @@ def run_agent_turn(
         tools=tools,
         llm=None,
         model=model,
-        system_prompt=system_prompt_for_mode(mode, chat_max=use_max),
+        system_prompt=system_prompt_for_mode(
+            mode, chat_max=use_max, coding=coding_turn
+        ),
+        intent_task=task,
+        force_files=bool(coding_turn),
         max_steps=steps,
         on_step=on_step,
         data_dir=data_dir,
@@ -678,6 +894,7 @@ def run_agent_turn(
         paused=paused,
         clarify=clarify,
         cot_continue=cot_continue,
+        deliverable_failed=bool(result.get("deliverable_failed")),
     )
 
 

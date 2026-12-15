@@ -47,11 +47,12 @@ CONTINUE_AFTER_OUTPUT_LIMIT = (
 
 TOOL_JSON_OVERFLOW_REPAIR_MSG = (
     "[Harness] Previous tool call JSON broke (too much text in one arg / truncated string). "
-    "TWO-STEP office deliverable only: "
-    "1) workspace_write('scripts/content.md', …) body in chunks ≤2000 chars each; "
-    "2) short scripts/build_doc.py that reads content.md and writes downloads/*.docx|xlsx|pdf "
-    "(no giant string literals); 3) workspace_run(build). "
-    "Chat = 2–4 sentence summary + filename. Do NOT put the whole essay inside one tool arg."
+    "Office: skeleton scripts/content.md → append sections → short build_*.py → "
+    "workspace_run → downloads/*.docx|xlsx|pdf. "
+    "Code/ETL/CSV: NEVER dump multi-table CSV / full generator into one tool-arg. "
+    "SANDBOX: create SHORT skeleton file first (≤1.5k), then append=true / s.edit "
+    "chunks (one CSV or one function per call), then workspace_run. "
+    "Finals in downloads/ or output/. Chat = short summary + filenames."
 )
 
 OFFICE_AUTOSAVE_SUMMARY_RU = "Готово: документ сохранён."
@@ -68,6 +69,12 @@ COT_FINISH_PLAN_MSG = (
     "(generate_image_qwen, workspace_write, workspace_send, inspect_image). "
     "No English planning prose, no 'let me call'."
 )
+
+OPENCODE_PLAN_INCOMPLETE_HEADER = "[OpenCode Loop — Plan Incomplete]"
+OPENCODE_ARTIFACTS_MISSING_HEADER = "[OpenCode Loop — Artifacts Missing]"
+_OFFICE_MEDIA_EXTS = {".pdf", ".docx", ".xlsx"}
+_VALID_ARTIFACT_MIN_BYTES = 64
+_HARVEST_OK_MIN_BYTES = 400
 
 SANDBOX_GATE_MSG = (
     "[Sandbox Gate]: тесты красные (FAIL/AssertionError/Traceback в stdout). "
@@ -96,6 +103,12 @@ DELIVERABLE_GATE_FAIL_RU = (
     "Повтори запрос или уточни формат (например: docx + краткое резюме)."
 )
 
+DELIVERABLE_GATE_FAIL_CODE_RU = (
+    "Не смог доставить артефакты в чат: в downloads/ пусто или ответ сломался на tool-call. "
+    "Повтори: пиши CSV/HTML/SQL/PY через workspace_write/serena_repl в downloads/ "
+    "(один нормальный файл/модуль ≤~12k, не микро-куски; не в /workspace/data)."
+)
+
 _TOOL_INTENTION_RE = re.compile(
     r"(?is)(?:let me (?:call|make|write|invoke)|i(?:'ll| will) (?:call|make)|"
     r"actually[, ]+(?:i |let |wait)|i need to (?:call|check|be careful)|"
@@ -116,6 +129,16 @@ _SANDBOX_FAIL_MARKERS = (
 _SANDBOX_TOOL_NAMES = frozenset(
     {"workspace_run", "workspace_bash", "workspace_run_", "workspace_bash_"}
 )
+_EMPTY_RUN_TOOLS = frozenset(
+    {
+        "workspace_run",
+        "workspace_bash",
+        "workspace_run_",
+        "workspace_bash_",
+        "jupyter_exec",
+        "serena_repl",
+    }
+)
 
 _XML_RECOVER_PAST_BUDGET = frozenset(
     {
@@ -128,6 +151,11 @@ _XML_RECOVER_PAST_BUDGET = frozenset(
         "workspace_run",
         "workspace_bash",
         "workspace_read",
+        "workspace_send",
+        "serena_repl",
+        "delegate_subagent",
+        "jupyter_exec",
+        "duckdb_query",
     }
 )
 
@@ -366,12 +394,18 @@ class ToolBudgetMiddleware(AgentMiddleware):
         max_tool_steps: int,
         counter: dict[str, int],
         on_step: Callable[[dict[str, Any]], None] | None = None,
+        user_id: str | int | None = None,
+        data_dir: Path | None = None,
     ) -> None:
         self.max_tool_steps = max(0, int(max_tool_steps))
         self.counter = counter
         self.on_step = on_step
+        self.user_id = user_id
+        self.data_dir = data_dir
         self._call_sigs: list[str] = []
         self._llm_rounds = 0
+        self._empty_run_streak = 0
+        self._pending_empty_run_nudge = ""
 
     def _emit(self, payload: dict[str, Any]) -> None:
         if not self.on_step:
@@ -475,6 +509,15 @@ class ToolBudgetMiddleware(AgentMiddleware):
     def _hard_limit(self) -> int:
         return max(self.max_tool_steps, self.max_tool_steps * 2)
 
+    def grant_repair_budget(self, extra_steps: int = 6) -> None:
+        """Allow gate repair rounds to call tools after the main loop hit the soft/hard cap."""
+        bump = max(0, int(extra_steps))
+        if bump <= 0:
+            return
+        self.max_tool_steps = int(self.max_tool_steps) + bump
+        self.counter.pop("over_budget_emitted", None)
+        self.counter["doom_loop"] = 0
+
     def _maybe_emit_over_budget(self, n: int) -> None:
         soft = self._soft_limit()
         if n <= soft or self.counter.get("over_budget_emitted"):
@@ -515,6 +558,41 @@ class ToolBudgetMiddleware(AgentMiddleware):
                 "args": args,
             }
         )
+        # Refuse only pathological dumps (JSON overflow). Full modules ≤~16k are OK.
+        if isinstance(args, dict):
+            from infrastructure.code_autosave import TOOL_ARG_GUIDANCE, TOOL_ARG_HARD_CAP
+
+            blob = ""
+            if name in {"jupyter_exec", "serena_repl"}:
+                blob = str(args.get("code") or "")
+            elif name in {"workspace_write", "workspace_write_"}:
+                blob = str(args.get("content") or "")
+            if blob and len(blob) > TOOL_ARG_HARD_CAP:
+                refuse = (
+                    f"TOOL_ERROR {name}: argument too large ({len(blob)} chars). "
+                    f"Hard max ~{TOOL_ARG_HARD_CAP // 1000}k — {TOOL_ARG_GUIDANCE}. "
+                    "Never paste a multi-table CSV ETL into one arg; "
+                    "split huge dumps: file A → plan_update_ → file B → workspace_run."
+                )
+                from langchain_core.messages import ToolMessage as _TM
+
+                tc_id = ""
+                if isinstance(tool_call, dict):
+                    tc_id = str(tool_call.get("id") or "")
+                result = _TM(content=refuse, tool_call_id=tc_id or f"refuse_{n}", name=name)
+                self._emit(
+                    {
+                        "step": n,
+                        "max_steps": self.max_tool_steps,
+                        "phase": "tool_done",
+                        "tool": name,
+                        "result": refuse[:400],
+                    }
+                )
+                return result
+        before_keys: set[str] | None = None
+        if name in _EMPTY_RUN_TOOLS and self.user_id is not None:
+            before_keys = self._deliverable_snapshot_keys()
         result = handler(request)
         content = ""
         if isinstance(result, ToolMessage):
@@ -537,6 +615,31 @@ class ToolBudgetMiddleware(AgentMiddleware):
                     "detail": f"fix_loop={fails}/3",
                 }
             )
+        if before_keys is not None:
+            after_keys = self._deliverable_snapshot_keys() or set()
+            if after_keys - before_keys:
+                self._empty_run_streak = 0
+                self._pending_empty_run_nudge = ""
+            else:
+                self._empty_run_streak += 1
+                if self._empty_run_streak >= 4:
+                    self._pending_empty_run_nudge = (
+                        f"[empty-run {self._empty_run_streak}] "
+                        "4+ runs without NEW files in output/|downloads/ "
+                        "(scripts/*.py alone does NOT count). "
+                        "OUT=Path('output'); OUT.mkdir(exist_ok=True); "
+                        "write CSV via to_csv(OUT/'…') and PNG via savefig(OUT/'…'); "
+                        "workspace_list('output'); fix paths — do not repeat the same run."
+                    )
+                    self._emit(
+                        {
+                            "step": n,
+                            "max_steps": self.max_tool_steps,
+                            "phase": "empty_run_storm",
+                            "tool": name,
+                            "detail": f"streak={self._empty_run_streak}",
+                        }
+                    )
         if name == "clarify_ask_":
             try:
                 from infrastructure.tools_clarify import parse_clarify_tool_result
@@ -558,6 +661,33 @@ class ToolBudgetMiddleware(AgentMiddleware):
             }
         )
         return result
+
+    def _deliverable_snapshot_keys(self) -> set[str]:
+        keys: set[str] = set()
+        if self.user_id is None:
+            return keys
+        try:
+            from infrastructure.tools_workspace import ensure_workspace
+
+            root = ensure_workspace(self.user_id, data_dir=self.data_dir)
+        except Exception:
+            return keys
+        for sub in ("output", "downloads"):
+            base = root / sub
+            if not base.is_dir():
+                continue
+            for p in base.rglob("*"):
+                if not p.is_file():
+                    continue
+                try:
+                    st = p.stat()
+                    if st.st_size <= 0:
+                        continue
+                    rel = str(p.relative_to(root)).replace("\\", "/")
+                    keys.add(f"{rel}:{st.st_mtime_ns}:{st.st_size}")
+                except OSError:
+                    continue
+        return keys
 
     def wrap_model_call(
         self,
@@ -619,6 +749,14 @@ class ToolBudgetMiddleware(AgentMiddleware):
                     "detail": f"{fail_n}/3",
                 }
             )
+
+        empty_nudge = str(self._pending_empty_run_nudge or "").strip()
+        if n < hard_limit and not doom and empty_nudge:
+            last_h = msgs[-1] if msgs and isinstance(msgs[-1], HumanMessage) else None
+            last_txt = str(getattr(last_h, "content", "") or "") if last_h else ""
+            if "[empty-run" not in last_txt:
+                msgs = msgs + [HumanMessage(content=empty_nudge)]
+            self._pending_empty_run_nudge = ""
 
         if n < hard_limit and not doom:
             resp = handler(request.override(messages=msgs))
@@ -809,7 +947,58 @@ def looks_like_tool_json_overflow(text: str) -> bool:
         "last read" in raw.lower() or len(raw) > 2000
     ):
         return True
+    try:
+        from infrastructure.code_autosave import looks_like_code_data_blob
+
+        if looks_like_code_data_blob(raw) and len(raw) > 1200:
+            return True
+    except Exception:
+        pass
     return False
+
+
+def _code_rescue_from_blobs(
+    user_id: str | int,
+    *blobs: str,
+    data_dir: Path | None = None,
+) -> dict[str, Any] | None:
+    try:
+        from infrastructure.code_autosave import salvage_code_blob_to_script
+
+        return salvage_code_blob_to_script(user_id, *blobs, data_dir=data_dir)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("[harness] code rescue failed: %s", exc)
+        return None
+
+
+def _overflow_nudge_for_task(
+    *,
+    want_office: bool,
+    office_rescue: dict[str, Any] | None = None,
+    code_rescue: dict[str, Any] | None = None,
+) -> str:
+    if code_rescue and code_rescue.get("ok"):
+        try:
+            from infrastructure.code_autosave import code_overflow_nudge
+
+            return code_overflow_nudge(code_rescue)
+        except Exception:
+            pass
+    if office_rescue and office_rescue.get("ok"):
+        try:
+            from infrastructure.office_autosave import repair_nudge_after_autosave
+
+            return repair_nudge_after_autosave(office_rescue)
+        except Exception:
+            pass
+    if want_office:
+        return TOOL_JSON_OVERFLOW_REPAIR_MSG
+    try:
+        from infrastructure.code_autosave import code_overflow_nudge
+
+        return code_overflow_nudge(None)
+    except Exception:
+        return TOOL_JSON_OVERFLOW_REPAIR_MSG
 
 
 def _office_rescue_from_blobs(
@@ -841,6 +1030,7 @@ def _merge_office_rescue(
     media_attachments: list[str],
     answer: str,
     rescue: dict[str, Any] | None,
+    want_office: bool = False,
 ) -> tuple[list[str], str, bool]:
     """Returns (media, answer, rescued)."""
     if not rescue or not rescue.get("ok"):
@@ -855,6 +1045,11 @@ def _merge_office_rescue(
         media.append(built)
     draft = str(rescue.get("draft_text") or "").strip()
     mode = str(rescue.get("mode") or "")
+    office_media = [
+        p
+        for p in media
+        if Path(str(p)).suffix.lower() in _OFFICE_MEDIA_EXTS
+    ]
     bad_answer = (
         not (answer or "").strip()
         or looks_like_tool_json_overflow(answer or "")
@@ -862,8 +1057,16 @@ def _merge_office_rescue(
         or looks_like_tool_intention_monologue(answer or "")
     )
     if bad_answer:
-        if mode != "office" and draft and len(draft) >= 40:
-            answer = draft
+        # Never ship content.md essay as success when the user asked for office files.
+        if want_office or mode == "office":
+            if office_media:
+                try:
+                    from infrastructure.office_autosave import draft_summary_ru
+
+                    answer = draft_summary_ru(rescue)
+                except Exception:
+                    name = Path(str(office_media[-1])).name
+                    answer = f"{OFFICE_AUTOSAVE_SUMMARY_RU} Файл: `{name}`."
         elif media:
             try:
                 from infrastructure.office_autosave import draft_summary_ru
@@ -874,7 +1077,50 @@ def _merge_office_rescue(
                 answer = f"{OFFICE_AUTOSAVE_SUMMARY_RU} Файл: `{name}`."
         elif draft and len(draft) >= 40:
             answer = draft
-    return media, answer, bool(media or draft)
+    rescued = bool(office_media) if (want_office or mode == "office") else bool(media or draft)
+    return media, answer, rescued
+
+
+def _answer_looks_usable(answer: str) -> bool:
+    text = (answer or "").strip()
+    if len(text) < 8 or text in {
+        DELIVERABLE_GATE_FAIL_RU,
+        DELIVERABLE_GATE_FAIL_CODE_RU,
+    }:
+        return False
+    if looks_like_xml_tool_dump(text) or looks_like_tool_json_overflow(text):
+        return False
+    if looks_like_tool_intention_monologue(text):
+        return False
+    return True
+
+
+def _salvage_answer_prefix(answer: str) -> str:
+    """Keep a short human prefix when the model appended a tool/code dump."""
+    text = (answer or "").strip()
+    if not text:
+        return ""
+    cut_at = len(text)
+    for sep in (
+        "\n{",
+        "\nimport ",
+        "\nfrom ",
+        "\n```",
+        "\nworkspace_write",
+        "\n<tool_call>",
+        "\ndef ",
+        '\n{"',
+        "\nos.makedirs",
+    ):
+        i = text.find(sep)
+        if 40 <= i < cut_at:
+            cut_at = i
+    if cut_at >= len(text):
+        return text if _answer_looks_usable(text) else ""
+    prefix = text[:cut_at].strip()
+    if _answer_looks_usable(prefix):
+        return prefix
+    return ""
 
 
 def _deliverable_fail_fallback(
@@ -885,11 +1131,16 @@ def _deliverable_fail_fallback(
     media_attachments: list[str],
     data_dir: Path | None,
     want_office: bool,
+    want_files: bool = False,
 ) -> tuple[str, list[str]]:
-    """Prefer workspace draft + keep media over wiping the turn on gate failure."""
+    """Prefer short salvage + real media; never treat content.md as success for file tasks."""
     media = list(media_attachments or [])
+    office_media = [
+        p for p in media if Path(str(p)).suffix.lower() in _OFFICE_MEDIA_EXTS
+    ]
     draft = ""
-    if not want_office:
+    # Chat-only drafts OK; for office/artifact intent drafts are not a deliverable.
+    if not want_office and not want_files:
         try:
             from infrastructure.workspace_session_files import DRAFT_REL, read_draft_text
 
@@ -904,7 +1155,15 @@ def _deliverable_fail_fallback(
                 dl = root / "downloads"
                 if dl.is_dir():
                     for p in sorted(dl.glob("*"), key=lambda x: x.stat().st_mtime, reverse=True):
-                        if p.suffix.lower() in {".md", ".txt", ".json"} and p.is_file():
+                        if p.suffix.lower() in {
+                            ".md",
+                            ".txt",
+                            ".json",
+                            ".sql",
+                            ".csv",
+                            ".html",
+                            ".py",
+                        } and p.is_file():
                             try:
                                 text = p.read_text(encoding="utf-8").strip()
                             except OSError:
@@ -914,26 +1173,37 @@ def _deliverable_fail_fallback(
                                 break
             except Exception:
                 pass
+    salvaged = _salvage_answer_prefix(answer)
+    if salvaged:
+        return salvaged, media
+    if _answer_looks_usable(answer):
+        return (answer or "").strip(), media
     if draft and len(draft) >= 40:
         return draft, media
     if media and not want_office:
-        # Keep creatives; short notice instead of hard fail wipe.
-        if (answer or "").strip() and answer != DELIVERABLE_GATE_FAIL_RU:
-            return answer, media
         return (
             "Собрал материалы (см. вложения). Краткий текст ответа не собрался — "
             "повтори запрос или уточни формат.",
             media,
         )
-    if media and want_office:
+    if office_media and want_office:
         try:
             from infrastructure.office_autosave import draft_summary_ru
 
-            return draft_summary_ru({"ok": True, "built_path": media[-1], "path": media[-1]}), media
+            return (
+                draft_summary_ru(
+                    {"ok": True, "built_path": office_media[-1], "path": office_media[-1]}
+                ),
+                media,
+            )
         except Exception:
-            name = Path(str(media[-1])).name
+            name = Path(str(office_media[-1])).name
             return f"{OFFICE_AUTOSAVE_SUMMARY_RU} Файл: `{name}`.", media
-    return DELIVERABLE_GATE_FAIL_RU, media
+    if want_office:
+        return DELIVERABLE_GATE_FAIL_RU, media
+    if want_files:
+        return DELIVERABLE_GATE_FAIL_CODE_RU, media
+    return DELIVERABLE_GATE_FAIL_CODE_RU, media
 
 
 def looks_like_tool_intention_monologue(text: str) -> bool:
@@ -1019,6 +1289,251 @@ def _open_plan_step_titles(plan: dict[str, Any] | None) -> list[str]:
         if title:
             out.append(title[:120])
     return out
+
+
+def _done_plan_step_titles(plan: dict[str, Any] | None) -> list[str]:
+    if not plan:
+        return []
+    out: list[str] = []
+    for step in plan.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        st = str(step.get("status") or "").strip().lower()
+        if st != "done":
+            continue
+        title = str(step.get("title") or "").strip()
+        if title:
+            out.append(title[:120])
+    return out
+
+
+def opencode_plan_incomplete_message(
+    plan: dict[str, Any] | None,
+    open_titles: list[str],
+    *,
+    workspace_summary: str = "",
+) -> str:
+    done = _done_plan_step_titles(plan)
+    lines = [
+        OPENCODE_PLAN_INCOMPLETE_HEADER,
+        "Completed steps:",
+        ("- " + "\n- ".join(done[:8])) if done else "(none)",
+        "Next pending step(s):",
+        "- " + "\n- ".join((open_titles or [])[:8] or ["(unknown)"]),
+    ]
+    ws = (workspace_summary or "").strip()
+    empty_ws = (not ws) or "(workspace empty" in ws.lower()
+    if ws:
+        lines.append("Current workspace files:")
+        lines.append(ws[:800] + ("\n...(truncated)" if len(ws) > 800 else ""))
+    if empty_ws:
+        lines.append(
+            "CRITICAL: workspace is EMPTY — you have NOT done sandbox work yet. "
+            "Do NOT write a user-facing summary. Do NOT paste a multi-table CSV ETL "
+            "into jupyter_exec (JSON will break). "
+            "NOW: one native tool_call — SHORT skeleton only (≤1.5k), e.g. "
+            "workspace_write('downloads/customers.csv', 'customer_id,name,...\\n') "
+            "or create scripts/etl_seed.py with imports+empty shell. "
+            "NEXT calls: append chunks / one CSV per call. NEVER one giant ETL dump. "
+            "Then plan_update_ with the path as evidence."
+        )
+    else:
+        lines.append(
+            "Do NOT write a final answer yet. Skeleton→append (≤1.5k per tool-arg) "
+            "or workspace_run. Verify files on disk, plan_update_ with path evidence. "
+            "Never re-dump multi-CSV into one tool-arg."
+        )
+    return "\n".join(lines)
+
+
+def _merge_workspace_harvest(
+    media_attachments: list[str] | None,
+    *,
+    user_id: str | int,
+    data_dir: Path | None,
+    since_mtime_ns: int,
+) -> list[str]:
+    media = list(media_attachments or [])
+    try:
+        from infrastructure.tools_workspace import ensure_workspace
+
+        root = ensure_workspace(user_id, data_dir=data_dir)
+        harvest_fn: Callable[..., list[str]] | None = None
+        try:
+            from infrastructure.tools_workspace import (  # type: ignore[attr-defined]
+                harvest_workspace_deliverables as harvest_fn,
+            )
+        except ImportError:
+            harvest_fn = None
+        if harvest_fn is None:
+            from infrastructure.tools_workspace import list_fresh_downloads as harvest_fn
+
+        fresh = harvest_fn(root, since_mtime_ns=since_mtime_ns)
+        if fresh:
+            media = list(dict.fromkeys([*media, *[str(p) for p in fresh if str(p).strip()]]))
+    except Exception:
+        log.debug("workspace harvest merge skipped", exc_info=True)
+    return media
+
+
+def _path_is_fresh_file(path: str | Path, *, since_mtime_ns: int, min_bytes: int) -> bool:
+    try:
+        p = Path(path)
+        if not p.is_file():
+            return False
+        st = p.stat()
+        if int(st.st_size) < int(min_bytes):
+            return False
+        floor = max(0, int(since_mtime_ns or 0))
+        if floor and int(st.st_mtime_ns) < floor:
+            return False
+        return True
+    except OSError:
+        return False
+
+
+_PROMOTE_EXTS = frozenset({".csv", ".html", ".sql", ".json"})
+_PROMOTE_SKIP_NAMES = frozenset({"content.md"})
+
+
+def _promote_scripts_intermediates(
+    *,
+    user_id: str | int,
+    data_dir: Path | None,
+    since_mtime_ns: int,
+) -> tuple[list[str], str]:
+    """Copy fresh scripts/* deliverable-like files into downloads/ as last resort."""
+    try:
+        from infrastructure.tools_workspace import ensure_workspace
+
+        root = ensure_workspace(user_id, data_dir=data_dir)
+    except Exception:
+        return [], ""
+    scripts = root / "scripts"
+    downloads = root / "downloads"
+    if not scripts.is_dir():
+        return [], ""
+    downloads.mkdir(parents=True, exist_ok=True)
+    copied: list[str] = []
+    for p in scripts.iterdir():
+        if not p.is_file():
+            continue
+        name = p.name
+        low = name.lower()
+        if low in _PROMOTE_SKIP_NAMES:
+            continue
+        if low.startswith("test_") or low.endswith("_test.py") or low.endswith("_test.js"):
+            continue
+        if p.suffix.lower() not in _PROMOTE_EXTS:
+            continue
+        if not _path_is_fresh_file(
+            p, since_mtime_ns=since_mtime_ns, min_bytes=_HARVEST_OK_MIN_BYTES
+        ):
+            continue
+        dest = downloads / name
+        try:
+            if dest.exists() and dest.stat().st_size > 0:
+                copied.append(str(dest.resolve()))
+                continue
+            dest.write_bytes(p.read_bytes())
+            copied.append(str(dest.resolve()))
+        except OSError:
+            continue
+    if not copied:
+        return [], ""
+    note = (
+        "Продукт в output/ не собран — прикладываю промежуточные файлы из scripts/ "
+        f"({len(copied)} шт.)."
+    )
+    return copied, note
+
+
+def filter_valid_turn_artifacts(
+    media_paths: list[str] | None,
+    *,
+    want_office: bool,
+    want_files: bool,
+    since_mtime_ns: int = 0,
+    min_bytes: int | None = None,
+) -> list[str]:
+    """Keep only real turn deliverables (mtime + size); drop content.md stubs for file tasks."""
+    floor_bytes = (
+        int(min_bytes)
+        if min_bytes is not None
+        else (_HARVEST_OK_MIN_BYTES if (want_office or want_files) else _VALID_ARTIFACT_MIN_BYTES)
+    )
+    out: list[str] = []
+    for raw in media_paths or []:
+        sp = str(raw or "").strip()
+        if not sp or sp.startswith("pg://"):
+            # pg:// images are valid non-file media when not requiring downloads/
+            if sp.startswith("pg://") and not want_office and not want_files:
+                out.append(sp)
+            continue
+        p = Path(sp)
+        if p.name.lower() == "content.md" and (want_office or want_files):
+            continue
+        if want_office:
+            if p.suffix.lower() not in _OFFICE_MEDIA_EXTS:
+                continue
+            if not _path_is_fresh_file(p, since_mtime_ns=since_mtime_ns, min_bytes=_VALID_ARTIFACT_MIN_BYTES):
+                continue
+        elif want_files:
+            if not _path_is_fresh_file(p, since_mtime_ns=since_mtime_ns, min_bytes=floor_bytes):
+                continue
+        else:
+            if not sp.startswith("pg://") and not _path_is_fresh_file(
+                p, since_mtime_ns=since_mtime_ns, min_bytes=_VALID_ARTIFACT_MIN_BYTES
+            ):
+                continue
+        out.append(sp)
+    return out
+
+
+def turn_missing_required_artifacts(
+    *,
+    user_id: str | int,
+    data_dir: Path | None,
+    media_attachments: list[str] | None,
+    want_office: bool,
+    want_files: bool,
+    since_mtime_ns: int,
+) -> bool:
+    if not want_office and not want_files:
+        return False
+    media = _merge_workspace_harvest(
+        list(media_attachments or []),
+        user_id=user_id,
+        data_dir=data_dir,
+        since_mtime_ns=since_mtime_ns,
+    )
+    valid = filter_valid_turn_artifacts(
+        media,
+        want_office=want_office,
+        want_files=want_files,
+        since_mtime_ns=since_mtime_ns,
+    )
+    return not bool(valid)
+
+
+def opencode_missing_artifacts_message(
+    *,
+    want_office: bool,
+    workspace_summary: str = "",
+) -> str:
+    kind = "office (.docx/.xlsx/.pdf)" if want_office else "downloads/ artifacts (CSV/SQL/HTML/PY/…)"
+    lines = [
+        OPENCODE_ARTIFACTS_MISSING_HEADER,
+        f"Plan may look 'done' but this turn has no valid {kind} on disk.",
+        "Do NOT write a user-facing essay. Do NOT dump a giant ETL into one tool-arg.",
+        "Create SHORT skeleton file(s) ≤1.5k → append chunks → workspace_run → "
+        "plan_update_(id, 'done', evidence='downloads/….ext').",
+    ]
+    ws = (workspace_summary or "").strip()
+    if ws:
+        lines.append("Current workspace files:")
+        lines.append(ws[:800] + ("\n...(truncated)" if len(ws) > 800 else ""))
+    return "\n".join(lines)
 
 
 def _safe_user_answer(answer: str, messages: list[Any]) -> str:
@@ -1144,7 +1659,32 @@ _MEDIA_ATTACH_RE = re.compile(
     r'"media_attachments"\s*:\s*\[(.*?)\]',
     re.DOTALL,
 )
-_MEDIA_PATH_QUOTED_RE = re.compile(r'"(pg://media/[^"]+|[^"]+\.(?:png|jpg|jpeg|webp|gif|pdf|txt|md|csv|docx|xlsx|zip))"')
+_MEDIA_PATH_QUOTED_RE = re.compile(
+    r'"(pg://media/[^"]+|[^"]+\.(?:png|jpg|jpeg|webp|gif|pdf|txt|md|csv|docx|xlsx|zip|'
+    r'py|sql|json|yaml|yml|html|toml|xml))"'
+)
+_MEDIA_SUFFIXES = {
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".gif",
+    ".pdf",
+    ".docx",
+    ".xlsx",
+    ".txt",
+    ".md",
+    ".csv",
+    ".py",
+    ".sql",
+    ".json",
+    ".yaml",
+    ".yml",
+    ".html",
+    ".zip",
+    ".toml",
+    ".xml",
+}
 
 
 def collect_media_attachments(messages: list[Any]) -> list[str]:
@@ -1178,19 +1718,11 @@ def collect_media_attachments(messages: list[Any]) -> list[str]:
                 _add(str(data.get(key) or ""))
             # path only if it looks like media / downloads deliverable
             p = str(data.get("path") or "").strip()
-            if p.startswith("pg://") or p.startswith("downloads/") or Path(p).suffix.lower() in {
-                ".png",
-                ".jpg",
-                ".jpeg",
-                ".webp",
-                ".gif",
-                ".pdf",
-                ".docx",
-                ".xlsx",
-                ".txt",
-                ".md",
-                ".csv",
-            }:
+            if (
+                p.startswith("pg://")
+                or p.startswith("downloads/")
+                or Path(p).suffix.lower() in _MEDIA_SUFFIXES
+            ):
                 if p.startswith("downloads/") or p.startswith("pg://") or Path(p).is_file():
                     _add(p)
         else:
@@ -1206,8 +1738,20 @@ def collect_media_attachments(messages: list[Any]) -> list[str]:
     return paths
 
 
-def collect_media_attachments_current_turn(messages: list[Any]) -> list[str]:
-    """Only ToolMessage media after the latest HumanMessage — not stale plots from session history."""
+def collect_media_attachments_current_turn(
+    messages: list[Any],
+    *,
+    after_index: int | None = None,
+) -> list[str]:
+    """ToolMessage media for this turn.
+
+    Prefer ``after_index`` = len(prior) so gate/repair HumanMessages do not drop
+    files produced earlier in the same turn. Falls back to the last HumanMessage
+    only when after_index is unset.
+    """
+    if after_index is not None:
+        start = max(0, int(after_index))
+        return collect_media_attachments(messages[start:])
     start = 0
     for i, msg in enumerate(messages):
         if isinstance(msg, HumanMessage):
@@ -1374,6 +1918,8 @@ def run_bot_agent_loop(
     max_continuations: int = 2,
     chat_max: bool = False,
     turn_id: str = "",
+    intent_task: str | None = None,
+    force_files: bool = False,
 ) -> dict[str, Any]:
     try:
         from infrastructure.tools_external import set_media_user_id
@@ -1415,6 +1961,8 @@ def run_bot_agent_loop(
         max_tool_steps=max_steps,
         counter=tool_step,
         on_step=on_step,
+        user_id=user_id,
+        data_dir=data_dir,
     )
 
     middleware: list[Any] = []
@@ -1445,16 +1993,37 @@ def run_bot_agent_loop(
         except Exception:  # noqa: BLE001
             pass
         prior = load_session_messages(user_id, context_id, data_dir=data_dir)
+    prior_len = len(prior)
     invoke_messages: list[Any] = list(prior) + [HumanMessage(content=task)]
-
+    turn_start_mtime_ns = 0
     try:
-        from infrastructure.deliverable_preview import office_intent as _office_intent
+        import time as _time
 
-        want_office = bool(_office_intent(task))
+        turn_start_mtime_ns = int(_time.time_ns())
+    except Exception:
+        turn_start_mtime_ns = 0
+
+    # Intent from original user task only — harness tails ([CODING TASK] etc.) must not
+    # flip office_intent via words like docx/реферат in the ban text.
+    intent_src = (intent_task if intent_task is not None else task) or ""
+    try:
+        from infrastructure.deliverable_preview import (
+            file_artifact_intent as _file_artifact_intent,
+            office_intent as _office_intent,
+            strip_harness_task_noise as _strip_intent,
+        )
+
+        intent_clean = _strip_intent(intent_src) or intent_src
+        want_office = bool(_office_intent(intent_clean))
+        want_files = (
+            bool(_file_artifact_intent(intent_clean)) or bool(force_files)
+        ) and not want_office
     except Exception:
         want_office = False
+        want_files = bool(force_files)
 
     office_rescue: dict[str, Any] | None = None
+    code_rescue: dict[str, Any] | None = None
     try:
         result = agent.invoke(
             {"messages": invoke_messages},
@@ -1462,23 +2031,24 @@ def run_bot_agent_loop(
         )
     except Exception as exc:  # noqa: BLE001
         if _parse_tool_json_error(exc) or looks_like_tool_json_overflow(str(exc)):
-            log.warning("[harness] invoke tool-JSON parse fail; office rescue: %s", exc)
-            office_rescue = _office_rescue_from_blobs(
-                user_id,
-                str(exc),
-                data_dir=data_dir,
-                chat_max=bool(chat_max),
-                build=want_office,
-                context_id=context_id,
+            log.warning("[harness] invoke tool-JSON parse fail; rescue: %s", exc)
+            if want_office:
+                office_rescue = _office_rescue_from_blobs(
+                    user_id,
+                    str(exc),
+                    data_dir=data_dir,
+                    chat_max=bool(chat_max),
+                    build=want_office,
+                    context_id=context_id,
+                )
+            code_rescue = _code_rescue_from_blobs(
+                user_id, str(exc), data_dir=data_dir
             )
-            nudge = TOOL_JSON_OVERFLOW_REPAIR_MSG
-            if office_rescue and office_rescue.get("ok"):
-                try:
-                    from infrastructure.office_autosave import repair_nudge_after_autosave
-
-                    nudge = repair_nudge_after_autosave(office_rescue)
-                except Exception:
-                    pass
+            nudge = _overflow_nudge_for_task(
+                want_office=want_office,
+                office_rescue=office_rescue,
+                code_rescue=code_rescue,
+            )
             try:
                 result = agent.invoke(
                     {
@@ -1515,6 +2085,23 @@ def run_bot_agent_loop(
                         "doom_loop": False,
                         "media_attachments": media,
                         "office_rescue": office_rescue,
+                    }
+                if code_rescue and code_rescue.get("ok"):
+                    return {
+                        "ok": True,
+                        "answer": (
+                            f"Сохранил черновик скрипта в `{code_rescue.get('path')}`. "
+                            "Повтори/продолжи — не пихай CSV в jupyter_exec."
+                        ),
+                        "steps": 0,
+                        "trace": [],
+                        "context_id": context_id,
+                        "ui_mode": ui_mode,
+                        "model": chosen,
+                        "max_tokens": dyn_max,
+                        "doom_loop": False,
+                        "media_attachments": [],
+                        "code_rescue": code_rescue,
                     }
                 return {
                     "ok": False,
@@ -1555,8 +2142,38 @@ def run_bot_agent_loop(
             )
             if saved and saved.get("ok"):
                 messages[i] = fixed
-                if office_rescue is None:
-                    if want_office:
+                saved_mode = str(saved.get("mode") or "").strip().lower()
+                # NEVER route code/ETL salvage into office_rescue / content.md path.
+                if saved_mode == "code" or (not want_office and want_files):
+                    if code_rescue is None:
+                        code_rescue = {
+                            "ok": True,
+                            "path": saved.get("path") or "scripts/etl_seed.py",
+                            "chars": saved.get("chars"),
+                        }
+                    if on_step:
+                        try:
+                            on_step(
+                                {
+                                    "phase": "code_autosave",
+                                    "detail": (
+                                        f"chars={saved.get('chars')} "
+                                        f"path={saved.get('path')}"
+                                    ),
+                                }
+                            )
+                        except Exception:
+                            pass
+                    try:
+                        from infrastructure.code_autosave import code_overflow_nudge
+
+                        messages = list(messages) + [
+                            HumanMessage(content=code_overflow_nudge(code_rescue))
+                        ]
+                    except Exception:
+                        pass
+                elif want_office:
+                    if office_rescue is None:
                         try:
                             from infrastructure.office_autosave import (
                                 CONTENT_REL,
@@ -1580,29 +2197,41 @@ def run_bot_agent_loop(
                         except Exception as exc:  # noqa: BLE001
                             log.warning("[harness] rebuild after rewrite failed: %s", exc)
                             office_rescue = saved
-                    else:
-                        office_rescue = saved
-                if on_step:
-                    try:
-                        on_step(
-                            {
-                                "phase": "office_autosave",
-                                "detail": (
-                                    f"chars={saved.get('chars')} "
-                                    f"mode={saved.get('mode') or ('office' if want_office else 'draft')}"
-                                ),
-                            }
-                        )
-                    except Exception:
-                        pass
-                if office_rescue and (
-                    office_rescue.get("media_attachments")
-                    or office_rescue.get("draft_text")
-                    or office_rescue.get("ok")
-                ):
-                    messages = list(messages) + [
-                        HumanMessage(content=repair_nudge_after_autosave(office_rescue))
-                    ]
+                    if on_step:
+                        try:
+                            on_step(
+                                {
+                                    "phase": "office_autosave",
+                                    "detail": (
+                                        f"chars={saved.get('chars')} "
+                                        f"mode={saved.get('mode') or 'office'}"
+                                    ),
+                                }
+                            )
+                        except Exception:
+                            pass
+                    if office_rescue and (
+                        office_rescue.get("media_attachments")
+                        or office_rescue.get("draft_text")
+                        or office_rescue.get("ok")
+                    ):
+                        messages = list(messages) + [
+                            HumanMessage(
+                                content=repair_nudge_after_autosave(office_rescue)
+                            )
+                        ]
+                else:
+                    # Chat draft only — still not office binaries.
+                    if on_step:
+                        try:
+                            on_step(
+                                {
+                                    "phase": "draft_autosave",
+                                    "detail": f"chars={saved.get('chars')}",
+                                }
+                            )
+                        except Exception:
+                            pass
             break
     except Exception:  # noqa: BLE001
         log.debug("oversized tool rewrite skipped", exc_info=True)
@@ -1629,45 +2258,55 @@ def run_bot_agent_loop(
     if need_json_repair or looks_like_tool_json_overflow(answer or "") or overflow_blob:
         if on_step:
             try:
-                on_step({"phase": "tool_json_repair", "detail": "two_step_office"})
+                on_step(
+                    {
+                        "phase": "tool_json_repair",
+                        "detail": "office" if want_office else "sandbox_code",
+                    }
+                )
             except Exception:
                 pass
-        if office_rescue is None:
+        overflow_bits = (
+            overflow_blob,
+            answer or "",
+            extract_message_text(
+                next(
+                    (m for m in reversed(messages) if isinstance(m, AIMessage)),
+                    AIMessage(content=""),
+                )
+            ),
+        )
+        # Code/ETL tasks: ONLY code salvage. Office path is for explicit docx/xlsx/pdf.
+        if not want_office:
+            if code_rescue is None:
+                code_rescue = _code_rescue_from_blobs(
+                    user_id, *overflow_bits, data_dir=data_dir
+                )
+        elif office_rescue is None:
             office_rescue = _office_rescue_from_blobs(
                 user_id,
-                overflow_blob,
-                answer or "",
-                extract_message_text(
-                    next(
-                        (m for m in reversed(messages) if isinstance(m, AIMessage)),
-                        AIMessage(content=""),
-                    )
-                ),
+                *overflow_bits,
                 data_dir=data_dir,
                 chat_max=bool(chat_max),
-                build=want_office,
+                build=True,
                 context_id=context_id,
             )
         messages = _drop_trailing_monologue_ai(messages)
-        nudge = TOOL_JSON_OVERFLOW_REPAIR_MSG
-        if office_rescue and office_rescue.get("ok"):
-            try:
-                from infrastructure.office_autosave import repair_nudge_after_autosave
-
-                nudge = repair_nudge_after_autosave(office_rescue)
-            except Exception:
-                pass
-        # If file already built (or draft ready for chat), skip heavy tool loop — summary only.
-        ready_summary = bool(
-            office_rescue
-            and (
-                office_rescue.get("media_attachments")
-                or (
-                    not want_office
-                    and str(office_rescue.get("draft_text") or "").strip()
-                )
-            )
+        nudge = _overflow_nudge_for_task(
+            want_office=want_office,
+            office_rescue=office_rescue if want_office else None,
+            code_rescue=code_rescue,
         )
+        # Summary-only when office binary already built (never for code tasks).
+        _rescue_media = [
+            str(p)
+            for p in (office_rescue or {}).get("media_attachments") or []
+            if str(p).strip()
+        ]
+        _office_built = any(
+            Path(p).suffix.lower() in _OFFICE_MEDIA_EXTS for p in _rescue_media
+        )
+        ready_summary = bool(want_office and office_rescue and _office_built)
         if ready_summary:
             try:
                 cont_llm = resolved_llm
@@ -1720,26 +2359,56 @@ def run_bot_agent_loop(
                 )
             except Exception as exc:  # noqa: BLE001
                 log.warning("[harness] tool-JSON overflow repair failed: %s", exc)
-                if office_rescue is None:
+                if want_office and office_rescue is None:
                     office_rescue = _office_rescue_from_blobs(
                         user_id,
                         str(exc),
                         answer or "",
                         data_dir=data_dir,
                         chat_max=bool(chat_max),
-                        build=want_office,
+                        build=True,
                         context_id=context_id,
                     )
-    media_attachments = collect_media_attachments_current_turn(messages)
-    media_attachments, answer, _rescued = _merge_office_rescue(
-        media_attachments=media_attachments,
-        answer=answer or "",
-        rescue=office_rescue,
-    )
-    if _rescued and on_step:
+                elif not want_office and code_rescue is None:
+                    code_rescue = _code_rescue_from_blobs(
+                        user_id, str(exc), answer or "", data_dir=data_dir
+                    )
+                # Stop retrying the same giant write this turn — salvage is enough.
+                if (
+                    not want_office
+                    and code_rescue
+                    and code_rescue.get("ok")
+                    and (
+                        not (answer or "").strip()
+                        or looks_like_tool_json_overflow(answer or "")
+                    )
+                ):
+                    path = str(code_rescue.get("path") or "scripts/etl_seed.py")
+                    answer = (
+                        f"Сохранил черновик скрипта в `{path}`. "
+                        "Продолжи через append/workspace_edit; CSV/PNG пиши в `output/`."
+                    )
+    media_attachments = collect_media_attachments_current_turn(messages, after_index=prior_len)
+    if want_office:
+        media_attachments, answer, _rescued = _merge_office_rescue(
+            media_attachments=media_attachments,
+            answer=answer or "",
+            rescue=office_rescue,
+            want_office=True,
+        )
+        if _rescued and on_step:
+            try:
+                on_step({"phase": "office_rescue", "detail": "docx_built"})
+            except Exception:
+                pass
+    elif code_rescue and code_rescue.get("ok") and on_step:
         try:
-            detail = "docx_built" if want_office else "draft_ready"
-            on_step({"phase": "office_rescue", "detail": detail})
+            on_step(
+                {
+                    "phase": "code_autosave",
+                    "detail": f"path={code_rescue.get('path')}",
+                }
+            )
         except Exception:
             pass
     clarify_payload = None
@@ -1755,6 +2424,7 @@ def run_bot_agent_loop(
     sandbox_gate: dict[str, Any] | None = None
 
     if trace_has_sandbox_failures(trace):
+        budget_mw.grant_repair_budget(6)
         sandbox_gate = {"ok": False, "summary": sandbox_fail_summary(trace)}
         if on_step:
             try:
@@ -1780,7 +2450,7 @@ def run_bot_agent_loop(
                 messages=messages,
                 max_continuations=1,
             )
-            media_attachments = collect_media_attachments_current_turn(messages)
+            media_attachments = collect_media_attachments_current_turn(messages, after_index=prior_len)
             sandbox_gate = {
                 "ok": not trace_has_sandbox_failures(trace),
                 "summary": sandbox_fail_summary(trace),
@@ -1793,26 +2463,82 @@ def run_bot_agent_loop(
         from infrastructure import agent_planner
 
         plan = agent_planner.get_plan(user_id, turn_id=tid)
+        # JEV only audits steps the agent already marked done — never invents done
+        # from TRACE/essay, and never auto-closes pending steps.
         if plan and plan.get("steps"):
-            plan_gate = agent_planner.verify_plan_completion_with_jev(
-                user_id,
-                turn_id=tid,
-                draft_answer=answer or _extract_answer(messages),
-                trace=trace,
-                return_model=chosen,
-            )
-            if isinstance(plan_gate, dict) and plan_gate.get("ok") is False:
-                failed = list(plan_gate.get("failed_steps") or [])
-                feedback = agent_planner.feedback_for_failed_steps(plan, failed)
-                if trace_has_sandbox_failures(trace):
-                    feedback = (
-                        f"{feedback}\n[Sandbox Gate]: {sandbox_fail_summary(trace)}"
+            claimed = []
+            for i, s in enumerate(plan.get("steps") or []):
+                if not isinstance(s, dict):
+                    continue
+                if str(s.get("status") or "").strip().lower() != "done":
+                    continue
+                claimed.append(int(s.get("id")) if s.get("id") is not None else i)
+            if claimed:
+                plan_gate = agent_planner.verify_plan_completion_with_jev(
+                    user_id,
+                    turn_id=tid,
+                    draft_answer=answer or _extract_answer(messages),
+                    trace=trace,
+                    return_model=chosen,
+                    only_step_ids=claimed,
+                )
+                if isinstance(plan_gate, dict) and plan_gate.get("ok") is False:
+                    budget_mw.grant_repair_budget(6)
+                    failed = list(plan_gate.get("failed_steps") or [])
+                    feedback = agent_planner.feedback_for_failed_steps(plan, failed)
+                    if trace_has_sandbox_failures(trace):
+                        feedback = (
+                            f"{feedback}\n[Sandbox Gate]: {sandbox_fail_summary(trace)}"
+                        )
+                    agent_planner.apply_jev_plan_scores(
+                        user_id, plan_gate, turn_id=tid
                     )
-                for idx in failed:
-                    agent_planner.plan_update(
-                        user_id, int(idx), "pending", turn_id=tid, evidence="jev_gate_reopen"
-                    )
-                if on_step:
+                    if on_step:
+                        try:
+                            on_step(
+                                {
+                                    "phase": "plan",
+                                    "plan": agent_planner.get_plan(user_id, turn_id=tid),
+                                }
+                            )
+                        except Exception:
+                            pass
+                    repair_messages = list(messages) + [HumanMessage(content=feedback)]
+                    try:
+                        repair = agent.invoke(
+                            {"messages": repair_messages},
+                            config={"recursion_limit": max(32, max_steps * 6)},
+                        )
+                        messages = list(repair.get("messages") or messages)
+                        messages = _continue_after_xml_tool_dump(
+                            agent=agent,
+                            messages=messages,
+                            max_steps=max_steps,
+                            on_step=on_step,
+                        )
+                        trace = _build_trace(messages)
+                        answer, messages, _, _ = _continue_truncated_answer(
+                            llm=resolved_llm,
+                            messages=messages,
+                            max_continuations=1,
+                        )
+                        media_attachments = collect_media_attachments_current_turn(
+                            messages, after_index=prior_len
+                        )
+                        plan_gate = agent_planner.verify_plan_completion_with_jev(
+                            user_id,
+                            turn_id=tid,
+                            draft_answer=answer or _extract_answer(messages),
+                            trace=trace,
+                            return_model=chosen,
+                        )
+                        if isinstance(plan_gate, dict):
+                            agent_planner.apply_jev_plan_scores(
+                                user_id, plan_gate, turn_id=tid
+                            )
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("plan gate repair failed: %s", exc)
+                elif isinstance(plan_gate, dict) and on_step:
                     try:
                         on_step(
                             {
@@ -1822,12 +2548,83 @@ def run_bot_agent_loop(
                         )
                     except Exception:
                         pass
-                # One repair round with plan gate feedback.
-                repair_messages = list(messages) + [HumanMessage(content=feedback)]
+    except Exception:  # noqa: BLE001
+        log.debug("plan gate skipped", exc_info=True)
+
+    cot_continue_payload: dict[str, Any] | None = None
+    open_titles: list[str] = []
+    try:
+        from infrastructure import agent_planner
+
+        plan_now = agent_planner.get_plan(user_id, turn_id=tid)
+        open_titles = _open_plan_step_titles(plan_now)
+        missing_artifacts = turn_missing_required_artifacts(
+            user_id=user_id,
+            data_dir=data_dir,
+            media_attachments=media_attachments,
+            want_office=want_office,
+            want_files=want_files,
+            since_mtime_ns=turn_start_mtime_ns,
+        )
+        # Open steps OR fake-done without files: continue even without CoT monologue.
+        if open_titles or missing_artifacts:
+            for round_i in range(2):
+                plan_now = agent_planner.get_plan(user_id, turn_id=tid)
+                open_titles = _open_plan_step_titles(plan_now)
+                missing_artifacts = turn_missing_required_artifacts(
+                    user_id=user_id,
+                    data_dir=data_dir,
+                    media_attachments=media_attachments,
+                    want_office=want_office,
+                    want_files=want_files,
+                    since_mtime_ns=turn_start_mtime_ns,
+                )
+                if not open_titles and not missing_artifacts:
+                    break
+                detail = (
+                    f"opencode_plan_incomplete:{round_i + 1}/2"
+                    if open_titles
+                    else f"opencode_artifacts_missing:{round_i + 1}/2"
+                )
+                if on_step:
+                    try:
+                        on_step({"phase": "cot_repair", "detail": detail})
+                    except Exception:
+                        pass
+                budget_mw.grant_repair_budget(8)
+                ws_summary = ""
+                try:
+                    from infrastructure.tools_workspace import workspace_list
+
+                    ws_summary = workspace_list(user_id, data_dir=data_dir)
+                except Exception:
+                    ws_summary = ""
+                if open_titles:
+                    nudge = opencode_plan_incomplete_message(
+                        plan_now,
+                        open_titles,
+                        workspace_summary=ws_summary,
+                    )
+                    if missing_artifacts:
+                        nudge = (
+                            nudge
+                            + "\n"
+                            + opencode_missing_artifacts_message(
+                                want_office=want_office,
+                                workspace_summary="",
+                            )
+                        )
+                else:
+                    nudge = opencode_missing_artifacts_message(
+                        want_office=want_office,
+                        workspace_summary=ws_summary,
+                    )
+                messages = _drop_trailing_monologue_ai(messages)
+                repair_messages = list(messages) + [HumanMessage(content=nudge)]
                 try:
                     repair = agent.invoke(
                         {"messages": repair_messages},
-                        config={"recursion_limit": max(32, max_steps * 6)},
+                        config={"recursion_limit": max(48, max_steps * 8)},
                     )
                     messages = list(repair.get("messages") or messages)
                     messages = _continue_after_xml_tool_dump(
@@ -1836,84 +2633,133 @@ def run_bot_agent_loop(
                         max_steps=max_steps,
                         on_step=on_step,
                     )
+                    messages, _ = _repair_tool_intention_monologue(
+                        agent=agent,
+                        messages=messages,
+                        max_steps=max_steps,
+                        on_step=on_step,
+                        max_attempts=1,
+                    )
                     trace = _build_trace(messages)
                     answer, messages, _, _ = _continue_truncated_answer(
                         llm=resolved_llm,
                         messages=messages,
                         max_continuations=1,
                     )
-                    media_attachments = collect_media_attachments_current_turn(messages)
-                    plan_gate = agent_planner.verify_plan_completion_with_jev(
-                        user_id,
-                        turn_id=tid,
-                        draft_answer=answer or _extract_answer(messages),
-                        trace=trace,
-                        return_model=chosen,
+                    media_attachments = collect_media_attachments_current_turn(
+                        messages, after_index=prior_len
                     )
                 except Exception as exc:  # noqa: BLE001
-                    log.warning("plan gate repair failed: %s", exc)
-    except Exception:  # noqa: BLE001
-        log.debug("plan gate skipped", exc_info=True)
-
-    cot_continue_payload: dict[str, Any] | None = None
-    try:
-        from infrastructure import agent_planner
-
-        plan_now = agent_planner.get_plan(user_id, turn_id=tid)
-        open_titles = _open_plan_step_titles(plan_now)
-        still_mono = _last_ai_is_monologue(messages) or looks_like_tool_intention_monologue(
-            answer or _extract_answer(messages)
-        )
-        if still_mono and open_titles:
-            if on_step:
-                try:
-                    on_step(
-                        {
-                            "phase": "cot_repair",
-                            "detail": "plan_open_steps_after_monologue",
-                        }
+                    log.warning(
+                        "[harness] opencode plan-incomplete round %s failed: %s",
+                        round_i + 1,
+                        exc,
                     )
-                except Exception:
-                    pass
-            open_nudge = (
-                "[Plan unfinished] Open steps:\n- "
-                + "\n- ".join(open_titles[:8])
-                + "\nFinish them with native tool_calls; then deliver files via workspace_send."
-            )
-            messages, answer = _repair_tool_intention_monologue(
-                agent=agent,
-                messages=messages,
-                max_steps=max_steps,
-                on_step=on_step,
-                max_attempts=1,
-                extra_nudge=open_nudge,
-            )
-            trace = _build_trace(messages)
-            answer, messages, _, _ = _continue_truncated_answer(
-                llm=resolved_llm,
-                messages=messages,
-                max_continuations=1,
-            )
-            media_attachments = collect_media_attachments_current_turn(messages)
+                    if _parse_tool_json_error(exc) or looks_like_tool_json_overflow(
+                        str(exc)
+                    ):
+                        code_rescue = _code_rescue_from_blobs(
+                            user_id, str(exc), data_dir=data_dir
+                        ) or code_rescue
+                        if want_office and not office_rescue:
+                            office_rescue = _office_rescue_from_blobs(
+                                user_id,
+                                str(exc),
+                                data_dir=data_dir,
+                                chat_max=bool(chat_max),
+                                build=want_office,
+                                context_id=context_id,
+                            )
+                        salvage_nudge = _overflow_nudge_for_task(
+                            want_office=want_office,
+                            office_rescue=office_rescue,
+                            code_rescue=code_rescue,
+                        )
+                        try:
+                            budget_mw.grant_repair_budget(6)
+                            repair2 = agent.invoke(
+                                {
+                                    "messages": list(messages)
+                                    + [HumanMessage(content=salvage_nudge)]
+                                },
+                                config={"recursion_limit": max(48, max_steps * 8)},
+                            )
+                            messages = list(repair2.get("messages") or messages)
+                            messages = _continue_after_xml_tool_dump(
+                                agent=agent,
+                                messages=messages,
+                                max_steps=max_steps,
+                                on_step=on_step,
+                            )
+                            trace = _build_trace(messages)
+                            answer, messages, _, _ = _continue_truncated_answer(
+                                llm=resolved_llm,
+                                messages=messages,
+                                max_continuations=1,
+                            )
+                            media_attachments = collect_media_attachments_current_turn(
+                                messages, after_index=prior_len
+                            )
+                            continue
+                        except Exception as exc3:  # noqa: BLE001
+                            log.warning(
+                                "[harness] opencode salvage retry failed: %s",
+                                exc3,
+                            )
+                    break
             plan_now = agent_planner.get_plan(user_id, turn_id=tid)
             open_titles = _open_plan_step_titles(plan_now)
-            still_mono = _last_ai_is_monologue(messages) or looks_like_tool_intention_monologue(
-                answer or _extract_answer(messages)
-            )
-        if still_mono:
-            cot_continue_payload = {
-                "paused": "cot_continue",
-                "summary": COT_CONTINUE_FALLBACK_RU,
-                "open_steps": open_titles,
-                "turn_id": tid,
-                # task filled by Telegram deliver from last_user_task
-                "task": "",
-            }
     except Exception:  # noqa: BLE001
-        log.debug("cot continue gate skipped", exc_info=True)
+        log.debug("opencode incomplete loop skipped", exc_info=True)
+
+    media_attachments = _merge_workspace_harvest(
+        media_attachments,
+        user_id=user_id,
+        data_dir=data_dir,
+        since_mtime_ns=turn_start_mtime_ns,
+    )
+
+    if want_files and not want_office:
+        still_missing = turn_missing_required_artifacts(
+            user_id=user_id,
+            data_dir=data_dir,
+            media_attachments=media_attachments,
+            want_office=False,
+            want_files=True,
+            since_mtime_ns=turn_start_mtime_ns,
+        )
+        if still_missing:
+            promoted, promo_note = _promote_scripts_intermediates(
+                user_id=user_id,
+                data_dir=data_dir,
+                since_mtime_ns=turn_start_mtime_ns,
+            )
+            if promoted:
+                media_attachments = list(
+                    dict.fromkeys([*promoted, *(media_attachments or [])])
+                )
+                if promo_note:
+                    answer = (
+                        f"{(answer or '').strip()}\n\n{promo_note}".strip()
+                        if (answer or "").strip()
+                        else promo_note
+                    )
+                if on_step:
+                    try:
+                        on_step(
+                            {
+                                "phase": "fallback_promote",
+                                "detail": f"promoted={len(promoted)}",
+                            }
+                        )
+                    except Exception:
+                        pass
 
     deliverable_gate: dict[str, Any] | None = None
-    if not (clarify_payload and clarify_payload.get("questions")) and not cot_continue_payload:
+    clarify_paused = bool(clarify_payload and clarify_payload.get("questions"))
+    # Always run deliverable QA before cot_continue (filesystem truth).
+    # Clarify pause still checks missing artifacts when want_files — do not fake success.
+    if (not clarify_paused) or want_files or want_office:
         try:
             from infrastructure.agent_planner import format_trace_for_jev
             from infrastructure.deliverable_preview import (
@@ -1931,13 +2777,36 @@ def run_bot_agent_loop(
                 trace=trace,
             )
             heur = heuristic_deliverable_check(
-                task=task,
+                task=intent_src,
                 answer=answer or _extract_answer(messages),
                 media_paths=list(media_attachments or []),
                 previews=previews,
             )
+            if clarify_paused:
+                # Soft check only — no repair loop while waiting for clarify answers.
+                deliverable_gate = {
+                    "ok": bool(heur.get("ok")),
+                    "heuristic": heur,
+                    "jev": {"disabled": True, "ok": True, "action": "accept"},
+                    "repaired": False,
+                    "clarify_paused": True,
+                }
+                if on_step:
+                    try:
+                        on_step(
+                            {
+                                "phase": "deliverable_gate",
+                                "detail": "clarify_pause,"
+                                + (",".join(heur.get("reasons") or []) or "ok")[:140],
+                            }
+                        )
+                    except Exception:
+                        pass
+                need_repair = False
+            else:
+                need_repair = True  # overwritten below
             jev_d: dict[str, Any] = {"disabled": True, "ok": True, "action": "accept"}
-            if heur.get("ok"):
+            if not clarify_paused and heur.get("ok"):
                 try:
                     jev_d = jev_verify_deliverable(
                         task,
@@ -1948,36 +2817,53 @@ def run_bot_agent_loop(
                     )
                 except Exception as exc:  # noqa: BLE001
                     log.debug("deliverable jev skipped: %s", exc)
-            need_repair = (not heur.get("ok")) or (
-                not jev_d.get("disabled") and jev_d.get("action") == "redo"
+            media_before_gate = list(media_attachments or [])
+            has_media = bool(media_before_gate) or int(heur.get("files_ok") or 0) > 0
+            # Image/pg creatives already attached: ignore JEV "redo" (it was wiping memes).
+            jev_redo = (
+                not clarify_paused
+                and not jev_d.get("disabled")
+                and jev_d.get("action") == "redo"
+                and not (bool(heur.get("ok")) and has_media and not want_office)
             )
-            deliverable_gate = {
-                "ok": not need_repair,
-                "heuristic": heur,
-                "jev": jev_d,
-                "repaired": False,
-            }
-            if on_step:
-                try:
-                    detail = ",".join(heur.get("reasons") or []) or str(
-                        jev_d.get("action") or "ok"
-                    )
-                    on_step(
-                        {
-                            "phase": "deliverable_gate",
-                            "detail": detail[:160],
-                        }
-                    )
-                except Exception:
-                    pass
-            if need_repair:
+            if not clarify_paused:
+                need_repair = (not heur.get("ok")) or jev_redo
+                deliverable_gate = {
+                    "ok": not need_repair,
+                    "heuristic": heur,
+                    "jev": jev_d,
+                    "repaired": False,
+                }
+                if on_step:
+                    try:
+                        detail = ",".join(heur.get("reasons") or []) or str(
+                            jev_d.get("action") or "ok"
+                        )
+                        on_step(
+                            {
+                                "phase": "deliverable_gate",
+                                "detail": detail[:160],
+                            }
+                        )
+                    except Exception:
+                        pass
+            if need_repair and not clarify_paused:
+                budget_mw.grant_repair_budget(6)
                 feedback = str(heur.get("feedback") or "").strip()
                 if not feedback:
-                    feedback = (
-                        "[Deliverable Gate]: Ответ/файлы не готовы к отправке. "
-                        "Перечитай downloads/, почини deliverable "
-                        "(office TWO-STEP при нужде), в чат — краткое резюме."
-                    )
+                    if want_office:
+                        feedback = (
+                            "[Deliverable Gate]: Ответ/файлы не готовы к отправке. "
+                            "Перечитай downloads/, почини deliverable "
+                            "(office TWO-STEP), в чат — краткое резюме."
+                        )
+                    else:
+                        feedback = (
+                            "[Deliverable Gate]: Ответ/файлы не готовы к отправке. "
+                            "Нужны файлы в downloads/|output/ через workspace_write/"
+                            "serena_repl (skeleton→append), потом workspace_run; "
+                            "в чат — краткое резюме + имена файлов."
+                        )
                 messages = _drop_trailing_monologue_ai(messages)
                 repair_messages = list(messages) + [HumanMessage(content=feedback)]
                 try:
@@ -2005,14 +2891,18 @@ def run_bot_agent_loop(
                         messages=messages,
                         max_continuations=1,
                     )
-                    media_attachments = collect_media_attachments_current_turn(messages)
+                    # Gate HumanMessage truncates "current turn" — keep prior media.
+                    media_after = collect_media_attachments_current_turn(messages, after_index=prior_len)
+                    media_attachments = list(
+                        dict.fromkeys([*media_before_gate, *media_after])
+                    )
                     previews = preview_media_list(
                         list(media_attachments or []),
                         workspace=ws,
                         trace=trace,
                     )
                     heur2 = heuristic_deliverable_check(
-                        task=task,
+                        task=intent_src,
                         answer=answer or _extract_answer(messages),
                         media_paths=list(media_attachments or []),
                         previews=previews,
@@ -2029,9 +2919,17 @@ def run_bot_agent_loop(
                             )
                         except Exception:  # noqa: BLE001
                             pass
-                    still_bad = (not heur2.get("ok")) or (
-                        not jev2.get("disabled") and jev2.get("action") == "redo"
+                    has_media2 = bool(media_attachments) or int(
+                        heur2.get("files_ok") or 0
+                    ) > 0
+                    jev2_redo = (
+                        not jev2.get("disabled")
+                        and jev2.get("action") == "redo"
+                        and not (
+                            bool(heur2.get("ok")) and has_media2 and not want_office
+                        )
                     )
+                    still_bad = (not heur2.get("ok")) or jev2_redo
                     deliverable_gate = {
                         "ok": not still_bad,
                         "heuristic": heur2,
@@ -2039,33 +2937,126 @@ def run_bot_agent_loop(
                         "repaired": True,
                     }
                     if still_bad:
+                        media_attachments = _merge_workspace_harvest(
+                            media_attachments,
+                            user_id=user_id,
+                            data_dir=data_dir,
+                            since_mtime_ns=turn_start_mtime_ns,
+                        )
+                        valid_harvest = filter_valid_turn_artifacts(
+                            media_attachments,
+                            want_office=want_office,
+                            want_files=want_files,
+                            since_mtime_ns=turn_start_mtime_ns,
+                        )
+                        if valid_harvest:
+                            media_attachments = list(
+                                dict.fromkeys([*valid_harvest, *media_attachments])
+                            )
+                            deliverable_gate = {
+                                "ok": True,
+                                "heuristic": heur2,
+                                "jev": jev2,
+                                "repaired": True,
+                                "harvested": True,
+                            }
+                        else:
+                            answer, media_attachments = _deliverable_fail_fallback(
+                                user_id=user_id,
+                                task=task,
+                                answer=answer or "",
+                                media_attachments=list(media_attachments or []),
+                                data_dir=data_dir,
+                                want_office=want_office,
+                                want_files=want_files,
+                            )
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("[harness] deliverable gate repair failed: %s", exc)
+                    media_attachments = _merge_workspace_harvest(
+                        media_before_gate or media_attachments,
+                        user_id=user_id,
+                        data_dir=data_dir,
+                        since_mtime_ns=turn_start_mtime_ns,
+                    )
+                    valid_harvest = filter_valid_turn_artifacts(
+                        media_attachments,
+                        want_office=want_office,
+                        want_files=want_files,
+                        since_mtime_ns=turn_start_mtime_ns,
+                    )
+                    if valid_harvest:
+                        media_attachments = list(
+                            dict.fromkeys([*valid_harvest, *media_attachments])
+                        )
+                        deliverable_gate = {
+                            "ok": True,
+                            "heuristic": heur,
+                            "jev": jev_d,
+                            "repaired": False,
+                            "harvested": True,
+                            "error": str(exc)[:200],
+                        }
+                    else:
+                        deliverable_gate = {
+                            "ok": False,
+                            "heuristic": heur,
+                            "jev": jev_d,
+                            "repaired": False,
+                            "error": str(exc)[:200],
+                        }
                         answer, media_attachments = _deliverable_fail_fallback(
                             user_id=user_id,
                             task=task,
                             answer=answer or "",
-                            media_attachments=list(media_attachments or []),
+                            media_attachments=list(
+                                media_before_gate or media_attachments or []
+                            ),
                             data_dir=data_dir,
                             want_office=want_office,
+                            want_files=want_files,
                         )
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("[harness] deliverable gate repair failed: %s", exc)
-                    deliverable_gate = {
-                        "ok": False,
-                        "heuristic": heur,
-                        "jev": jev_d,
-                        "repaired": False,
-                        "error": str(exc)[:200],
-                    }
-                    answer, media_attachments = _deliverable_fail_fallback(
-                        user_id=user_id,
-                        task=task,
-                        answer=answer or "",
-                        media_attachments=list(media_attachments or []),
-                        data_dir=data_dir,
-                        want_office=want_office,
-                    )
         except Exception:  # noqa: BLE001
             log.debug("deliverable gate skipped", exc_info=True)
+
+    # cot_continue only after deliverable_gate — never skip filesystem QA.
+    try:
+        from infrastructure import agent_planner as _ap_cot
+
+        plan_now = _ap_cot.get_plan(user_id, turn_id=tid)
+        open_titles = _open_plan_step_titles(plan_now)
+        still_mono = _last_ai_is_monologue(messages) or looks_like_tool_intention_monologue(
+            answer or _extract_answer(messages)
+        )
+        missing_after = turn_missing_required_artifacts(
+            user_id=user_id,
+            data_dir=data_dir,
+            media_attachments=media_attachments,
+            want_office=want_office,
+            want_files=want_files,
+            since_mtime_ns=turn_start_mtime_ns,
+        )
+        gate_failed = bool(
+            deliverable_gate is not None and deliverable_gate.get("ok") is False
+        )
+        need_continue = bool(
+            open_titles
+            or missing_after
+            or still_mono
+            or (gate_failed and (want_office or want_files or open_titles))
+        )
+        if need_continue and not (clarify_payload and clarify_payload.get("questions")):
+            cot_continue_payload = {
+                "paused": "cot_continue",
+                "summary": COT_CONTINUE_FALLBACK_RU,
+                "open_steps": open_titles,
+                "turn_id": tid,
+                "task": "",
+                "missing_artifacts": missing_after,
+                "gate_failed": gate_failed,
+            }
+            answer = COT_CONTINUE_FALLBACK_RU
+    except Exception:  # noqa: BLE001
+        log.debug("cot continue decision skipped", exc_info=True)
 
     if use_history:
         hist_messages = (
@@ -2084,57 +3075,84 @@ def run_bot_agent_loop(
             except Exception:  # noqa: BLE001
                 pass
 
-    if not cot_continue_payload:
-        gate_failed = (
-            isinstance(deliverable_gate, dict) and deliverable_gate.get("ok") is False
-        )
-        # Keep plan across follow-ups when delivery failed (user will retry).
-        if not gate_failed and answer != DELIVERABLE_GATE_FAIL_RU:
-            try:
-                from infrastructure import agent_planner
+    # Plan stays active until telegram_handlers finishes batch_rethink / finally clear.
 
-                agent_planner.plan_clear(user_id, turn_id=tid)
-            except Exception:
-                pass
-
-    media_attachments, answer, rescued_final = _merge_office_rescue(
-        media_attachments=list(media_attachments or []),
-        answer=answer or "",
-        rescue=office_rescue,
+    media_attachments = _merge_workspace_harvest(
+        media_attachments,
+        user_id=user_id,
+        data_dir=data_dir,
+        since_mtime_ns=turn_start_mtime_ns,
     )
+
+    rescued_final = False
+    if want_office and office_rescue:
+        media_attachments, answer, rescued_final = _merge_office_rescue(
+            media_attachments=list(media_attachments or []),
+            answer=answer or "",
+            rescue=office_rescue,
+            want_office=True,
+        )
     final_answer = _safe_user_answer(answer, messages)
     if clarify_payload and clarify_payload.get("questions"):
-        final_answer = ""
+        # Keep clarify card path (empty answer) unless files were required and missing.
+        missing_now = False
+        if want_files or want_office:
+            try:
+                missing_now = turn_missing_required_artifacts(
+                    user_id=user_id,
+                    data_dir=data_dir,
+                    media_attachments=media_attachments,
+                    want_office=want_office,
+                    want_files=want_files,
+                    since_mtime_ns=turn_start_mtime_ns,
+                )
+            except Exception:
+                missing_now = bool(want_files or want_office) and not media_attachments
+        if missing_now and not media_attachments:
+            final_answer = (
+                "Нужны уточнения, но файлов в downloads/|output/ пока нет — "
+                "после ответов продолжу сборку артефактов."
+            )
+        else:
+            final_answer = ""
     elif cot_continue_payload:
         final_answer = COT_CONTINUE_FALLBACK_RU
-    elif rescued_final and (
-        media_attachments or str((office_rescue or {}).get("draft_text") or "").strip()
+    elif want_office and rescued_final and filter_valid_turn_artifacts(
+        media_attachments,
+        want_office=True,
+        want_files=False,
+        since_mtime_ns=turn_start_mtime_ns,
+        min_bytes=_VALID_ARTIFACT_MIN_BYTES,
     ):
-        # Prefer short product summary / draft over monologue / overflow dump.
         if (
             not final_answer
             or looks_like_tool_json_overflow(final_answer)
             or looks_like_xml_tool_dump(final_answer)
             or looks_like_tool_intention_monologue(final_answer)
             or final_answer == DELIVERABLE_GATE_FAIL_RU
+            or final_answer == DELIVERABLE_GATE_FAIL_CODE_RU
         ):
-            draft = str((office_rescue or {}).get("draft_text") or "").strip()
-            if not want_office and draft and len(draft) >= 40:
-                final_answer = draft
-            else:
-                try:
-                    from infrastructure.office_autosave import draft_summary_ru
+            try:
+                from infrastructure.office_autosave import draft_summary_ru
 
-                    final_answer = draft_summary_ru(office_rescue)
-                except Exception:
-                    name = (
-                        Path(str(media_attachments[-1])).name
-                        if media_attachments
-                        else "content.md"
-                    )
-                    final_answer = f"{OFFICE_AUTOSAVE_SUMMARY_RU} Файл: `{name}`."
-    elif answer == DELIVERABLE_GATE_FAIL_RU:
-        final_answer = DELIVERABLE_GATE_FAIL_RU
+                final_answer = draft_summary_ru(office_rescue)
+            except Exception:
+                name = Path(str(media_attachments[-1])).name if media_attachments else "doc"
+                final_answer = f"{OFFICE_AUTOSAVE_SUMMARY_RU} Файл: `{name}`."
+    elif answer in {DELIVERABLE_GATE_FAIL_RU, DELIVERABLE_GATE_FAIL_CODE_RU}:
+        final_answer = answer
+    deliverable_failed = (
+        final_answer
+        in {
+            DELIVERABLE_GATE_FAIL_RU,
+            DELIVERABLE_GATE_FAIL_CODE_RU,
+            XML_TOOL_FALLBACK_RU,
+            COT_MONOLOGUE_FALLBACK_RU,
+            COT_CONTINUE_FALLBACK_RU,
+        }
+        and not media_attachments
+        and not (clarify_payload and clarify_payload.get("questions"))
+    )
     out = {
         "ok": True,
         "answer": final_answer,
@@ -2146,6 +3164,7 @@ def run_bot_agent_loop(
         "max_tokens": dyn_max,
         "doom_loop": bool(tool_step.get("doom_loop")),
         "media_attachments": media_attachments,
+        "deliverable_failed": bool(deliverable_failed),
     }
     if office_rescue:
         out["office_rescue"] = {

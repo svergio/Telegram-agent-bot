@@ -98,7 +98,20 @@ ghcr.io/svergio/telegram-agent-bot/bot:personal-<ver>
 ghcr.io/svergio/telegram-agent-bot/web:personal-<ver>
 ```
 
-Локально: `EDITION=paywall docker compose -f docker/docker-compose.yml up -d --build`  
+Локально (core):
+
+```bash
+EDITION=paywall docker compose -f docker/docker-compose.yml up -d --build
+```
+
+Опциональные tool-sidecar'ы (SearXNG, Scrapling, Playwright MCP, Jupyter, DuckDB MCP, OpenOSINT) — upstream / официальные образы:
+
+```bash
+docker compose -f docker/docker-compose.yml -f docker/docker-compose.tools.yml up -d --build
+```
+
+Jupyter Lab в tools — **self-build** пример в [`docker/jupyter/`](./docker/jupyter/) (`scipy-notebook` + duckdb + `jupyter-mcp-tools`), не готовый продукт-образ. Локальные override'ы: `docker/docker-compose.*.local.yml` (в `.gitignore`).
+
 Релизы: тег `v*`, см. [docs/release.md](docs/release.md).
 
 Опциональный **web-админ** (FastAPI + Jinja, пользователи / jobs / usage):
@@ -112,7 +125,7 @@ uvicorn web.main:app --reload --port 8088
 
 ### Host layout / paths
 
-Skills packs live **in-repo** at `.agents/skills` (VPS / standalone default). Optional host paths (vault, OpenOSINT, scrapling): env or `config/paths.json`. Legacy nest under BibLLMsteak still falls back to workspace `.agents/skills` if in-repo packs are missing.
+Skills packs live **in-repo** at `.agents/skills` (VPS / standalone default). Optional host paths (vault, OpenOSINT, scrapling): env or `config/paths.json`.
 
 Priority: env (`SECOND_BRAIN_VAULT`, `VAULT_RAG_DB`, `TELEGRAM_BOT_SKILLS_ROOT`, …) → `config/paths.json` (or `config/config.json` / root `config.json`) → auto-detect. Local `paths.json` is gitignored.
 
@@ -162,19 +175,19 @@ Allowlist / preload: [`infrastructure/bot_skills.py`](./infrastructure/bot_skill
 | `sdcpp-anime-wai` | 4 (MAX) | Расширенная image-lane |
 | `openosint` | 4 (MAX) | Разведка по доменам/IP (Docker OpenOSINT) |
 
-### Полная установка «как у нас»
+### Self-host: полный tool-стек
 
-Минимум для живого бота: `.env` + LLM + Postgres (+ Redis). Чтобы Mode 3–4 вели себя как на нашем хосте:
+Минимум для живого бота: `.env` + LLM + Postgres (+ Redis). Для Mode 3–4 с tool-sidecar'ами:
 
-1. Skills root с packs выше (или nest рядом с workspace `.agents/skills`).
-2. SearXNG + Scrapling (+ Playwright MCP при SPA).
-3. Jupyter MCP + DuckDB MCP.
-4. Image / sdcpp backend для `sdcpp-*`.
+1. Skills packs в `.agents/skills` (или `TELEGRAM_BOT_SKILLS_ROOT`).
+2. `docker-compose.tools.yml`: SearXNG + Scrapling ([D4Vinci/Scrapling](https://github.com/D4Vinci/Scrapling)) + Playwright MCP (`mcr.microsoft.com/playwright/mcp`).
+3. Jupyter self-build (`docker/jupyter`) + `datalayer/jupyter-mcp-server` + DuckDB MCP ([motherduckdb/mcp-server-motherduck](https://github.com/motherduckdb/mcp-server-motherduck)).
+4. Image / sdcpp backend для `sdcpp-*` (свой endpoint в `.env`).
 5. `docker/sandbox` для кода.
-6. OpenOSINT compose (`tools/OpenOSINT`) для MAX-инструментов разведки.
-7. Obsidian Local REST + vault / `VAULT_RAG_DB` для режима 2.
+6. OpenOSINT ([OpenOSINT/OpenOSINT](https://github.com/OpenOSINT/OpenOSINT)) для MAX-разведки.
+7. Опционально: Obsidian Local REST + vault / `VAULT_RAG_DB` для режима 2.
 
-Без skills root бот стартует; специализированные workflows просто не появятся в каталоге.
+Без skills / tools бот стартует; специализированные workflows просто не появятся в каталоге. Секреты и URL LLM — только в локальном `.env` (см. `.env.example`).
 
 ## Ветки
 

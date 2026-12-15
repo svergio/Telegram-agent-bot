@@ -23,16 +23,25 @@ try:
     from langchain_core.tools import tool
 except ImportError:
 
-    def tool(func):  # type: ignore[misc]
-        func.name = func.__name__
-        func.description = (func.__doc__ or "").strip()
+    def tool(name_or_func=None, **_kwargs):  # type: ignore[misc]
+        def _wrap(func):
+            func.name = (
+                name_or_func
+                if isinstance(name_or_func, str) and name_or_func
+                else func.__name__
+            )
+            func.description = (func.__doc__ or "").strip()
 
-        def invoke(args: dict | None = None, config=None):
-            args = args or {}
-            return func(**args)
+            def invoke(args: dict | None = None, config=None):
+                args = args or {}
+                return func(**args)
 
-        func.invoke = invoke
-        return func
+            func.invoke = invoke
+            return func
+
+        if callable(name_or_func):
+            return _wrap(name_or_func)
+        return _wrap
 
 log = logging.getLogger(__name__)
 
@@ -53,8 +62,27 @@ _WRITE_EXTS = {
     ".cxx",
     ".h",
     ".hpp",
+    ".sql",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".ini",
+    ".xml",
 }
 _BINARY_DELIVER_EXTS = {".pdf", ".docx", ".xlsx"}
+_HARVEST_EXTS = {
+    ".csv",
+    ".html",
+    ".json",
+    ".sql",
+    ".pdf",
+    ".docx",
+    ".xlsx",
+    ".png",
+}
+# .py only when under output/ (not scripts/ or random root scripts).
+_HARVEST_OUTPUT_ONLY_EXTS = {".py"}
+_WORKSPACE_SUBDIRS = ("scripts", "downloads", "inbox", "output", ".serena")
 _RUN_EXTS = {".py", ".js", ".mjs", ".ts"}
 _CXX_EXTS = {".c", ".cc", ".cpp", ".cxx"}
 _LOCAL_ENV_WHITELIST = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "PYTHONPATH", "NODE_PATH")
@@ -73,6 +101,21 @@ _BASH_TIMEOUT_MAX_NORMAL = 60
 _BASH_TIMEOUT_MAX_CHAT_MAX = 120
 
 
+def _workspace_uid(user_id: str | int) -> str:
+    """Stable workspace folder name. Numeric ids prefer int() to drop path taint."""
+    raw = str(user_id).strip()
+    try:
+        return str(int(raw))
+    except ValueError:
+        cleaned = re.sub(r"[^0-9A-Za-z_-]", "_", raw)
+        cleaned = os.path.basename(cleaned)
+        if not cleaned or cleaned in (".", "..") or not re.fullmatch(
+            r"[0-9A-Za-z_-]+", cleaned
+        ):
+            return "anon"
+        return cleaned
+
+
 def workspace_root(user_id: str | int, *, data_dir: Path | None = None) -> Path:
     try:
         from config import workspace_dir as cfg_workspace_dir
@@ -89,12 +132,14 @@ def workspace_root(user_id: str | int, *, data_dir: Path | None = None) -> Path:
             env("TELEGRAM_BOT_WORKSPACE_DIR")
             or str((data_dir or PROJECT_ROOT / "data") / "tmp" / "workspace")
         )
+    base_res = base.resolve()
     uid = _workspace_uid(user_id)
-    return (base / uid).resolve()
-
-
-def _workspace_uid(user_id: str | int) -> str:
-    return re.sub(r"[^0-9A-Za-z_-]", "_", str(user_id).strip()) or "anon"
+    base_s = str(base_res)
+    # Normalize then prefix-check (CodeQL-recommended containment pattern).
+    fullpath = os.path.normpath(os.path.join(base_s, uid))
+    if fullpath != base_s and not fullpath.startswith(base_s + os.sep):
+        raise ValueError("workspace path escapes base")
+    return Path(fullpath)
 
 
 def _sandbox_container_name() -> str:
@@ -231,15 +276,129 @@ def _path_inside_root(root: Path, path: Path) -> bool:
         return False
 
 
-def _snapshot_downloads(root: Path) -> dict[str, int]:
-    dl = root / "downloads"
-    out: dict[str, int] = {}
-    if not dl.is_dir():
-        return out
+def _iter_harvest_candidates(root: Path) -> list[Path]:
+    """Deliverables under output/ (any depth) or directly in workspace root."""
     root_res = root.resolve()
-    for path in dl.rglob("*"):
-        if path.is_symlink() or not path.is_file():
+    found: list[Path] = []
+    output = root / "output"
+    if output.is_dir():
+        for path in output.rglob("*"):
+            if path.is_symlink() or not path.is_file():
+                continue
+            ext = path.suffix.lower()
+            if ext not in _HARVEST_EXTS and ext not in _HARVEST_OUTPUT_ONLY_EXTS:
+                continue
+            try:
+                path.resolve().relative_to(root_res)
+            except (OSError, ValueError):
+                continue
+            found.append(path)
+    try:
+        for path in root.iterdir():
+            if path.is_symlink() or not path.is_file():
+                continue
+            if path.name == "index.json":
+                continue
+            if path.suffix.lower() not in _HARVEST_EXTS:
+                continue
+            try:
+                path.resolve().relative_to(root_res)
+            except (OSError, ValueError):
+                continue
+            found.append(path)
+    except OSError:
+        pass
+    return found
+
+
+def _mirror_deliverable_to_downloads(root: Path, src: Path) -> Path | None:
+    dl = root / "downloads"
+    try:
+        dl.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    name = src.name
+    dest = dl / name
+    try:
+        src_res = src.resolve()
+        if dest.exists():
+            try:
+                if dest.resolve() == src_res:
+                    return dest
+            except OSError:
+                pass
+            try:
+                if (
+                    dest.is_file()
+                    and src.is_file()
+                    and dest.stat().st_size == src.stat().st_size
+                    and dest.read_bytes() == src.read_bytes()
+                ):
+                    return dest
+            except OSError:
+                pass
+            stem, ext = dest.stem, dest.suffix
+            dest = dl / f"{stem}_{int(time.time())}{ext}"
+        shutil.copy2(src, dest)
+        return dest
+    except OSError as exc:
+        log.debug("harvest mirror failed %s -> downloads/: %s", src, exc)
+        return None
+
+
+def harvest_workspace_deliverables(
+    root: Path,
+    *,
+    since_mtime_ns: int = 0,
+    before: dict[str, int] | None = None,
+) -> list[str]:
+    """Copy fresh deliverables from output/ and workspace root into downloads/.
+
+    Returns absolute paths under downloads/ suitable for media_attachments.
+    """
+    floor = max(0, int(since_mtime_ns or 0))
+    mirrored: list[str] = []
+    seen: set[str] = set()
+    for path in _iter_harvest_candidates(root):
+        try:
+            st = path.stat()
+            key = str(path.resolve())
+            if before is not None:
+                if before.get(key) == int(st.st_mtime_ns):
+                    continue
+            elif int(st.st_mtime_ns) < floor:
+                continue
+            if st.st_size <= 0 or st.st_size > _ATTACH_MAX_BYTES:
+                continue
+        except OSError:
             continue
+        dest = _mirror_deliverable_to_downloads(root, path)
+        if dest is None:
+            continue
+        dest_s = str(dest.resolve())
+        if dest_s in seen:
+            continue
+        seen.add(dest_s)
+        mirrored.append(dest_s)
+    return mirrored
+
+
+def _snapshot_downloads(root: Path) -> dict[str, int]:
+    """mtime map of downloads/ plus harvest sources (for change detection)."""
+    out: dict[str, int] = {}
+    root_res = root.resolve()
+    dl = root / "downloads"
+    if dl.is_dir():
+        for path in dl.rglob("*"):
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                resolved = path.resolve()
+                resolved.relative_to(root_res)
+                out[str(resolved)] = path.stat().st_mtime_ns
+            except (OSError, ValueError):
+                continue
+    for path in _iter_harvest_candidates(root):
         try:
             resolved = path.resolve()
             resolved.relative_to(root_res)
@@ -250,9 +409,11 @@ def _snapshot_downloads(root: Path) -> dict[str, int]:
 
 
 def _changed_download_paths(root: Path, before: dict[str, int]) -> list[str]:
+    harvest_workspace_deliverables(root, before=before)
     after = _snapshot_downloads(root)
     paths: list[str] = []
     root_res = root.resolve()
+    dl_res = (root / "downloads").resolve()
     for path_str, mtime_ns in after.items():
         if before.get(path_str) == mtime_ns:
             continue
@@ -260,13 +421,49 @@ def _changed_download_paths(root: Path, before: dict[str, int]) -> list[str]:
             p = Path(path_str)
             if p.is_symlink() or not _path_inside_root(root_res, p):
                 continue
+            # Only return paths under downloads/ (harvest sources are mirrored first).
+            p.resolve().relative_to(dl_res)
             size = p.stat().st_size
-        except OSError:
+        except (OSError, ValueError):
             continue
         if size <= 0 or size > _ATTACH_MAX_BYTES:
             continue
         paths.append(path_str)
     return paths
+
+
+def list_fresh_downloads(
+    root: Path,
+    *,
+    since_mtime_ns: int = 0,
+) -> list[str]:
+    """Absolute paths under downloads/ with mtime_ns >= since_mtime_ns.
+
+    Also harvests fresh deliverables from output/ and workspace root into downloads/.
+    """
+    harvest_workspace_deliverables(root, since_mtime_ns=since_mtime_ns)
+    dl = root / "downloads"
+    if not dl.is_dir():
+        return []
+    out: list[str] = []
+    root_res = root.resolve()
+    floor = max(0, int(since_mtime_ns or 0))
+    for path in dl.rglob("*"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            resolved = path.resolve()
+            resolved.relative_to(root_res)
+            st = path.stat()
+            if int(st.st_mtime_ns) < floor:
+                continue
+            if st.st_size <= 0 or st.st_size > _ATTACH_MAX_BYTES:
+                continue
+        except (OSError, ValueError):
+            continue
+        out.append(str(resolved))
+    out.sort(key=lambda p: Path(p).stat().st_mtime_ns if Path(p).is_file() else 0, reverse=True)
+    return out
 
 
 def _merge_media_attachments(
@@ -366,8 +563,16 @@ def _format_exec_result(
 
 def ensure_workspace(user_id: str | int, *, data_dir: Path | None = None) -> Path:
     root = workspace_root(user_id, data_dir=data_dir)
-    for sub in ("scripts", "downloads", "inbox"):
+    root.mkdir(parents=True, exist_ok=True)
+    for sub in _WORKSPACE_SUBDIRS:
         (root / sub).mkdir(parents=True, exist_ok=True)
+    # Host bot container often creates these as root; sandbox USER is uid 1000
+    # (PermissionError on .serena without world-writable dirs).
+    for path in (root, *(root / s for s in _WORKSPACE_SUBDIRS)):
+        try:
+            path.chmod(0o777)
+        except OSError:
+            pass
     _gc_old_files(root)
     return root
 
@@ -416,7 +621,7 @@ def wipe_user_workspace(
                 "                c.unlink(missing_ok=True)\n"
                 "            except OSError:\n"
                 "                pass\n"
-                "for sub in ('scripts', 'downloads', 'inbox'):\n"
+                "for sub in ('scripts', 'downloads', 'inbox', 'output', '.serena'):\n"
                 "    (p / sub).mkdir(parents=True, exist_ok=True)\n"
                 "print('ok')\n"
             )
@@ -680,6 +885,29 @@ def _write_text_file(
         _sandbox_write_bytes(user_id, rel, raw)
 
 
+def _normalize_workspace_rel(raw: str, user_id: str | int) -> str:
+    """Strip ./ and /workspace/<uid>/ so output/downloads branches match."""
+    path = (raw or "").strip().replace("\\", "/")
+    while path.startswith("./"):
+        path = path[2:]
+    path = path.lstrip("/")
+    uid = str(user_id).strip()
+    for prefix in (
+        f"workspace/{uid}/",
+        f"workspace/{uid}",
+    ):
+        if path.startswith(prefix):
+            path = path[len(prefix) :].lstrip("/")
+            break
+    # Absolute-looking leftover: .../output/x or .../downloads/x
+    for marker in ("/output/", "/downloads/", "/scripts/"):
+        idx = path.find(marker)
+        if idx >= 0:
+            path = path[idx + 1 :]  # drop leading slash via marker[1:]
+            break
+    return path
+
+
 def workspace_write(
     user_id: str | int,
     filename: str,
@@ -689,8 +917,37 @@ def workspace_write(
     context_id: str = "",
     append: bool = False,
 ) -> str:
-    raw = (filename or "").strip().replace("\\", "/")
+    raw = _normalize_workspace_rel(filename, user_id)
     root = ensure_workspace(user_id, data_dir=data_dir)
+    text = content or ""
+    try:
+        from infrastructure.code_autosave import workspace_write_oneshot_too_large
+
+        oversized = workspace_write_oneshot_too_large(text, append=bool(append))
+        if oversized:
+            return oversized
+    except Exception:
+        pass
+    # Coding seed must not hide as content.md
+    if Path(raw).name.lower() == "content.md" or (
+        Path(raw).suffix.lower() == ".md" and raw.startswith("scripts/")
+    ):
+        head = text.lstrip()[:80]
+        codeish = head.startswith("#!") or head.startswith("import ") or head.startswith(
+            "from "
+        )
+        if not codeish:
+            try:
+                from infrastructure.code_autosave import looks_like_code_data_blob
+
+                codeish = looks_like_code_data_blob(text)
+            except Exception:
+                codeish = False
+        if codeish:
+            return (
+                "TOOL_ERROR python/code must be scripts/<name>.py — "
+                "not content.md (office draft path)"
+            )
     if raw.startswith("downloads/"):
         ext = Path(raw).suffix.lower()
         if ext in _BINARY_DELIVER_EXTS:
@@ -703,12 +960,28 @@ def workspace_write(
         dest = root / "downloads" / name
         rel = f"downloads/{name}"
         deliver = True
+    elif raw.startswith("output/"):
+        # Keep under output/ so harvest picks it up (do not collapse into scripts/).
+        parts = [p for p in raw.split("/")[1:] if p and p not in (".", "..")]
+        if not parts:
+            return "TOOL_ERROR output/ path needs a filename"
+        safe_parts = [_safe_name(parts[-1], allowed_exts=_WRITE_EXTS)]
+        if len(parts) > 1:
+            safe_dirs = [
+                re.sub(r"[^\w.\-]+", "_", d)[:64] for d in parts[:-1]
+            ]
+            safe_parts = safe_dirs + safe_parts
+        dest = root / "output"
+        for d in safe_parts[:-1]:
+            dest = dest / d
+        dest = dest / safe_parts[-1]
+        rel = "output/" + "/".join(safe_parts)
+        deliver = True
     else:
         name = _safe_name(Path(raw).name, allowed_exts=_WRITE_EXTS)
         dest = root / "scripts" / name
         rel = f"scripts/{name}"
         deliver = False
-    text = content or ""
     if append and dest.is_file():
         try:
             prev = dest.read_text(encoding="utf-8")
@@ -743,6 +1016,11 @@ def workspace_write(
         attach = payload.get("pg_uri") or str(dest.resolve())
         payload["media_attachments"] = [attach]
         payload["hint"] = "file will be sent to the user; optional workspace_send for explicit resend"
+    elif Path(rel).suffix.lower() in {".csv", ".html", ".sql", ".json"}:
+        payload["hint"] = (
+            "NOT delivered to user (scripts/). Product files must be written to "
+            "output/ by a script via workspace_run (or workspace_write downloads/|output/)."
+        )
     return json.dumps(payload, ensure_ascii=False)
 
 
@@ -994,6 +1272,10 @@ def workspace_run(
     except ValueError as exc:
         raise ValueError("run only allowed for scripts/*") from exc
     ext = target.suffix.lower()
+    if ext == ".md":
+        raise ValueError(
+            "cannot workspace_run .md — save code as scripts/<name>.py and run that"
+        )
     if ext not in _RUN_EXTS and ext != ".sh" and ext not in _CXX_EXTS:
         raise ValueError("only .py / .js / .mjs / .ts / .sh / .c / .cc / .cpp / .cxx")
     timeout = _clip_run_timeout(timeout_sec, chat_max=chat_max)
@@ -1290,8 +1572,10 @@ def build_workspace_tools(
     @tool("workspace_write")
     def workspace_write_(filename: str, content: str, append: bool = False) -> str:
         """Write text file. downloads/name.ext for user deliverables (auto-sent).
-        scripts/name.ext for code/drafts/JSON. Prefer chunks ≤2k with append=true for long drafts
-        (scripts/content.md, scripts/state.json). Rejects .pdf/.docx/.xlsx — use office-docs + workspace_run."""
+        scripts/name.ext for code/drafts/JSON. For CSV/ETL: create SHORT skeleton first
+        (≤1.5k), then append=true chunks (one table/function per call). Never put
+        multi-CSV generators into one call — JSON will break. Rejects .pdf/.docx/.xlsx
+        — use office-docs + workspace_run."""
         try:
             return workspace_write(
                 uid,

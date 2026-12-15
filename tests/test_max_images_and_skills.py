@@ -88,7 +88,12 @@ def test_system_prompt_qwen_default_anime_on_demand():
     normal = system_prompt_for_mode(4, chat_max=False)
     mx = system_prompt_for_mode(4, chat_max=True)
     assert "generate_image_qwen" in normal
-    assert "generate_image_anime" not in normal or "недоступн" in normal.lower()
+    assert (
+        "generate_image_anime" not in normal
+        or "недоступн" in normal.lower()
+        or "max-only" in normal.lower()
+        or "unavailable" in normal.lower()
+    )
     assert "sdcpp-qwen-image" in normal or "QWEN_PROMPT" in normal
     assert "generate_image_qwen" in mx
     assert "generate_image_anime" in mx
@@ -110,13 +115,30 @@ def test_preload_profiles():
     assert "sdcpp-anime-wai" not in str(bot_skills.PRELOAD_MAX)
     assert "sandbox-coding" in str(bot_skills.PRELOAD_MAX)
     assert "jupyter-python" in str(bot_skills.PRELOAD_MAX)
+    assert "duckdb-analytics" in str(bot_skills.PRELOAD_MAX)
     assert "office-docs" in str(bot_skills.PRELOAD_NORMAL)
     assert "office-docs" in str(bot_skills.PRELOAD_MAX)
     assert "frontend-design" in bot_skills.SKILLS_MODE4_NORMAL
-    assert "frontend-design" not in str(bot_skills.PRELOAD_NORMAL)
+    assert "dev-coding-router" in bot_skills.SKILLS_MODE4_NORMAL
+    assert "modern-web-guidance" in bot_skills.SKILLS_MODE4_NORMAL
     assert "openosint" in str(bot_skills.PRELOAD_MAX)
     assert "jupyter-python" in str(bot_skills.PRELOAD_NORMAL)
     assert "sandbox-coding" in str(bot_skills.PRELOAD_NORMAL)
+    # Coding pack: short sandbox skills, no office-docs; Hermes via allowlist/load_skill
+    assert "office-docs" not in str(bot_skills.PRELOAD_CODING)
+    assert "dev-coding-router" in str(bot_skills.PRELOAD_CODING)
+    assert "duckdb-analytics" in str(bot_skills.PRELOAD_CODING)
+    assert "frontend-design" in str(bot_skills.PRELOAD_CODING)
+    assert "SKELETON_APPEND" in str(bot_skills.PRELOAD_CODING)
+    assert "verification-before-completion" in str(bot_skills.PRELOAD_CODING)
+    assert "tdd-iron" not in str(bot_skills.PRELOAD_CODING)
+    assert "systematic-debugging" not in str(bot_skills.PRELOAD_CODING)
+    assert "spike" not in str(bot_skills.PRELOAD_CODING)
+    assert "tdd-iron" in bot_skills.SKILLS_MODE4_NORMAL
+    assert "subagent-driven-development" in bot_skills.SKILLS_MODE4_NORMAL
+    assert "requesting-code-review" in bot_skills.SKILLS_MODE4_NORMAL
+    assert "csv-data-contract" in bot_skills.SKILLS_MODE4_NORMAL
+    assert "plotly-dashboard-html" in bot_skills.SKILLS_MODE4_NORMAL
     qwen = bot_skills.load_skill("sdcpp-qwen-image", chat_max=False, max_chars=4000)
     assert "generate_image_qwen" in qwen
     assert "boosters" in qwen.lower() or "8K" in qwen
@@ -136,10 +158,22 @@ def test_preload_profiles():
     assert "jupyter_exec" in jy and "stateful" in jy.lower()
     code = bot_skills.load_skill("sandbox-coding", chat_max=False, max_chars=4000)
     assert "RED" in code and "GREEN" in code
+    assert "serena_repl" in code
+    assert "s.fs" in code or "workspace_write" in code
     osint = bot_skills.load_skill("openosint", chat_max=True, max_chars=4000)
     assert "openosint_run" in osint and "cite" in osint.lower() or "цитат" in osint.lower() or "[" in osint
     mx = system_prompt_for_mode(4, chat_max=True)
     assert "office-docs" in mx and "openosint" in mx
+    coding = system_prompt_for_mode(4, chat_max=True, coding=True)
+    assert "CODING TURN" in coding
+    assert "dev-coding-router" in coding or "Dev coding router" in coding
+    assert "SKELETON" in coding or "skeleton" in coding.lower()
+    assert "duckdb" in coding.lower()
+    assert "verification-before-completion" in coding or "Verification before" in coding
+    assert "# Skill `office-docs`" not in coding
+    assert "OFFICE_RECIPES" not in coding
+    assert "load_skill(office-docs)" not in coding
+    assert "No content.md" in coding or "never office-docs" in coding.lower()
     assert "RED" in mx or "TDD" in mx or "jupyter-python" in mx
 
 

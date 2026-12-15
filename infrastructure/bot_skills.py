@@ -37,8 +37,20 @@ SKILLS_MODE4_NORMAL = (
     "duckdb-analytics",
     "sdcpp-qwen-image",
     "sandbox-coding",
+    "dev-coding-router",
+    "agent-tool-discipline",
+    "verification-before-completion",
+    "csv-data-contract",
+    "plotly-dashboard-html",
+    "tdd-iron",
+    "systematic-debugging",
+    "spike",
+    "simplify-code",
+    "requesting-code-review",
+    "subagent-driven-development",
     "office-docs",
     "frontend-design",
+    "modern-web-guidance",
 )
 SKILLS_MODE4_MAX = SKILLS_MODE4_NORMAL + ("sdcpp-anime-wai", "openosint")
 
@@ -51,6 +63,7 @@ PRELOAD_NORMAL = (
     "office-docs",
     "jupyter-python",
     "sandbox-coding",
+    "duckdb-analytics",
 )
 # Real skill bodies preloaded; anime only via load_skill on explicit anime/NSFW ask
 PRELOAD_MAX = (
@@ -61,11 +74,26 @@ PRELOAD_MAX = (
     ("sdcpp-qwen-image", "QWEN_PROMPT_CRAFT.md"),
     "sandbox-coding",
     "jupyter-python",
+    "duckdb-analytics",
     "office-docs",
     ("office-docs", "OFFICE_RECIPES.md"),
     "openosint",
     ("openosint", "workflows.md"),
 )
+# Coding/ETL: short preload (budget). Hermes packs stay on allowlist via load_skill.
+PRELOAD_CODING = (
+    "dev-coding-router",
+    "agent-tool-discipline",
+    "sandbox-coding",
+    ("sandbox-coding", "SKELETON_APPEND.md"),
+    "verification-before-completion",
+    "jupyter-python",
+    "duckdb-analytics",
+    "frontend-design",
+    "telegram-web-research",
+    ("telegram-web-research", "SEARXNG_QUERY.md"),
+)
+PRELOAD_CODING_MAX = PRELOAD_CODING
 
 
 def skills_root() -> Path:

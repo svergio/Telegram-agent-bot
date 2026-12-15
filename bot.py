@@ -97,11 +97,15 @@ def main():
             logger.exception("pending turn recovery failed")
 
     def _tg_http() -> HTTPXRequest:
+        # PTB uses media_write_timeout (default 20s) for sendPhoto/sendDocument.
+        # That was too tight on VDS: TimedOut on retries, then the turn hung.
         return HTTPXRequest(
             connect_timeout=30.0,
-            read_timeout=30.0,
-            write_timeout=30.0,
-            pool_timeout=10.0,
+            read_timeout=120.0,
+            write_timeout=120.0,
+            media_write_timeout=180.0,
+            pool_timeout=30.0,
+            connection_pool_size=8,
         )
 
     app = (

@@ -11,9 +11,11 @@ os.environ.setdefault("HEADROOM_OFFLINE", "1")
 os.environ.setdefault("TELEGRAM_BOT_HEADROOM", "0")
 
 
-def test_image_search_prefers_images_instance_then_fallback() -> None:
+def test_image_search_prefers_images_instance_then_fallback(monkeypatch) -> None:
     from infrastructure import tools_external as ext
 
+    monkeypatch.setenv("SEARXNG_IMAGES_URL", "http://127.0.0.1:4002")
+    monkeypatch.setenv("SEARXNG_URL", "http://127.0.0.1:4000")
     calls: list[str] = []
 
     def fake_json(url: str, *, timeout: float = 45.0):
@@ -50,7 +52,8 @@ def test_image_search_registered_in_external_tools() -> None:
     assert "image_search" in default_external_tool_names()
 
 
-def test_config_helpers_images_and_scout() -> None:
+def test_config_helpers_images_and_scout(monkeypatch) -> None:
+    monkeypatch.setenv("SEARXNG_IMAGES_URL", "http://127.0.0.1:4002")
     from config import research_scout_model, searxng_images_url
 
     assert searxng_images_url().endswith(":4002") or "4002" in searxng_images_url()
@@ -62,9 +65,11 @@ def test_mode4_registers_deep_research_tool() -> None:
 
     names = {t.name for t in build_tools_for_mode(4, user_id=1, chat_id=1, backend="/tmp")}
     assert "deep_research" in names
+    assert "delegate_subagent" in names
     assert "image_search" in names
     assert "deep_research" in system_prompt_for_mode(4)
     assert "deep_research" in system_prompt_for_mode(4, chat_max=True)
+    assert "delegate_subagent" in system_prompt_for_mode(4)
 
 
 def test_resolve_scout_falls_back_when_unavailable() -> None:
@@ -223,12 +228,12 @@ def test_build_scout_tools_filters_allowlist() -> None:
     assert names == {"web_search", "workspace_write"}
 
 
-def test_searxng_images_compose_binds_4002() -> None:
+def test_searxng_images_compose_in_repo() -> None:
     from pathlib import Path
 
-    root = Path(__file__).resolve().parents[3] / "local-llm-agent" / "deploy" / "searxng-images"
-    compose = (root / "docker-compose.yml").read_text(encoding="utf-8")
-    settings = (root / "settings.yml").read_text(encoding="utf-8")
-    assert "127.0.0.1:4002:8080" in compose
+    root = Path(__file__).resolve().parents[1]
+    tools = (root / "docker" / "docker-compose.tools.yml").read_text(encoding="utf-8")
+    settings = (root / "docker" / "searxng" / "settings-images.yml").read_text(encoding="utf-8")
+    assert "searxng-images:" in tools
     assert "bing images" in settings
     assert "image_proxy: true" in settings

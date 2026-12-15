@@ -5,10 +5,13 @@ from langchain_core.messages import AIMessage, HumanMessage
 from infrastructure.agent_harness import (
     COT_CONTINUE_FALLBACK_RU,
     COT_MONOLOGUE_FALLBACK_RU,
+    OPENCODE_PLAN_INCOMPLETE_HEADER,
+    _XML_RECOVER_PAST_BUDGET,
     _drop_trailing_monologue_ai,
     _open_plan_step_titles,
     _safe_user_answer,
     looks_like_tool_intention_monologue,
+    opencode_plan_incomplete_message,
 )
 from infrastructure.tools_clarify import (
     CLARIFY_TOOL_NAME,
@@ -169,6 +172,43 @@ def test_open_plan_step_titles():
     }
     assert _open_plan_step_titles(plan) == ["Креатив", "Лого"]
     assert _open_plan_step_titles(None) == []
+
+
+def test_opencode_plan_incomplete_message_lists_open_steps():
+    plan = {
+        "steps": [
+            {"title": "Собрать данные", "status": "done"},
+            {"title": "Построить отчёт", "status": "pending"},
+            {"title": "Отправить файл", "status": "in_progress"},
+        ]
+    }
+    open_titles = _open_plan_step_titles(plan)
+    msg = opencode_plan_incomplete_message(
+        plan,
+        open_titles,
+        workspace_summary="downloads/x.csv\t12B",
+    )
+    assert msg.startswith(OPENCODE_PLAN_INCOMPLETE_HEADER)
+    assert "Собрать данные" in msg
+    assert "Построить отчёт" in msg
+    assert "Отправить файл" in msg
+    assert "OpenCode Loop" in msg
+    assert "pending" in msg.lower() or "Next pending" in msg or "Построить" in msg
+    assert "serena_repl" in msg or "workspace_write" in msg or "workspace_run" in msg
+    assert "plan_update_" in msg
+    assert "downloads/x.csv" in msg
+    assert "Do NOT" in msg
+
+
+def test_xml_recover_past_budget_includes_opencode_tools():
+    for name in (
+        "serena_repl",
+        "delegate_subagent",
+        "workspace_send",
+        "jupyter_exec",
+        "duckdb_query",
+    ):
+        assert name in _XML_RECOVER_PAST_BUDGET
 
 
 def test_cot_continue_keyboard():

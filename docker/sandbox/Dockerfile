@@ -27,7 +27,13 @@ RUN pip install --no-cache-dir \
     python-docx \
     pypdf \
     reportlab \
-    fpdf2
+    fpdf2 \
+    duckdb \
+    plotly \
+    pytest \
+    scipy \
+    tabulate \
+    seaborn
 
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
 

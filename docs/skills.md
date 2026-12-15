@@ -1,6 +1,6 @@
 # Agent skills
 
-Skills **вендорятся** в репозитории: `.agents/skills/<name>/SKILL.md`. Так бот самодостаточен на VPS / standalone clone без nest BibLLMsteak.
+Skills **вендорятся** в репозитории: `.agents/skills/<name>/SKILL.md`. Так бот самодостаточен на VPS / standalone clone.
 
 Бот подгружает packs через `list_skills` / `load_skill` и preload в system prompt.
 

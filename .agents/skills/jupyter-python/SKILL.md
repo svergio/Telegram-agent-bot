@@ -19,10 +19,11 @@ State **persists** across calls in the same turn/session when the kernel is up. 
 |---|---|
 | Iterative math, inspect arrays, try formulas, short ETL | `jupyter_exec` (this skill) |
 | Durable homework/script with asserts the user keeps | `sandbox-coding` → `workspace_write` + `workspace_run` |
+| Multi-file create/edit/search/run in sandbox | `serena_repl` (`s.fs` / `s.edit` / `s.shell` / `s.lsp`) |
 | SQL / CSV aggregates | `duckdb-analytics` |
 | Office files | `office-docs` |
 
-Rule: if you'd open a notebook cell → Jupyter. If you need a file that exits PASS/FAIL → sandbox.
+Rule: if you'd open a notebook cell → Jupyter. If you need a file that exits PASS/FAIL → sandbox / serena.
 
 ## Workflow
 

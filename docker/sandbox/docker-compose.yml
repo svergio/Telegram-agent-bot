@@ -11,5 +11,6 @@ services:
     security_opt:
       - no-new-privileges:true
     volumes:
+      # Prefer named volume from docker/docker-compose.yml (workspace_data).
       - ../../data/tmp/workspace:/workspace
     command: ["sleep", "infinity"]

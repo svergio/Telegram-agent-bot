@@ -1,8 +1,9 @@
-# Local stack. For published images see GHCR:
+# Core stack. Tools: docker-compose.tools.yml
+#   docker compose -f docker/docker-compose.yml -f docker/docker-compose.tools.yml up -d --build
+#
+# GHCR images (optional):
 #   ghcr.io/svergio/telegram-agent-bot/bot:<edition>-<version>
 #   ghcr.io/svergio/telegram-agent-bot/web:<edition>-<version>
-#
-# EDITION=paywall|personal (build arg + default env hints)
 
 x-bot-build: &bot-build
   context: ..
@@ -17,22 +18,84 @@ x-web-build: &web-build
     EDITION: ${EDITION:-paywall}
 
 services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: adamat_bot
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d adamat_bot"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
   redis:
     image: redis:7-alpine
-    ports:
-      - "6379:6379"
+    command: ["redis-server", "--appendonly", "yes"]
     volumes:
       - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  bot-code-sandbox:
+    build: ./sandbox
+    image: telegram-agent-bot-code-sandbox:latest
+    container_name: bot-code-sandbox
+    restart: unless-stopped
+    network_mode: "none"
+    mem_limit: 2g
+    cpus: 2.0
+    pids_limit: 256
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - workspace_data:/workspace
+    command: ["sleep", "infinity"]
 
   bot:
     build: *bot-build
     env_file:
       - ../.env
     environment:
-      REDIS_URL: redis://redis:6379/0
       BOT_EDITION: ${EDITION:-paywall}
+      DATABASE_URL: postgresql://adamat_app:adamat@postgres:5432/adamat_bot
+      DATABASE_ADMIN_URL: postgresql://postgres:${POSTGRES_PASSWORD:-postgres}@postgres:5432/adamat_bot
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      REDIS_URL: redis://redis:6379/0
+      TELEGRAM_BOT_WORKSPACE_DIR: /workspace
+      CODE_SANDBOX_CONTAINER: bot-code-sandbox
+      CODE_SANDBOX_AUTO_START: "0"
+      SEARXNG_URL: http://searxng:8080
+      SEARXNG_IMAGES_URL: http://searxng-images:8080
+      SCRAPLING_MCP_URL: http://scrapling:8000/mcp
+      SCRAPLING_MCP_AUTH_TOKEN: ${SCRAPLING_MCP_AUTH_TOKEN:-docker-scrapling-token}
+      PLAYWRIGHT_MCP_URL: http://playwright-mcp:8931/mcp
+      JUPYTER_MCP_URL: http://jupyter-mcp:4040/mcp
+      DUCKDB_MCP_URL: http://duckdb-mcp:8000/mcp
+      OPENOSINT_URL: http://openosint:8080
+      OPENOSINT_CONTAINER: openosint
+      LOCAL_AUDIO_BACKEND: openai
+    volumes:
+      - bot_data:/app/data
+      - workspace_data:/workspace
+      - /var/run/docker.sock:/var/run/docker.sock
     depends_on:
-      - redis
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      bot-code-sandbox:
+        condition: service_started
     restart: unless-stopped
 
   web:
@@ -40,13 +103,25 @@ services:
     env_file:
       - ../.env
     environment:
-      REDIS_URL: redis://redis:6379/0
       BOT_EDITION: ${EDITION:-paywall}
+      DATABASE_URL: postgresql://adamat_app:adamat@postgres:5432/adamat_bot
+      DATABASE_ADMIN_URL: postgresql://postgres:${POSTGRES_PASSWORD:-postgres}@postgres:5432/adamat_bot
+      REDIS_URL: redis://redis:6379/0
+      BOT_RESTART_SCRIPT: scripts/restart_bot.sh
+    volumes:
+      - bot_data:/app/data
+      - /var/run/docker.sock:/var/run/docker.sock
     ports:
       - "${ADMIN_PORT:-8088}:8088"
     depends_on:
-      - redis
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     restart: unless-stopped
 
 volumes:
+  postgres_data:
   redis_data:
+  bot_data:
+  workspace_data:

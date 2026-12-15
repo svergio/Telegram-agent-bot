@@ -2,8 +2,8 @@ python-telegram-bot>=21.0
 python-dotenv>=1.0.0
 groq>=0.4.0
 httpx>=0.25.0
-redis>=5.0.0
-psycopg[binary,pool]>=3.3.9
+redis>=8.2.0
+psycopg[binary,pool]>=3.3.10
 fastapi>=0.165.2
 uvicorn[standard]>=0.27.0
 jinja2>=3.1.0
@@ -14,10 +14,13 @@ langchain-core>=1.0.0
 langchain-openai>=0.3.0
 mcp>=2.3.0
 
-# Keep torch<=2.5.1 for gigaam; transformers 5.x disables that torch and raises NameError: nn
-torch>=2.4.0,<=2.5.1
+# CPU torch for sentence-transformers (user memory RAG). Install via Dockerfile index URL.
+torch>=2.4.0
 transformers>=4.44.0,<5
 sentence-transformers>=3.0.0,<6
 Pillow>=10.0.0
 headroom-ai>=0.45.0
-gigaam>=0.1.0
+python-docx>=1.1.0
+openpyxl>=3.1.0
+pypdf>=4.0.0
+certifi>=2024.0.0
