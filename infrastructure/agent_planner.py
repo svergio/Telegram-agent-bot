@@ -3,11 +3,96 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
+import re
 import threading
 import uuid
+from pathlib import Path
 from typing import Any, Callable  # noqa: F401 — Any used in signatures
 
 log = logging.getLogger(__name__)
+
+_EVIDENCE_PATH_RE = re.compile(
+    r"(?:downloads|scripts|output)/[^\s\"'`<>\]\)]+",
+    re.IGNORECASE,
+)
+_EVIDENCE_PRODUCT_PATH_RE = re.compile(
+    r"(?:downloads|output)/[^\s\"'`<>\]\)]+",
+    re.IGNORECASE,
+)
+_EVIDENCE_PASS_RE = re.compile(
+    r"(?:workspace_run|pytest|unittest|\bPASS\b|exit_code\s*[:=]?\s*0|"
+    r"\bexit\s*[:=]?\s*0\b|\bok\s*[:=]\s*true\b)",
+    re.IGNORECASE,
+)
+_MIN_EVIDENCE_FILE_BYTES = 1
+_BANNED_EVIDENCE_NAMES = frozenset({"content.md"})
+_BANNED_EVIDENCE_PREFIXES = ("inbox/",)
+
+
+def evidence_satisfies_done(
+    user_id: int | str,
+    evidence: str,
+    *,
+    data_dir: Path | None = None,
+    require_product_dirs: bool = True,
+) -> tuple[bool, str]:
+    """Filesystem-truth for plan_update_ done: real path on disk (not bare PASS).
+
+    When require_product_dirs (default), only downloads/|output/ count — scripts/
+    alone is not enough to mark a deliverable step done.
+    """
+    ev = (evidence or "").strip()
+    if not ev:
+        return False, "empty evidence — pass a path under downloads/|output/"
+    path_re = _EVIDENCE_PRODUCT_PATH_RE if require_product_dirs else _EVIDENCE_PATH_RE
+    paths = [m.rstrip(".,);:") for m in path_re.findall(ev)]
+    if not paths:
+        # scripts/ mentioned but product dirs required
+        if require_product_dirs and _EVIDENCE_PATH_RE.search(ev):
+            return (
+                False,
+                "evidence must be under downloads/|output/ (scripts/ alone is not a deliverable)",
+            )
+        if _EVIDENCE_PASS_RE.search(ev):
+            return (
+                False,
+                "PASS/workspace_run alone is not enough — include path "
+                "downloads/|output/… that exists on disk",
+            )
+        return (
+            False,
+            "need existing path under downloads/|output/ in evidence",
+        )
+    try:
+        from infrastructure.tools_workspace import ensure_workspace
+
+        root = ensure_workspace(user_id, data_dir=data_dir)
+    except Exception as exc:  # noqa: BLE001
+        return False, f"workspace unavailable: {exc}"
+    found: list[str] = []
+    missing: list[str] = []
+    banned: list[str] = []
+    for rel in paths:
+        rel_n = rel.lstrip("./")
+        low = rel_n.lower()
+        if low.startswith(_BANNED_EVIDENCE_PREFIXES) or Path(rel_n).name.lower() in _BANNED_EVIDENCE_NAMES:
+            banned.append(rel_n)
+            continue
+        p = (root / rel_n).resolve()
+        try:
+            p.relative_to(root.resolve())
+        except ValueError:
+            missing.append(rel_n)
+            continue
+        if p.is_file() and p.stat().st_size >= _MIN_EVIDENCE_FILE_BYTES:
+            found.append(rel_n)
+        else:
+            missing.append(rel_n)
+    if found:
+        return True, found[0]
+    if banned and not missing:
+        return False, f"banned evidence paths (not content.md/inbox): {banned}"
+    return False, f"paths not on disk or empty: {missing or banned}"
 
 _LOCK = threading.Lock()
 _PLANS: dict[str, dict[str, Any]] = {}
@@ -240,7 +325,9 @@ def verify_plan_completion_with_jev(
     draft_answer: str = "",
     trace: list[dict[str, Any]] | None = None,
     return_model: str = "",
+    only_step_ids: list[int] | None = None,
 ) -> dict[str, Any]:
+    """JEV only for steps the agent claimed done (plan_update_), not every write."""
     plan = get_plan(user_id, turn_id=turn_id)
     if not plan:
         return {"disabled": True, "ok": True, "failed_steps": []}
@@ -252,6 +339,7 @@ def verify_plan_completion_with_jev(
         format_trace_for_jev(trace),
         draft_answer,
         return_model=return_model,
+        only_step_ids=only_step_ids,
     )
 
 
@@ -261,34 +349,21 @@ def apply_jev_plan_scores(
     *,
     turn_id: str = "",
 ) -> dict[str, Any] | None:
-    """Mark confirmed steps done from JEV scores / whole-plan ok."""
+    """Reopen agent-claimed done steps that JEV rejected. Never auto-mark pending→done."""
     if not isinstance(plan_gate, dict) or plan_gate.get("disabled"):
         return get_plan(user_id, turn_id=turn_id)
     plan = get_plan(user_id, turn_id=turn_id)
     if not plan:
         return None
-    scores = plan_gate.get("step_scores") or {}
     failed = {int(x) for x in (plan_gate.get("failed_steps") or [])}
-    steps = list(plan.get("steps") or [])
-    whole_ok = bool(plan_gate.get("ok")) and not failed
-    for i, step in enumerate(steps):
-        if i in failed:
-            continue
-        st = str(step.get("status") or "").strip().lower()
-        if st == "done":
-            continue
-        try:
-            score = float(scores.get(str(i))) if scores.get(str(i)) is not None else None
-        except (TypeError, ValueError):
-            score = None
-        if whole_ok or (score is not None and score >= 0.5):
-            plan_update(
-                user_id,
-                i,
-                "done",
-                evidence="jev_plan_gate",
-                turn_id=turn_id,
-            )
+    for i in failed:
+        plan_update(
+            user_id,
+            i,
+            "pending",
+            evidence="jev_rejected_done_claim",
+            turn_id=turn_id,
+        )
     return get_plan(user_id, turn_id=turn_id)
 
 
@@ -311,6 +386,7 @@ def build_plan_tools(
     turn_id: str = "",
     task: str = "",
     on_change: Callable[[dict[str, Any]], None] | None = None,
+    data_dir: Path | None = None,
 ) -> list[Any]:
     try:
         from langchain_core.tools import tool
@@ -320,6 +396,7 @@ def build_plan_tools(
     uid = int(user_id)
     tid = (turn_id or "").strip()
     task_s = (task or "").strip()
+    ddir = data_dir
     if on_change is not None:
         set_plan_change_hook(on_change)
 
@@ -328,10 +405,12 @@ def build_plan_tools(
         """Create/replace the solution checklist for a hard multi-step user task.
         steps = milestones of SOLVING the problem itself (algorithm, cases, proof),
         not meta process («write file», «run sandbox», «answer user»).
-        When ≥2 independent research/writing/coding workstreams exist, steps MUST
-        literally include 'delegate_subagent(role=research|write|code)' — then CALL
-        that tool. serena_repl is not a substitute. Parent keeps images/deep_research/
-        final reply. Rewrite via plan_write_ again if scope grows."""
+        When ≥2 independent parallel research/writing/coding workstreams exist,
+        steps SHOULD literally include 'delegate_subagent(role=research|write|code)'
+        — then CALL that tool. serena_repl remains the preferred multi-file editor
+        for sequential parent work (children also have serena). Use BOTH for their
+        roles. Parent keeps images/deep_research/final reply. Rewrite via
+        plan_write_ again if scope grows."""
         if isinstance(steps, str):
             try:
                 parsed = json.loads(steps)
@@ -343,25 +422,60 @@ def build_plan_tools(
         plan = plan_write(uid, steps_list, turn_id=tid, task=task_s)
         out = _compact_plan_status(plan)
         joined = " ".join(str(s) for s in steps_list).lower()
-        if len(steps_list) >= 3 and "delegate_subagent" not in joined:
+        parallel_hints = sum(
+            1
+            for token in (
+                "research",
+                "write",
+                "code",
+                "schema",
+                "seed",
+                "html",
+                "ads",
+                "parallel",
+                "workstream",
+            )
+            if token in joined
+        )
+        if (
+            len(steps_list) >= 3
+            and "delegate_subagent" not in joined
+            and parallel_hints >= 2
+        ):
             out["nudge"] = (
-                "HARD multi-step plan without delegate_subagent steps. "
-                "Rewrite plan_write_ to assign research/write/code workstreams to "
-                "delegate_subagent(role=...), then CALL that tool — do not solo via "
-                "serena_repl/workspace_*."
+                "Plan looks like ≥2 independent parallel workstreams without "
+                "delegate_subagent(role=research|write|code). Name those steps and "
+                "CALL delegate_subagent. Keep serena_repl / workspace_* for "
+                "sequential multi-file editing — use BOTH appropriately."
             )
         return json.dumps(out, ensure_ascii=False)
 
     @tool
     def plan_update_(step_id: int, status: str, evidence: str = "") -> str:
         """Mark a solution-checklist step pending|in_progress|done|failed.
-        evidence: short proof (e.g. test output / key invariant), not «I wrote a file»."""
-        plan = plan_update(uid, int(step_id), status, evidence=evidence, turn_id=tid)
+        Call done ONLY when that milestone is finished with real evidence
+        (file path on disk under downloads/|scripts/|output/ OR PASS/exit_code 0).
+        Empty or prose-only evidence is rejected — step stays pending.
+        evidence: path and/or test PASS, not «I will write a file»."""
+        st = str(status or "").strip().lower()
+        if st == "done":
+            ok_ev, detail = evidence_satisfies_done(uid, evidence, data_dir=ddir)
+            if not ok_ev:
+                return (
+                    f"TOOL_ERROR plan_update_: cannot mark done — {detail}. "
+                    "Create the file first (workspace_write/serena_repl), then "
+                    "plan_update_(id, 'done', evidence='downloads/foo.csv') "
+                    "or evidence with PASS/exit_code 0 from workspace_run."
+                )
+        plan = plan_update(uid, int(step_id), st, evidence=evidence, turn_id=tid)
         if not plan:
             return json.dumps({"ok": False, "error": "no active plan"}, ensure_ascii=False)
-        return json.dumps(
-            _compact_plan_status(plan, step_id=int(step_id)),
-            ensure_ascii=False,
-        )
+        out = _compact_plan_status(plan, step_id=int(step_id))
+        if st == "done":
+            out["jev_note"] = (
+                "done claim recorded with disk/PASS evidence; JEV may still reopen "
+                "weak claims. Weak evidence → step reopens to pending."
+            )
+        return json.dumps(out, ensure_ascii=False)
 
     return [plan_write_, plan_update_]

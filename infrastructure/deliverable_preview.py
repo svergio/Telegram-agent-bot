@@ -63,7 +63,35 @@ _CODE_DATA_NEGATE_RE = re.compile(
     r"dim_\w*|fact_\w*|streamlit|dbt|airflow|"
     r"sandbox|пайплайн|pipeline|скрипт\w*|код\w*|"
     r"jupyter|dataframe|staging|marts?|"
-    r"data\s+platform|enterprise\s+data"
+    r"data\s+platform|enterprise\s+data|"
+    r"plotly|dashboard\.html|transform\.py|transactions\.csv|"
+    r"analytics\.csv|data_quality|csv|pandas|pytest|"
+    r"визуализац\w*|график\w*|тест\w*"
+    r")\b"
+)
+
+_FILE_ARTIFACT_RE = re.compile(
+    r"(?i)(?:"
+    # dirs: no trailing \b after / (broke «положи в output/»)
+    r"(?:downloads|output)/|"
+    r"\.(?:csv|sql|html|json|py|js|ts|md|xlsx|docx|pdf)\b|"
+    r"dashboard\.html|"
+    r"артефакт\w*|витрин\w*|выгруз\w*|прикрепи|вложен\w*|"
+    r"файл\w*\s+в\s+(?:downloads|output)|"
+    r"положи\s+в\s+(?:downloads|output)|"
+    r"(?:файл\w*|выгруз\w*|положи|пришли|выдай|создай|сгенерируй|скинь|прикреп\w*)"
+    r".{0,40}\b(?:csv|sql|html|json|py|js|ts)\b|"
+    r"\b(?:csv|sql|html|json)\b.{0,40}"
+    r"(?:файл\w*|выгруз\w*|положи|пришли|выдай|создай|сгенерируй)"
+    r")"
+)
+_DASHBOARD_ARTIFACT_RE = re.compile(
+    r"(?i)\b(?:дашборд\w*|dashboard|визуализ\w*|plotly)\b"
+)
+_LANG_FILE_CUE_RE = re.compile(
+    r"(?i)\b(?:"
+    r"python|javascript|typescript|\.py\b|\.js\b|\.ts\b|fastapi|"
+    r"скрипт\w*|pytest|sandbox|pipeline|пайплайн|etl|sql|jupyter"
     r")\b"
 )
 
@@ -81,7 +109,7 @@ _OFFICE_NEGATE_RE = re.compile(
 
 _HARNESS_BLOCK_RE = re.compile(
     r"(?is)\[(?:cot_continue|Harness|Deliverable\s+Gate|JEV\s+Plan\s+Gate|"
-    r"Sandbox\s+Gate|planner|clarify)\][^\[]*"
+    r"Sandbox\s+Gate|planner|clarify|CODING\s+TASK|MEDIA\s+TASK)\][^\[]*"
 )
 
 
@@ -102,6 +130,19 @@ def office_intent(task: str) -> bool:
     if _CODE_DATA_NEGATE_RE.search(cleaned) and not _EXPLICIT_OFFICE_FILE_RE.search(cleaned):
         return False
     return True
+
+
+def file_artifact_intent(task: str) -> bool:
+    """True when the user asked for real files (CSV/SQL/HTML/PY/…) not chat-only."""
+    cleaned = strip_harness_task_noise(task or "")
+    if not cleaned:
+        return False
+    if _FILE_ARTIFACT_RE.search(cleaned):
+        return True
+    # dashboard/viz alone is weak; require a language/coding cue too
+    if _DASHBOARD_ARTIFACT_RE.search(cleaned) and _LANG_FILE_CUE_RE.search(cleaned):
+        return True
+    return False
 
 
 def _truncate(text: str, limit: int = _PREVIEW_MAX) -> str:
@@ -415,6 +456,12 @@ def heuristic_deliverable_check(
     if office_ok and len(text) > 1200:
         reasons.append("chat_essay_despite_file")
 
+    want_files = file_artifact_intent(task_s) and not want_office
+    if want_files and not any_ok and not paths:
+        reasons.append("artifact_intent_no_file")
+    if want_files and not any_ok and not paths and len(text) > 400:
+        reasons.append("essay_without_artifacts")
+
     ok = not reasons
     feedback = ""
     if not ok:
@@ -422,12 +469,20 @@ def heuristic_deliverable_check(
         if "office_intent_no_file" in reasons or "office_wall_of_text_no_file" in reasons:
             bits.append(
                 "Нужен реальный файл в downloads/ (.docx/.xlsx/.pdf): "
-                "TWO-STEP content.md кусками ≤2k → короткий build_*.py → workspace_run."
+                "TWO-STEP content.md (нормальные секции ≤~12k) → короткий build_*.py → "
+                "workspace_run."
             )
         if "office_file_broken" in reasons:
             bits.append("Файл битый/пустой — пересобери бинарник через workspace_run.")
         if "chat_essay_despite_file" in reasons:
             bits.append("В чат только краткое резюме 2–4 предложения + имя файла.")
+        if "artifact_intent_no_file" in reasons or "essay_without_artifacts" in reasons:
+            bits.append(
+                "Нужны файлы в downloads/|output/ (CSV/SQL/HTML/PY/JSON) — не текстовый "
+                "отчёт вместо артефактов. CSV/данные: skeleton→append ≤1.5k за вызов; "
+                "один модуль кода ≤~8k (hard ~16k) через workspace_write/serena_repl, "
+                "потом workspace_run; plan_update_ только с path evidence на диске."
+            )
         if "tool_json_overflow" in reasons or "xml_tool_dump" in reasons:
             bits.append("Не пихай весь документ в один tool-arg; исправь доставку файла.")
         if "tool_intention_monologue" in reasons or "meta_report_only" in reasons:

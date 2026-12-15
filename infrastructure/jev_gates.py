@@ -413,43 +413,65 @@ def jev_verify_plan(
     draft_answer: str,
     *,
     return_model: str = "",
+    only_step_ids: list[int] | None = None,
 ) -> dict[str, Any]:
+    """Verify agent CLAIMS that steps are done — not invent completion for pending work.
+
+    Pass ``only_step_ids`` (usually steps the agent just marked done via plan_update_).
+    When omitted, only steps already status=done are scored; pending are ignored.
+    """
     from infrastructure import jev_client
 
     if not jev_client.jev_enabled() or not steps:
         return {"disabled": True, "ok": True, "failed_steps": []}
 
+    if only_step_ids is not None:
+        check_ids = sorted(
+            {
+                int(i)
+                for i in only_step_ids
+                if 0 <= int(i) < min(12, len(steps))
+            }
+        )
+    else:
+        check_ids = [
+            i
+            for i, step in enumerate(steps[:12])
+            if str(step.get("status") or "").strip().lower() == "done"
+        ]
+    if not check_ids:
+        return {
+            "disabled": True,
+            "ok": True,
+            "failed_steps": [],
+            "skipped": "no_claimed_done_steps",
+        }
+
     state_lines = [
         f"User task:\n{(user_task or '')[:2000]}",
-        "Plan steps:",
+        "Plan steps (agent CLAIMED done — verify TRACE evidence only for those):",
     ]
     for i, step in enumerate(steps[:12]):
         title = str(step.get("title") or step.get("text") or f"step {i}")
         status = str(step.get("status") or "pending")
         evidence = str(step.get("evidence") or "")[:200]
-        state_lines.append(f"[{i}] status={status} title={title}\nevidence={evidence}")
+        flag = " CLAIMED_DONE" if i in check_ids else ""
+        state_lines.append(
+            f"[{i}] status={status}{flag} title={title}\nevidence={evidence}"
+        )
     state_lines.append(f"TRACE:\n{(trace_text or '')[:3500]}")
-    state_lines.append(f"DRAFT_ANSWER:\n{(draft_answer or '')[:1500]}")
-    questions: dict[str, Any] = {
-        "goal_satisfied": {
-            "type": "noul",
-            "instructions": "Is the original user task fully solved based on TRACE + DRAFT_ANSWER?",
-            "criteria": {
-                "true": "Goal satisfied with evidence",
-                "false": "Goal not fully solved",
-            },
-        }
-    }
-    for i, _ in enumerate(steps[:12]):
+    state_lines.append(f"DRAFT_ANSWER:\n{(draft_answer or '')[:800]}")
+    questions: dict[str, Any] = {}
+    for i in check_ids:
         questions[f"step_{i}_done"] = {
             "type": "noul",
             "instructions": (
-                f"Is plan step [{i}] confirmed by real tool TRACE results "
-                "(not just promised in DRAFT_ANSWER)?"
+                f"Agent claimed plan step [{i}] is DONE. Is that confirmed by real "
+                "tool TRACE results (files written, tests PASS), not just prose?"
             ),
             "criteria": {
                 "true": "Confirmed by TRACE evidence",
-                "false": "Missing evidence or skipped",
+                "false": "Claim not backed by TRACE — reopen step",
             },
         }
 
@@ -463,17 +485,16 @@ def jev_verify_plan(
     answers = resp.get("answers") or {}
     failed: list[int] = []
     scores: dict[str, float] = {}
-    for i, _ in enumerate(steps[:12]):
+    for i in check_ids:
         val = _noul(answers, f"step_{i}_done", 1.0)
         scores[str(i)] = val
         if val < 0.5:
             failed.append(i)
-    goal = _noul(answers, "goal_satisfied", 1.0)
     return {
         "disabled": False,
-        "ok": not failed and goal >= 0.5,
+        "ok": not failed,
         "failed_steps": failed,
-        "goal_satisfied": goal,
+        "checked_steps": check_ids,
         "step_scores": scores,
         "phase": meta,
     }

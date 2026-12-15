@@ -109,20 +109,23 @@ def test_plan_gotovo_only_when_all_done():
     assert any("Готово" in (t or "") for t in edits)
 
 
-def test_apply_jev_plan_scores_marks_done():
+def test_apply_jev_plan_scores_only_reopens_failed_claims():
     from infrastructure import agent_planner
 
     agent_planner.plan_clear(77, turn_id="t-auto")
     agent_planner.plan_write(77, ["A", "B", "C"], turn_id="t-auto", task="task")
+    agent_planner.plan_update(77, 0, "done", evidence="ok", turn_id="t-auto")
+    agent_planner.plan_update(77, 2, "done", evidence="weak", turn_id="t-auto")
     gate = {
         "disabled": False,
         "ok": False,
         "failed_steps": [2],
-        "step_scores": {"0": 0.9, "1": 0.8, "2": 0.1},
+        "step_scores": {"0": 0.9, "2": 0.1},
     }
     plan = agent_planner.apply_jev_plan_scores(77, gate, turn_id="t-auto")
     assert plan is not None
+    # Never auto-mark pending B as done; only reopen rejected claim C.
     assert plan["steps"][0]["status"] == "done"
-    assert plan["steps"][1]["status"] == "done"
-    assert plan["steps"][2]["status"] != "done"
+    assert plan["steps"][1]["status"] == "pending"
+    assert plan["steps"][2]["status"] == "pending"
     agent_planner.plan_clear(77, turn_id="t-auto")

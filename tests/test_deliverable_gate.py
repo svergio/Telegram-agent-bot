@@ -6,7 +6,7 @@ import pytest
 
 
 def test_office_intent() -> None:
-    from infrastructure.deliverable_preview import office_intent
+    from infrastructure.deliverable_preview import office_intent, strip_harness_task_noise
 
     assert office_intent("сделай мини-реферат в docx")
     assert office_intent("нужен PDF отчёт")
@@ -28,6 +28,43 @@ def test_office_intent() -> None:
         "SQL-модель: fact-таблицы + отчёт quality-layer. Streamlit dashboard."
     )
     assert office_intent("Сделай excel документ с таблицей продаж в xlsx")
+    assert not office_intent(
+        "E-Commerce Transaction Intelligence: CSV, Plotly dashboard.html, "
+        "transform.py, analytics.csv, тесты pytest, output/"
+    )
+    # [CODING TASK] ban text used to flip office_intent — must be stripped.
+    etl = "сделай ETL + 5 CSV + dashboard.html"
+    poisoned = (
+        etl
+        + "\n\n[CODING TASK] ЗАПРЕЩЕНО: office-docs, content.md как продукт, "
+        "docx/xlsx/pdf. Это не реферат."
+    )
+    assert "docx" in poisoned.lower()
+    assert "реферат" in poisoned.lower()
+    cleaned = strip_harness_task_noise(poisoned)
+    assert "docx" not in cleaned.lower()
+    assert "реферат" not in cleaned.lower()
+    assert office_intent(poisoned) is False
+    assert office_intent(etl) is False
+
+
+def test_coding_task_media_tail_stripped() -> None:
+    from infrastructure.deliverable_preview import (
+        file_artifact_intent,
+        office_intent,
+        strip_harness_task_noise,
+    )
+
+    task = (
+        "ETL + CSV + dashboard.html\n\n"
+        "[MEDIA TASK] Это реклама/медиа: черновик в scripts/content.md "
+        "docx только если явно просили"
+    )
+    cleaned = strip_harness_task_noise(task)
+    assert "MEDIA" not in cleaned
+    assert "content.md" not in cleaned
+    assert office_intent(task) is False
+    assert file_artifact_intent(task) is True
 
 
 def test_heuristic_rejects_office_without_file() -> None:
@@ -41,6 +78,29 @@ def test_heuristic_rejects_office_without_file() -> None:
     )
     assert out["ok"] is False
     assert "office_intent_no_file" in out["reasons"]
+
+
+def test_heuristic_rejects_essay_without_csv_artifacts() -> None:
+    from infrastructure.deliverable_preview import (
+        file_artifact_intent,
+        heuristic_deliverable_check,
+    )
+
+    task = (
+        "E-Commerce: сгенерируй CSV customers/products, SQL-витрину, "
+        "dashboard.html в downloads/ и output/"
+    )
+    assert file_artifact_intent(task)
+    essay = ("1. Витрина (SQL)\nКлючевая идея: payments…\n" * 40).strip()
+    out = heuristic_deliverable_check(
+        task=task,
+        answer=essay,
+        media_paths=[],
+        previews=[],
+    )
+    assert out["ok"] is False
+    assert "artifact_intent_no_file" in out["reasons"]
+    assert "essay_without_artifacts" in out["reasons"]
 
 
 def test_heuristic_rejects_wall_of_text_no_file() -> None:

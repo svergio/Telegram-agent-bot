@@ -99,6 +99,62 @@ def test_ad_image_test_prompt_needs_plan_even_if_jev_down():
     assert task_needs_plan("привет как дела", {"disabled": True})["need_plan"] is False
 
 
+def test_need_plan_bumps_max_steps(monkeypatch, tmp_path):
+    from application import mode_orchestrator as mo
+
+    captured: dict = {}
+
+    def fake_loop(**kwargs):
+        captured["max_steps"] = kwargs.get("max_steps")
+        return {
+            "ok": True,
+            "answer": "ok",
+            "trace": [],
+            "media_attachments": [],
+        }
+
+    monkeypatch.setattr(mo, "run_bot_agent_loop", fake_loop)
+    monkeypatch.setattr(
+        mo,
+        "build_tools_for_mode",
+        lambda *a, **k: [],
+    )
+    monkeypatch.setattr(
+        "infrastructure.jev_gates.jev_pre_turn_triage",
+        lambda *a, **k: {
+            "disabled": False,
+            "task_complexity": "multi_step_plan",
+            "understanding": "ok",
+        },
+    )
+
+    task = (
+        "Короче надо сделать рекламу и картинку и тест "
+        "Ваш персональный мини-агент в Telegram."
+    )
+    mo.run_agent_turn(
+        user_id=1,
+        ui_mode=4,
+        task=task,
+        chat_id=1,
+        backend=tmp_path,
+        data_dir=tmp_path / "data",
+        chat_max=False,
+    )
+    assert captured["max_steps"] == 24
+
+    mo.run_agent_turn(
+        user_id=1,
+        ui_mode=4,
+        task=task,
+        chat_id=1,
+        backend=tmp_path,
+        data_dir=tmp_path / "data",
+        chat_max=True,
+    )
+    assert captured["max_steps"] == 32
+
+
 def test_mode_tool_sets():
     tools1 = build_tools_for_mode(1, user_id=1, chat_id=1, backend="/tmp")
     names1 = {t.name for t in tools1}

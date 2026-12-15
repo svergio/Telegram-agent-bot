@@ -23,23 +23,31 @@ def test_child_tool_allowlists_exclude_heavy() -> None:
         assert "deep_research" not in names
         assert "delegate_subagent" not in names
         assert "openosint_run" not in names
-        assert "serena_repl" not in names
         assert "clarify_ask_" not in names
         assert "plan_write_" not in names
+        assert "serena_repl" in names
 
     research = {t.name for t in build_child_tools("research", user_id=1)}
     assert "web_search" in research
     assert "fetch_url" in research
+    assert "serena_repl" in research
+    assert "duckdb_query" in research
+    assert "duckdb_schema" in research
     assert "workspace_run" not in research
 
     write = {t.name for t in build_child_tools("write", user_id=1)}
     assert "workspace_write" in write
     assert "web_search" in write
+    assert "serena_repl" in write
     assert "jupyter_exec" not in write
+    assert "duckdb_query" not in write
 
     code = {t.name for t in build_child_tools("code", user_id=1)}
     assert "workspace_run" in code
     assert "jupyter_exec" in code
+    assert "serena_repl" in code
+    assert "duckdb_query" in code
+    assert "duckdb_schema" in code
 
 
 def test_resolve_child_model_rejects_inkling(monkeypatch) -> None:
@@ -61,6 +69,28 @@ def test_mode4_registers_delegate_subagent() -> None:
     prompt = system_prompt_for_mode(4)
     assert "delegate_subagent" in prompt
     assert "delegate_subagent" in system_prompt_for_mode(4, chat_max=True)
+
+
+def test_mode4_opencode_loop_prompt_keywords() -> None:
+    from application.mode_orchestrator import system_prompt_base_for_mode
+
+    for chat_max in (False, True):
+        text = system_prompt_base_for_mode(4, chat_max=chat_max)
+        assert "plan_write_" in text
+        assert "plan_update_" in text
+        assert "serena_repl" in text
+        assert "s.fs" in text and "s.edit" in text and "s.shell" in text and "s.lsp" in text
+        assert "think briefly" in text
+        assert "observe" in text.lower()
+        assert "pending" in text.lower()
+        assert "not a substitute" not in text.lower()
+        assert "OpenCode loop" in text
+        assert "skeleton" in text.lower()
+        assert "append" in text.lower()
+        assert "OFFICE vs CODE" in text or "office vs code" in text.lower()
+        assert "sandbox-coding" in text
+        assert "<tool_call>" in text
+        assert "downloads/" in text
 
 
 def test_run_subagent_returns_summary_json(monkeypatch) -> None:

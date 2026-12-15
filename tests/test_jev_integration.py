@@ -156,6 +156,24 @@ def test_verify_plan_marks_failed_steps():
     assert out["ok"] is False
     assert out["failed_steps"] == [1]
 
+    with (
+        patch("infrastructure.jev_client.jev_enabled", return_value=True),
+        patch("infrastructure.jev_client.ask_many", side_effect=fake_ask),
+        patch("infrastructure.jev_client.run_jev_phase", side_effect=fake_phase),
+    ):
+        skipped = jev_verify_plan(
+            "task",
+            [
+                {"title": "one", "status": "pending"},
+                {"title": "two", "status": "pending"},
+            ],
+            "TRACE tool=workspace_write",
+            "essay without closing steps",
+            return_model="qwen",
+        )
+    assert skipped.get("disabled") is True
+    assert skipped.get("skipped") == "no_claimed_done_steps"
+
 
 def test_thinking_animator_plan_checklist_render():
     edits: list[str] = []

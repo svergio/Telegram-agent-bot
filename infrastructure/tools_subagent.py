@@ -4,6 +4,7 @@ import json
 import logging
 import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
 from typing import Any, Callable
 
@@ -32,6 +33,9 @@ _ROLE_TOOL_NAMES: dict[str, frozenset[str]] = {
             "workspace_list",
             "workspace_read",
             "workspace_write",
+            "serena_repl",
+            "duckdb_query",
+            "duckdb_schema",
         }
     ),
     "write": frozenset(
@@ -45,6 +49,7 @@ _ROLE_TOOL_NAMES: dict[str, frozenset[str]] = {
             "workspace_edit",
             "workspace_state_patch",
             "workspace_send",
+            "serena_repl",
         }
     ),
     "code": frozenset(
@@ -61,33 +66,52 @@ _ROLE_TOOL_NAMES: dict[str, frozenset[str]] = {
             "workspace_bash",
             "workspace_install",
             "workspace_send",
+            "serena_repl",
+            "duckdb_query",
+            "duckdb_schema",
         }
     ),
 }
 
 _ROLE_SYSTEM: dict[str, str] = {
     "research": (
-        "You are a castrated research subagent. Find facts via web_search/fetch/scrape/browser. "
-        "Do not invent URLs. No images. No deep_research. No delegate_subagent. "
-        "Final answer: compact notes — facts, numbers, URLs. Save a workspace note if useful. "
+        "You are a research subagent. Loop: brief think -> one small tool act "
+        "(web_search/fetch/scrape/browser; serena_repl for multi-file notes; "
+        "workspace_write for a simple note; duckdb_* for structured tables) -> "
+        "observe result -> fix if wrong. Do not invent URLs. "
+        "No images. No deep_research. No delegate_subagent. "
+        "Put user-facing notes/tables in downloads/ (or output/). "
+        "Final answer: compact facts + numbers + URLs + file paths. "
         "User-facing language may be Russian when summarizing."
     ),
     "write": (
-        "You are a castrated write subagent. Draft essays/referats/long text. "
-        "Put drafts in scripts/content.md or downloads/ in ≤2k chunks; cite via fetch_url. "
+        "You are a write subagent. Loop: brief think -> one small tool act "
+        "(prefer serena_repl for multi-file/section edits; workspace_write/"
+        "workspace_edit for simple drafts) -> observe -> fix if red. "
+        "For ad/copy drafts you may use scripts/content.md; for coding/ETL parent "
+        "tasks put artifacts in downloads/|output/ as .md/.csv/.html — never treat "
+        "content.md as the coding product. Cite via fetch_url. "
         "No images. No deep_research. No delegate_subagent. "
-        "Final answer: short summary + file paths. Draft body language: Russian when the task is RU."
+        "Final answer: short summary + exact file paths. "
+        "Draft body language: Russian when the task is RU."
     ),
     "code": (
-        "You are a castrated code subagent. Write and run a small script in workspace/jupyter. "
-        "Docs via web_search/fetch only if required. Code first, then execute. "
+        "You are a code subagent. Loop: brief think -> one small tool act "
+        "(prefer serena_repl for multi-file create/edit; workspace_write for a "
+        "single simple file; then workspace_run/jupyter_exec/duckdb_* to verify) -> "
+        "observe stdout/files -> fix if red. "
+        "CSV/ETL/multi-file: skeleton ≤1.5k then append/s.edit chunks ≤1.5k — "
+        "never one giant tool-arg. Chat code is NOT a deliverable; use tools. "
+        "No content.md / office-docs as product. Docs via web_search/fetch only if required. "
         "No images. No deep_research. No delegate_subagent. "
-        "Final answer: run outcome + file paths (.py/.sql/etc under scripts/ or downloads/)."
+        "Put user artifacts in downloads/ (or output/). "
+        "Final answer: run outcome + exact file paths "
+        "(.py/.sql/.csv/.html/etc under scripts/, downloads/, or output/)."
     ),
 }
 
 _PATH_RE = re.compile(
-    r"(?:downloads|scripts|inbox)/[^\s\"'<>\]]+\.[A-Za-z0-9]{1,8}",
+    r"(?:downloads|scripts|inbox|output)/[^\s\"'<>\]]+\.[A-Za-z0-9]{1,8}",
     re.IGNORECASE,
 )
 
@@ -162,6 +186,12 @@ def build_child_tools(role: str, *, user_id: int, chat_max: bool = False) -> lis
         tools.extend(build_workspace_tools(user_id, chat_max=bool(chat_max)))
     except Exception:  # noqa: BLE001
         log.debug("workspace tools unavailable for subagent", exc_info=True)
+    try:
+        from infrastructure.tools_serena import build_serena_tools
+
+        tools.extend(build_serena_tools(user_id))
+    except Exception:  # noqa: BLE001
+        log.debug("serena tools unavailable for subagent", exc_info=True)
     return [t for t in tools if getattr(t, "name", "") in allowed]
 
 
@@ -176,6 +206,38 @@ def _extract_files(*texts: str) -> list[str]:
                 seen.add(key)
                 out.append(path)
     return out
+
+
+def _merge_fresh_downloads(
+    user_id: int,
+    *,
+    since_mtime_ns: int,
+    files: list[str],
+    media: list[str],
+) -> tuple[list[str], list[str]]:
+    try:
+        from infrastructure.tools_workspace import ensure_workspace, list_fresh_downloads
+
+        root = ensure_workspace(user_id)
+        fresh = list_fresh_downloads(root, since_mtime_ns=since_mtime_ns)
+    except Exception:  # noqa: BLE001
+        log.debug("subagent fresh downloads harvest skipped", exc_info=True)
+        return files, media
+    if not fresh:
+        return files, media
+    files_out = list(files)
+    media_out = list(media)
+    seen_files = {p.casefold() for p in files_out}
+    seen_media = {p.casefold() for p in media_out}
+    for path in fresh:
+        key = path.casefold()
+        if key not in seen_files:
+            seen_files.add(key)
+            files_out.append(path)
+        if key not in seen_media:
+            seen_media.add(key)
+            media_out.append(path)
+    return files_out, media_out
 
 
 def run_subagent(
@@ -216,6 +278,7 @@ def run_subagent(
         f"Task:\n{brief}"
     )
     timeout_sec = max(120.0, float(max_steps) * 40.0)
+    turn_start_mtime_ns = time.time_ns()
 
     def _forward(step: dict[str, Any]) -> None:
         if not isinstance(step, dict):
@@ -301,6 +364,12 @@ def run_subagent(
     for path in media:
         if path not in files:
             files.append(path)
+    files, media = _merge_fresh_downloads(
+        user_id,
+        since_mtime_ns=turn_start_mtime_ns,
+        files=files,
+        media=media,
+    )
     summary = answer[:4000]
     _emit(
         on_step,
@@ -317,6 +386,7 @@ def run_subagent(
         "files": files,
         "model": model,
         "error": result.get("error"),
+        "media_attachments": media,
     }
 
 
@@ -339,9 +409,10 @@ def build_subagent_tools(
         """Spawn a castrated subagent on the same chat model (not Inkling).
 
         Roles: research (search/scrape), write (essay/referat draft), code (sandbox script).
-        REQUIRED for hard multi-artifact jobs (≥2 independent workstreams) — do not solo
-        via serena_repl/workspace_* instead. Keep images, deep_research, plan, clarify
-        on the parent. Returns JSON: ok, role, summary, files.
+        Use for >=2 independent parallel workstreams; children have serena_repl too.
+        Parent may still edit sequentially via serena_repl/workspace_* — use BOTH
+        appropriately. Keep images, deep_research, plan, clarify on the parent.
+        Returns JSON: ok, role, summary, files.
         """
         result = run_subagent(
             role,
@@ -361,11 +432,17 @@ def build_subagent_tools(
             payload["error"] = result.get("error")
         text = json.dumps(payload, ensure_ascii=False)
         files = list(result.get("files") or [])
-        mediaish = [
-            p
-            for p in files
-            if str(p).startswith("pg://") or "downloads/" in str(p).replace("\\", "/")
-        ]
+        media_extra = [str(p) for p in (result.get("media_attachments") or []) if str(p).strip()]
+        mediaish = []
+        seen: set[str] = set()
+        for p in [*files, *media_extra]:
+            s = str(p)
+            key = s.casefold()
+            if key in seen:
+                continue
+            if s.startswith("pg://") or "downloads/" in s.replace("\\", "/") or "/output/" in s.replace("\\", "/"):
+                seen.add(key)
+                mediaish.append(s)
         if mediaish:
             return json.dumps(
                 {"text": text, "media_attachments": mediaish},

@@ -177,6 +177,13 @@ def make_chat_openai(
 ) -> Any:
     from langchain_openai import ChatOpenAI
 
+    extra.setdefault("max_retries", 1)
+    # Cap hangs that previously stacked into ~26 min clarify_resume fails.
+    if "timeout" not in extra:
+        try:
+            extra["timeout"] = min(int(provider_timeout_sec()), 180)
+        except Exception:
+            extra["timeout"] = 180
     return ChatOpenAI(
         model=model.strip(),
         **openai_client_kwargs(
