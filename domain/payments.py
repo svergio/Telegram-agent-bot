@@ -23,7 +23,8 @@ class PaymentProvider(Protocol):
     id: str
     title: str
 
-    def create_invoice(self, amount_rub: int) -> PaymentInvoice: ...
+    def create_invoice(self, amount_rub: int) -> PaymentInvoice:
+        raise NotImplementedError
 
 
 def _confirm_code() -> str:
