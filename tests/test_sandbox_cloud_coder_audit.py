@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -120,7 +119,7 @@ def test_clear_all_for_user_clears_pg_latest(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr("infrastructure.usage_tracker._pg_set_runtime", fake_set)
     monkeypatch.setattr("infrastructure.usage_tracker._pg_get_runtime", fake_get)
 
-    plan = ap.plan_write(55, ["a", "b"], turn_id="t1", task="x")
+    ap.plan_write(55, ["a", "b"], turn_id="t1", task="x")
     assert store.get(ap._runtime_latest_key(55))
     assert store.get(ap._runtime_key(55, "t1"))
     ap.clear_all_for_user(55)
@@ -149,10 +148,8 @@ def test_subagent_plan_does_not_overwrite_latest(
     monkeypatch.setattr("infrastructure.usage_tracker._pg_set_runtime", fake_set)
     monkeypatch.setattr("infrastructure.usage_tracker._pg_get_runtime", fake_get)
 
-    parent = ap.plan_write(77, ["parent"], turn_id="turn-parent", task="p")
-    child = ap.plan_write(
-        77, ["child"], turn_id="subagent-code-77-1", task="c"
-    )
+    ap.plan_write(77, ["parent"], turn_id="turn-parent", task="p")
+    ap.plan_write(77, ["child"], turn_id="subagent-code-77-1", task="c")
     latest = store.get(ap._runtime_latest_key(77))
     assert isinstance(latest, dict)
     assert latest.get("turn_id") == "turn-parent"

@@ -548,11 +548,12 @@ def clear_session(
     except Exception:
         pass
     try:
+        # Lazy import: avoid import cycle with agent_planner at module load.
         from infrastructure import agent_planner
 
         agent_planner.clear_all_for_user(user_id)
     except Exception:
-        pass
+        pass  # best-effort plan wipe; session/history already cleared above
 
 
 def compress_session_history(

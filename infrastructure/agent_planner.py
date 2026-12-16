@@ -135,6 +135,7 @@ def _is_subagent_turn(turn_id: str) -> bool:
 
 def _persist_plan(plan: dict[str, Any]) -> None:
     try:
+        # Lazy import keeps agent_planner usable without loading usage_tracker cycle at import time.
         from infrastructure.usage_tracker import _pg_set_runtime, _use_postgres
 
         if not _use_postgres(None):

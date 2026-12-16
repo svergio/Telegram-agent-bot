@@ -512,6 +512,7 @@ def run_subagent(
 
             agent_planner.plan_clear(user_id, turn_id=child_turn_id)
         except Exception:
+            # best-effort: child plan must not leak into parent :latest
             log.debug("subagent plan_clear skipped", exc_info=True)
         sem.release()
 

@@ -1012,12 +1012,12 @@ def run_agent_turn(
     except Exception:
         want_file_artifacts = False
     # Git clone/PR work lands in repos/ — do not force downloads/ artifacts.
-    if plan_flags.get("git_repo") and not want_file_artifacts:
+    if want_file_artifacts:
+        force_files = True
+    elif plan_flags.get("git_repo"):
         force_files = False
     else:
-        force_files = bool(want_file_artifacts) or (
-            bool(coding_turn) and not bool(plan_flags.get("git_repo"))
-        )
+        force_files = bool(coding_turn)
     result = run_bot_agent_loop(
         user_id=user_id,
         ui_mode=mode,
