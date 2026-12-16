@@ -66,8 +66,8 @@ def test_workspace_run_uses_docker_when_ready(tmp_path: Path, monkeypatch: pytes
     monkeypatch.setattr(ws, "_sandbox_ready", lambda: True)
     calls: list[tuple] = []
 
-    def fake_sandbox(user_id, rel_path, *, timeout, ext):
-        calls.append((user_id, rel_path, timeout, ext))
+    def fake_sandbox(user_id, rel_path, *, timeout, ext, argv=""):
+        calls.append((user_id, rel_path, timeout, ext, argv))
         return json.dumps({"ok": True, "stdout": "docker-ok", "backend": "docker"})
 
     monkeypatch.setattr(ws, "_run_script_sandbox", fake_sandbox)

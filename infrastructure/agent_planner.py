@@ -12,16 +12,21 @@ from typing import Any, Callable  # noqa: F401 — Any used in signatures
 log = logging.getLogger(__name__)
 
 _EVIDENCE_PATH_RE = re.compile(
-    r"(?:downloads|scripts|output)/[^\s\"'`<>\]\)]+",
+    r"(?:downloads|scripts|output|repos)/[^\s\"'`<>\]\)]+",
     re.IGNORECASE,
 )
 _EVIDENCE_PRODUCT_PATH_RE = re.compile(
-    r"(?:downloads|output)/[^\s\"'`<>\]\)]+",
+    r"(?:downloads|output|repos)/[^\s\"'`<>\]\)]+",
     re.IGNORECASE,
 )
 _EVIDENCE_PASS_RE = re.compile(
     r"(?:workspace_run|pytest|unittest|\bPASS\b|exit_code\s*[:=]?\s*0|"
     r"\bexit\s*[:=]?\s*0\b|\bok\s*[:=]\s*true\b)",
+    re.IGNORECASE,
+)
+_EVIDENCE_PR_URL_RE = re.compile(
+    r"https?://(?:www\.)?(?:github\.com|gitlab\.com)/[^\s\"'`<>\]]+/"
+    r"(?:pull|merge_requests)/\d+",
     re.IGNORECASE,
 )
 _MIN_EVIDENCE_FILE_BYTES = 1
@@ -38,37 +43,46 @@ def evidence_satisfies_done(
 ) -> tuple[bool, str]:
     """Filesystem-truth for plan_update_ done: real path on disk (not bare PASS).
 
-    When require_product_dirs (default), only downloads/|output/ count — scripts/
-    alone is not enough to mark a deliverable step done.
+    When require_product_dirs (default), downloads/|output/|repos/ count — scripts/
+    alone is not enough to mark a deliverable step done. PR/MR URLs are accepted
+    when a repos/<name> clone exists on disk.
     """
     ev = (evidence or "").strip()
     if not ev:
-        return False, "empty evidence — pass a path under downloads/|output/"
-    path_re = _EVIDENCE_PRODUCT_PATH_RE if require_product_dirs else _EVIDENCE_PATH_RE
-    paths = [m.rstrip(".,);:") for m in path_re.findall(ev)]
-    if not paths:
-        # scripts/ mentioned but product dirs required
-        if require_product_dirs and _EVIDENCE_PATH_RE.search(ev):
-            return (
-                False,
-                "evidence must be under downloads/|output/ (scripts/ alone is not a deliverable)",
-            )
-        if _EVIDENCE_PASS_RE.search(ev):
-            return (
-                False,
-                "PASS/workspace_run alone is not enough — include path "
-                "downloads/|output/… that exists on disk",
-            )
-        return (
-            False,
-            "need existing path under downloads/|output/ in evidence",
-        )
+        return False, "empty evidence — pass a path under downloads/|output/|repos/"
     try:
         from infrastructure.tools_workspace import ensure_workspace
 
         root = ensure_workspace(user_id, data_dir=data_dir)
     except Exception as exc:  # noqa: BLE001
         return False, f"workspace unavailable: {exc}"
+
+    pr_urls = _EVIDENCE_PR_URL_RE.findall(ev)
+    if pr_urls:
+        repos_root = root / "repos"
+        if repos_root.is_dir() and any(repos_root.iterdir()):
+            return True, pr_urls[0]
+        return False, "PR/MR URL given but no repos/<name> clone on disk"
+
+    path_re = _EVIDENCE_PRODUCT_PATH_RE if require_product_dirs else _EVIDENCE_PATH_RE
+    paths = [m.rstrip(".,);:") for m in path_re.findall(ev)]
+    if not paths:
+        if require_product_dirs and _EVIDENCE_PATH_RE.search(ev):
+            return (
+                False,
+                "evidence must be under downloads/|output/|repos/ "
+                "(scripts/ alone is not a deliverable)",
+            )
+        if _EVIDENCE_PASS_RE.search(ev):
+            return (
+                False,
+                "PASS/workspace_run alone is not enough — include path "
+                "downloads/|output/|repos/… that exists on disk",
+            )
+        return (
+            False,
+            "need existing path under downloads/|output/|repos/ in evidence",
+        )
     found: list[str] = []
     missing: list[str] = []
     banned: list[str] = []
@@ -86,8 +100,13 @@ def evidence_satisfies_done(
             continue
         if p.is_file() and p.stat().st_size >= _MIN_EVIDENCE_FILE_BYTES:
             found.append(rel_n)
-        else:
-            missing.append(rel_n)
+            continue
+        # repos/<name> dir with .git (or any content) counts as clone evidence
+        if rel_n.startswith("repos/") and p.is_dir():
+            if (p / ".git").exists() or any(p.iterdir()):
+                found.append(rel_n)
+                continue
+        missing.append(rel_n)
     if found:
         return True, found[0]
     if banned and not missing:
@@ -110,8 +129,13 @@ def _runtime_latest_key(user_id: int | str) -> str:
     return f"agent_plan:{int(user_id)}:latest"
 
 
+def _is_subagent_turn(turn_id: str) -> bool:
+    return str(turn_id or "").strip().startswith("subagent-")
+
+
 def _persist_plan(plan: dict[str, Any]) -> None:
     try:
+        # Lazy import keeps agent_planner usable without loading usage_tracker cycle at import time.
         from infrastructure.usage_tracker import _pg_set_runtime, _use_postgres
 
         if not _use_postgres(None):
@@ -119,7 +143,9 @@ def _persist_plan(plan: dict[str, Any]) -> None:
         uid = int(plan.get("user_id") or 0)
         tid = str(plan.get("turn_id") or "default")
         _pg_set_runtime(_runtime_key(uid, tid), plan)
-        _pg_set_runtime(_runtime_latest_key(uid), plan)
+        # Never let a child subagent plan overwrite the parent's :latest pointer.
+        if not _is_subagent_turn(tid):
+            _pg_set_runtime(_runtime_latest_key(uid), plan)
     except Exception:
         log.debug("plan persist skipped", exc_info=True)
 
@@ -130,14 +156,20 @@ def _load_persisted_plan(user_id: int | str, turn_id: str = "") -> dict[str, Any
 
         if not _use_postgres(None):
             return None
-        raw = _pg_get_runtime(_runtime_key(user_id, turn_id))
+        tid = (turn_id or "").strip() or "default"
+        raw = _pg_get_runtime(_runtime_key(user_id, tid))
         if isinstance(raw, dict) and raw.get("steps"):
             return dict(raw)
+        # Subagent turns must not inherit/overwrite parent :latest.
+        if _is_subagent_turn(tid):
+            return None
         # Follow-up turn / cot_continue: reuse latest active plan for this user.
         latest = _pg_get_runtime(_runtime_latest_key(user_id))
         if isinstance(latest, dict) and latest.get("steps") and latest.get("active"):
+            if _is_subagent_turn(str(latest.get("turn_id") or "")):
+                return None
             plan = dict(latest)
-            plan["turn_id"] = (turn_id or "").strip() or "default"
+            plan["turn_id"] = tid
             return plan
         return None
     except Exception:
@@ -300,6 +332,15 @@ def clear_all_for_user(user_id: int | str) -> None:
         for key in list(_PLANS.keys()):
             if key.startswith(prefix):
                 _PLANS.pop(key, None)
+    try:
+        from infrastructure.usage_tracker import _pg_set_runtime, _use_postgres
+
+        if not _use_postgres(None):
+            return
+        _pg_set_runtime(_runtime_latest_key(user_id), None)
+        _pg_set_runtime(_runtime_key(user_id, "default"), None)
+    except Exception:
+        log.debug("clear_all_for_user pg clear skipped", exc_info=True)
 
 
 def format_trace_for_jev(trace: list[dict[str, Any]] | None) -> str:
@@ -454,18 +495,18 @@ def build_plan_tools(
     def plan_update_(step_id: int, status: str, evidence: str = "") -> str:
         """Mark a solution-checklist step pending|in_progress|done|failed.
         Call done ONLY when that milestone is finished with real evidence
-        (file path on disk under downloads/|scripts/|output/ OR PASS/exit_code 0).
+        (path under downloads/|output/|repos/ on disk, or github PR URL with clone).
         Empty or prose-only evidence is rejected — step stays pending.
-        evidence: path and/or test PASS, not «I will write a file»."""
+        evidence: path / PR URL, not «I will write a file»."""
         st = str(status or "").strip().lower()
         if st == "done":
             ok_ev, detail = evidence_satisfies_done(uid, evidence, data_dir=ddir)
             if not ok_ev:
                 return (
                     f"TOOL_ERROR plan_update_: cannot mark done — {detail}. "
-                    "Create the file first (workspace_write/serena_repl), then "
+                    "Create the file/clone first, then "
                     "plan_update_(id, 'done', evidence='downloads/foo.csv') "
-                    "or evidence with PASS/exit_code 0 from workspace_run."
+                    "or evidence='repos/app/src/x.py' / PR URL."
                 )
         plan = plan_update(uid, int(step_id), st, evidence=evidence, turn_id=tid)
         if not plan:

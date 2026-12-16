@@ -1920,6 +1920,7 @@ def run_bot_agent_loop(
     turn_id: str = "",
     intent_task: str | None = None,
     force_files: bool = False,
+    context_limit: int | None = None,
 ) -> dict[str, Any]:
     try:
         from infrastructure.tools_external import set_media_user_id
@@ -1934,10 +1935,15 @@ def run_bot_agent_loop(
     tid = (turn_id or "").strip()
     est_input = max(500, (len(system_prompt) + len(task)) // 4)
     use_max_ctx = bool(chat_max) and int(ui_mode) == 4
+    model_ctx = (
+        int(context_limit)
+        if context_limit is not None and int(context_limit) > 0
+        else headroom_model_limit(chat_max=use_max_ctx)
+    )
     dyn_max = compute_dynamic_output_limit(
         max_tokens,
         input_tokens=est_input,
-        context_limit=headroom_model_limit(chat_max=use_max_ctx),
+        context_limit=model_ctx,
     )
     # One key for the whole turn so every LLM round / repair shares the same prefix route.
     # Headroom may shorten history mid-turn; system+tools schemas stay a stable prefix.
@@ -1972,7 +1978,7 @@ def run_bot_agent_loop(
         middleware.append(
             HeadroomCompressMiddleware(
                 model_name=chosen,
-                model_limit=headroom_model_limit(chat_max=use_max_ctx),
+                model_limit=model_ctx,
                 protect_recent=4,
                 enabled=True,
             )

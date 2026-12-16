@@ -257,6 +257,24 @@ def jev_pre_turn_triage(task: str, *, ui_mode: int = 4) -> dict[str, Any]:
                 "general": "General assistant task",
             },
         },
+        "coding_tier": {
+            "type": "choice",
+            "instructions": (
+                "If this is a coding/script/ETL task, pick the execution tier. "
+                "Otherwise choose none."
+            ),
+            "criteria": {
+                "none": "Not a coding task",
+                "jupyter_basic": (
+                    "Simple Python calc/probe/short one-file script — jupyter_exec enough"
+                ),
+                "complex_coder": (
+                    "Multi-file, TDD, ETL/pipeline, C/C++/TS/JS app, architecture, "
+                    "dashboard, nontrivial debugging, or a GitHub/GitLab repo URL "
+                    "to clone/inspect/PR — needs sandbox + plan"
+                ),
+            },
+        },
         "understanding": {
             "type": "choice",
             "instructions": (
@@ -281,6 +299,7 @@ def jev_pre_turn_triage(task: str, *, ui_mode: int = 4) -> dict[str, Any]:
         "disabled": False,
         "task_complexity": (answers.get("task_complexity") or {}).get("choice"),
         "domain_intent": (answers.get("domain_intent") or {}).get("choice"),
+        "coding_tier": (answers.get("coding_tier") or {}).get("choice"),
         "understanding": (answers.get("understanding") or {}).get("choice"),
         "answers": answers,
     }

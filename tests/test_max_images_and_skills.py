@@ -139,6 +139,20 @@ def test_preload_profiles():
     assert "requesting-code-review" in bot_skills.SKILLS_MODE4_NORMAL
     assert "csv-data-contract" in bot_skills.SKILLS_MODE4_NORMAL
     assert "plotly-dashboard-html" in bot_skills.SKILLS_MODE4_NORMAL
+    assert "pstack-architect" in bot_skills.SKILLS_MODE4_NORMAL
+    assert "pstack-tdd" in bot_skills.SKILLS_MODE4_NORMAL
+    assert "pstack-principles" in bot_skills.SKILLS_MODE4_NORMAL
+    assert "pstack-clean-code" in bot_skills.SKILLS_MODE4_NORMAL
+    assert "sandbox-github" in bot_skills.SKILLS_MODE4_NORMAL
+    assert "sandbox-github" in str(bot_skills.PRELOAD_CODING_MAX)
+    assert "sandbox-github" not in str(bot_skills.PRELOAD_CODING)
+    assert "pstack-architect" in str(bot_skills.PRELOAD_CODER_MAX)
+    assert "pstack-tdd" in str(bot_skills.PRELOAD_CODER_MAX)
+    assert "sandbox-github" in str(bot_skills.PRELOAD_CODER_MAX)
+    arch = bot_skills.load_skill("pstack-architect", chat_max=True, max_chars=2000)
+    assert "Architect" in arch or "shape" in arch.lower()
+    tdd = bot_skills.load_skill("pstack-tdd", chat_max=False, max_chars=2000)
+    assert "failing" in tdd.lower() or "RED" in tdd or "GREEN" in tdd
     qwen = bot_skills.load_skill("sdcpp-qwen-image", chat_max=False, max_chars=4000)
     assert "generate_image_qwen" in qwen
     assert "boosters" in qwen.lower() or "8K" in qwen
