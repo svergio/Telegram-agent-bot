@@ -110,28 +110,32 @@ _ROLE_SYSTEM: dict[str, str] = {
         "Draft body language: Russian when the task is RU."
     ),
     "code": (
-        "You are a code subagent. For non-trivial work: first plan_write_ with 3–6 "
-        "SOLUTION milestones (shape/tests/impl/artifacts), then execute; "
-        "plan_update_ with path evidence after each milestone; rewrite plan_write_ "
-        "if scope grows. "
+        "You are a code subagent (Cloud-Coder). For non-trivial work: first "
+        "plan_write_ with 3–6 SOLUTION milestones, then execute; plan_update_ with "
+        "path evidence after each milestone; rewrite plan_write_ if scope grows. "
         "Loop: brief think -> one small tool act "
         "(prefer serena_repl for multi-file create/edit; workspace_write for a "
-        "single simple file; then workspace_run/jupyter_exec/duckdb_* to verify) -> "
-        "observe stdout/files -> fix if red. "
+        "single simple file; then workspace_run/jupyter_exec/duckdb_* / workspace_bash "
+        "to verify) -> observe stdout/files -> fix if red. "
         "Follow pstack-architect (shape first), pstack-tdd (RED then GREEN), "
-        "pstack-principles, pstack-clean-code. "
+        "pstack-principles, pstack-clean-code, sandbox-github. "
+        "Git/repo tasks: work under repos/<name> (clone via workspace_bash if missing); "
+        "branch feat/… or fix/…; TDD; commit with Co-authored-by trailer from "
+        "$HOME/.adamat/commit-trailer.txt; prefer gh pr create. "
+        "If git push / gh returns 403 (no Write on remote): "
+        "git format-patch -1 -o downloads/ (or git diff > downloads/<repo>.patch) "
+        "and return that path — never invent credentials. "
         "CSV/ETL/multi-file: skeleton ≤1.5k then append/s.edit chunks ≤1.5k — "
         "never one giant tool-arg. Chat code is NOT a deliverable; use tools. "
         "No content.md / office-docs as product. Docs via web_search/fetch only if required. "
         "No images. No deep_research. No delegate_subagent. "
-        "Put user artifacts in downloads/ (or output/). "
-        "Final answer: run outcome + exact file paths "
-        "(.py/.sql/.csv/.html/etc under scripts/, downloads/, or output/)."
+        "User artifacts: downloads/|output/ OR repos/<name> changes + PR/patch. "
+        "Final answer: outcome + exact paths (repos/…, downloads/….patch, PR URL)."
     ),
 }
 
 _PATH_RE = re.compile(
-    r"(?:downloads|scripts|inbox|output)/[^\s\"'<>\]]+\.[A-Za-z0-9]{1,8}",
+    r"(?:downloads|scripts|inbox|output|repos)/[^\s\"'<>\]]+(?:\.[A-Za-z0-9]{1,12})?",
     re.IGNORECASE,
 )
 
@@ -204,6 +208,8 @@ def build_child_tools(
     chat_max: bool = False,
     task: str = "",
     turn_id: str = "",
+    data_dir: Any = None,
+    context_id: str = "",
 ) -> list[Any]:
     allowed = _ROLE_TOOL_NAMES.get(role) or frozenset()
     tools: list[Any] = []
@@ -216,13 +222,22 @@ def build_child_tools(
     try:
         from infrastructure.tools_workspace import build_workspace_tools
 
-        tools.extend(build_workspace_tools(user_id, chat_max=bool(chat_max)))
+        tools.extend(
+            build_workspace_tools(
+                user_id,
+                chat_max=bool(chat_max),
+                data_dir=data_dir,
+                context_id=context_id,
+            )
+        )
     except Exception:  # noqa: BLE001
         log.debug("workspace tools unavailable for subagent", exc_info=True)
     try:
         from infrastructure.tools_serena import build_serena_tools
 
-        tools.extend(build_serena_tools(user_id))
+        tools.extend(
+            build_serena_tools(user_id, data_dir=data_dir, context_id=context_id)
+        )
     except Exception:  # noqa: BLE001
         log.debug("serena tools unavailable for subagent", exc_info=True)
     if role == "code":
@@ -241,6 +256,7 @@ def build_child_tools(
                     user_id=user_id,
                     turn_id=tid,
                     task=(task or "").strip(),
+                    data_dir=data_dir,
                 )
             )
         except Exception:  # noqa: BLE001
@@ -267,11 +283,12 @@ def _merge_fresh_downloads(
     since_mtime_ns: int,
     files: list[str],
     media: list[str],
+    data_dir: Any = None,
 ) -> tuple[list[str], list[str]]:
     try:
         from infrastructure.tools_workspace import ensure_workspace, list_fresh_downloads
 
-        root = ensure_workspace(user_id)
+        root = ensure_workspace(user_id, data_dir=data_dir)
         fresh = list_fresh_downloads(root, since_mtime_ns=since_mtime_ns)
     except Exception:  # noqa: BLE001
         log.debug("subagent fresh downloads harvest skipped", exc_info=True)
@@ -318,6 +335,8 @@ def run_subagent(
     user_id: int,
     chat_max: bool = False,
     on_step: Callable[[dict[str, Any]], None] | None = None,
+    data_dir: Any = None,
+    context_id: str = "",
 ) -> dict[str, Any]:
     normalized = normalize_role(role)
     brief = (task or "").strip()
@@ -363,6 +382,8 @@ def run_subagent(
         chat_max=bool(chat_max),
         task=brief,
         turn_id=child_turn_id,
+        data_dir=data_dir,
+        context_id=context_id,
     )
     child_task = (
         f"Role: {normalized}. Complete the task with tools and return a compact result.\n"
@@ -370,11 +391,27 @@ def run_subagent(
     if heavy_coder:
         child_task += (
             "Non-trivial coding: start with plan_write_ (3–6 solution milestones), "
-            "then tools; plan_update_ with path/PASS evidence.\n"
+            "then tools; plan_update_ with path/PASS evidence under "
+            "downloads/|output/|repos/ (or PR URL).\n"
         )
     child_task += f"Task:\n{brief}"
     timeout_sec = max(120.0, float(max_steps) * 40.0)
     turn_start_mtime_ns = time.time_ns()
+    want_file_artifacts = False
+    git_repo_task = False
+    try:
+        from application.mode_orchestrator import task_has_git_repo
+        from infrastructure.deliverable_preview import file_artifact_intent
+
+        git_repo_task = bool(task_has_git_repo(brief))
+        want_file_artifacts = bool(file_artifact_intent(brief))
+    except Exception:
+        pass
+    # Git clone/PR work lands in repos/ — do not require downloads/ unless asked.
+    if git_repo_task and not want_file_artifacts:
+        force_files = False
+    else:
+        force_files = bool(want_file_artifacts)
 
     def _forward(step: dict[str, Any]) -> None:
         if not isinstance(step, dict):
@@ -403,7 +440,9 @@ def run_subagent(
             enable_headroom=enable_headroom,
             chat_max=bool(chat_max),
             context_limit=ctx_limit,
-            force_files=heavy_coder,
+            force_files=force_files,
+            data_dir=data_dir,
+            turn_id=child_turn_id,
         )
 
     _emit(
@@ -468,6 +507,12 @@ def run_subagent(
                 prepare_swap_for_model(lead_model, wait_ready_sec=30.0)
             except Exception as exc:  # noqa: BLE001
                 log.warning("restore lead model %s failed: %s", lead_model, exc)
+        try:
+            from infrastructure import agent_planner
+
+            agent_planner.plan_clear(user_id, turn_id=child_turn_id)
+        except Exception:
+            log.debug("subagent plan_clear skipped", exc_info=True)
         sem.release()
 
     answer = str(result.get("answer") or "").strip()
@@ -486,6 +531,7 @@ def run_subagent(
         since_mtime_ns=turn_start_mtime_ns,
         files=files,
         media=media,
+        data_dir=data_dir,
     )
     summary = answer[:4000]
     _emit(
@@ -512,6 +558,8 @@ def build_subagent_tools(
     user_id: int,
     chat_max: bool = False,
     on_step: Callable[[dict[str, Any]], None] | None = None,
+    data_dir: Any = None,
+    context_id: str = "",
 ) -> list[Any]:
     try:
         from langchain_core.tools import tool
@@ -520,6 +568,8 @@ def build_subagent_tools(
 
     uid = int(user_id)
     max_mode = bool(chat_max)
+    ddir = data_dir
+    ctx = (context_id or "").strip()
 
     @tool
     def delegate_subagent(role: str, task: str) -> str:
@@ -539,6 +589,8 @@ def build_subagent_tools(
             user_id=uid,
             chat_max=max_mode,
             on_step=on_step,
+            data_dir=ddir,
+            context_id=ctx,
         )
         payload = {
             "ok": bool(result.get("ok")),

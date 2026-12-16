@@ -409,6 +409,7 @@ def _mode4_tools(
     context_id: str = "",
     on_step: Callable[[dict[str, Any]], None] | None = None,
     clarify_block: bool = False,
+    data_dir: Path | None = None,
 ) -> list:
     from infrastructure.tools_clarify import build_clarify_tools
 
@@ -421,19 +422,28 @@ def _mode4_tools(
     images = build_image_tools(chat_max=chat_max, user_id=int_ctx.user_id)
     skills = build_skill_tools(chat_max=chat_max, user_id=int_ctx.user_id)
     workspace = build_workspace_tools(
-        int_ctx.user_id, chat_max=bool(chat_max), context_id=context_id
+        int_ctx.user_id,
+        chat_max=bool(chat_max),
+        context_id=context_id,
+        data_dir=data_dir,
     )
     try:
         from infrastructure.tools_serena import build_serena_tools
 
-        serena = build_serena_tools(int_ctx.user_id, context_id=context_id)
+        serena = build_serena_tools(
+            int_ctx.user_id, data_dir=data_dir, context_id=context_id
+        )
     except Exception:
         serena = []
     deep = build_deep_research_tool(
         user_id=int_ctx.user_id, chat_max=bool(chat_max), on_step=on_step
     )
     subagents = build_subagent_tools(
-        user_id=int_ctx.user_id, chat_max=bool(chat_max), on_step=on_step
+        user_id=int_ctx.user_id,
+        chat_max=bool(chat_max),
+        on_step=on_step,
+        data_dir=data_dir,
+        context_id=context_id,
     )
     clarify = [] if clarify_block else build_clarify_tools()
     tools = (
@@ -515,6 +525,7 @@ def build_tools_for_mode(
         context_id=ctx_id,
         on_step=on_step,
         clarify_block=block_clarify,
+        data_dir=data_dir,
     )
     try:
         from infrastructure.agent_planner import build_plan_tools
@@ -976,6 +987,7 @@ def run_agent_turn(
         and triage.get("task_complexity") == "multi_step_plan"
     ):
         coding_turn = True
+    want_file_artifacts = False
     if not coding_turn and coding_tier != "jupyter_basic":
         try:
             from infrastructure.deliverable_preview import (
@@ -988,6 +1000,24 @@ def run_agent_turn(
             )
         except Exception:
             pass
+    try:
+        from infrastructure.deliverable_preview import (
+            file_artifact_intent,
+            office_intent,
+        )
+
+        want_file_artifacts = bool(file_artifact_intent(task)) and not bool(
+            office_intent(task)
+        )
+    except Exception:
+        want_file_artifacts = False
+    # Git clone/PR work lands in repos/ — do not force downloads/ artifacts.
+    if plan_flags.get("git_repo") and not want_file_artifacts:
+        force_files = False
+    else:
+        force_files = bool(want_file_artifacts) or (
+            bool(coding_turn) and not bool(plan_flags.get("git_repo"))
+        )
     result = run_bot_agent_loop(
         user_id=user_id,
         ui_mode=mode,
@@ -999,7 +1029,7 @@ def run_agent_turn(
             mode, chat_max=use_max, coding=coding_turn
         ),
         intent_task=task,
-        force_files=bool(coding_turn),
+        force_files=force_files,
         max_steps=steps,
         on_step=on_step,
         data_dir=data_dir,

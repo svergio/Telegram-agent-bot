@@ -109,7 +109,9 @@ _OFFICE_NEGATE_RE = re.compile(
 
 _HARNESS_BLOCK_RE = re.compile(
     r"(?is)\[(?:cot_continue|Harness|Deliverable\s+Gate|JEV\s+Plan\s+Gate|"
-    r"Sandbox\s+Gate|planner|clarify|CODING\s+TASK|MEDIA\s+TASK)\][^\[]*"
+    r"Sandbox\s+Gate|planner|clarify|CODING\s+TASK|MEDIA\s+TASK|"
+    r"JUPYTER\s+TASK|COMPLEX\s+CODING\s*->\s*QWEN4-CODER|"
+    r"GIT\s+REPO\s*->\s*CLONE\s+SCOUT\s+THEN\s+CODE)\][^\[]*"
 )
 
 

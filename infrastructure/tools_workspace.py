@@ -50,6 +50,10 @@ _WRITE_EXTS = {
     ".js",
     ".mjs",
     ".ts",
+    ".tsx",
+    ".jsx",
+    ".css",
+    ".scss",
     ".sh",
     ".json",
     ".csv",
@@ -68,6 +72,18 @@ _WRITE_EXTS = {
     ".toml",
     ".ini",
     ".xml",
+    ".go",
+    ".rs",
+    ".java",
+    ".kt",
+    ".rb",
+    ".php",
+    ".cfg",
+    ".example",
+    ".gitignore",
+    ".dockerfile",
+    ".patch",
+    ".diff",
 }
 _BINARY_DELIVER_EXTS = {".pdf", ".docx", ".xlsx"}
 _HARVEST_EXTS = {
@@ -79,10 +95,32 @@ _HARVEST_EXTS = {
     ".docx",
     ".xlsx",
     ".png",
+    ".patch",
+    ".diff",
 }
 # .py only when under output/ (not scripts/ or random root scripts).
 _HARVEST_OUTPUT_ONLY_EXTS = {".py"}
-_WORKSPACE_SUBDIRS = ("scripts", "downloads", "inbox", "output", ".serena")
+_WORKSPACE_SUBDIRS = ("scripts", "downloads", "inbox", "output", "repos", ".serena")
+_IGNORED_WORKSPACE_DIRS = frozenset(
+    {
+        ".git",
+        "node_modules",
+        ".venv",
+        ".pylibs",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".build",
+        ".serena",
+        ".tmp",
+        ".tox",
+        "dist",
+        "build",
+        ".next",
+        ".turbo",
+    }
+)
 _RUN_EXTS = {".py", ".js", ".mjs", ".ts"}
 _CXX_EXTS = {".c", ".cc", ".cpp", ".cxx"}
 _LOCAL_ENV_WHITELIST = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "PYTHONPATH", "NODE_PATH")
@@ -275,6 +313,82 @@ def _path_inside_root(root: Path, path: Path) -> bool:
         return True
     except (ValueError, OSError):
         return False
+
+
+def _is_ignored_workspace_path(rel_parts: tuple[str, ...] | list[str]) -> bool:
+    for part in rel_parts:
+        if part in _IGNORED_WORKSPACE_DIRS:
+            return True
+    return False
+
+
+def _rmtree_force(path: Path) -> None:
+    def _onerror(func, p, _exc_info):  # noqa: ANN001
+        try:
+            Path(p).chmod(0o700)
+            func(p)
+        except OSError:
+            pass
+
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path, onerror=_onerror)
+    elif path.exists() or path.is_symlink():
+        try:
+            path.chmod(0o700)
+        except OSError:
+            pass
+        path.unlink(missing_ok=True)
+
+
+_DOTFILE_ALLOW = frozenset(
+    {".gitignore", ".dockerignore", ".env.example", ".editorconfig", ".gitattributes"}
+)
+
+
+def _safe_nested_rel(
+    raw: str,
+    *,
+    allowed_roots: tuple[str, ...] = ("scripts", "repos", "output", "downloads"),
+) -> list[str]:
+    """Return safe relative parts under allowed top-level dirs. Raises ValueError."""
+    text = (raw or "").strip().replace("\\", "/").lstrip("/")
+    while text.startswith("./"):
+        text = text[2:]
+    parts = [p for p in text.split("/") if p and p not in (".",)]
+    if not parts or ".." in parts:
+        raise ValueError("path escapes workspace")
+    if parts[0] not in allowed_roots:
+        raise ValueError(f"path must start with {'|'.join(allowed_roots)}")
+    if ".git" in parts:
+        raise ValueError("writing under .git is forbidden")
+    for part in parts[:-1]:
+        if part in _IGNORED_WORKSPACE_DIRS:
+            raise ValueError(f"path under ignored dir: {part}")
+    safe: list[str] = []
+    for i, part in enumerate(parts):
+        if i == len(parts) - 1:
+            if part in _DOTFILE_ALLOW:
+                safe.append(part)
+                continue
+            # Dockerfile / Makefile without extension
+            if part in {"Dockerfile", "Makefile", "Procfile", "LICENSE", "README"}:
+                safe.append(part)
+                continue
+            if part.startswith("."):
+                raise ValueError("invalid filename")
+            # allow known write exts; also allow no-ext config names already handled
+            ext = Path(part).suffix.lower()
+            if ext and ext not in _WRITE_EXTS:
+                # .env.example ends with .example which is in _WRITE_EXTS
+                raise ValueError(f"extension not allowed: {ext}")
+            name = _safe_name(part, allowed_exts=None)
+            safe.append(name)
+        else:
+            cleaned = re.sub(r"[^\w.\-]+", "_", part)[:64]
+            if not cleaned or cleaned in {".", ".."}:
+                raise ValueError("invalid path segment")
+            safe.append(cleaned)
+    return safe
 
 
 def _iter_harvest_candidates(root: Path) -> list[Path]:
@@ -594,12 +708,8 @@ def wipe_user_workspace(
             except ValueError:
                 continue
             try:
-                if child.is_dir() and not child.is_symlink():
-                    shutil.rmtree(child, ignore_errors=True)
-                    removed_entries += 1
-                elif child.is_file() or child.is_symlink():
-                    child.unlink(missing_ok=True)
-                    removed_entries += 1
+                _rmtree_force(child)
+                removed_entries += 1
             except OSError as exc:
                 log.warning("wipe_user_workspace host unlink failed: %s", exc)
     ensure_workspace(user_id, data_dir=data_dir)
@@ -610,20 +720,73 @@ def wipe_user_workspace(
         name = _sandbox_container_name()
         wd = _container_workdir(user_id)
         if docker and name and wd.startswith("/workspace/"):
+            subdirs = ", ".join(repr(s) for s in _WORKSPACE_SUBDIRS)
             script = (
-                "import pathlib, shutil\n"
-                f"p = pathlib.Path({wd!r})\n"
-                "if p.is_dir():\n"
-                "    for c in list(p.iterdir()):\n"
-                "        if c.is_dir() and not c.is_symlink():\n"
-                "            shutil.rmtree(c, ignore_errors=True)\n"
-                "        else:\n"
+                "import os, pathlib, shutil, signal, sys\n"
+                f"wd = {wd!r}\n"
+                "p = pathlib.Path(wd)\n"
+                "# Kill leftover user processes rooted in this workspace.\n"
+                "try:\n"
+                "    for proc in pathlib.Path('/proc').iterdir():\n"
+                "        if not proc.name.isdigit():\n"
+                "            continue\n"
+                "        pid = int(proc.name)\n"
+                "        if pid <= 1:\n"
+                "            continue\n"
+                "        try:\n"
+                "            cwd = (proc / 'cwd').resolve()\n"
+                "            cmdline = (proc / 'cmdline').read_bytes().decode('utf-8', 'replace')\n"
+                "        except OSError:\n"
+                "            continue\n"
+                "        hit = str(cwd).startswith(wd + '/') or cwd == p or wd in cmdline\n"
+                "        if hit:\n"
                 "            try:\n"
-                "                c.unlink(missing_ok=True)\n"
+                "                os.kill(pid, signal.SIGKILL)\n"
                 "            except OSError:\n"
                 "                pass\n"
-                "for sub in ('scripts', 'downloads', 'inbox', 'output', '.serena'):\n"
-                "    (p / sub).mkdir(parents=True, exist_ok=True)\n"
+                "except Exception:\n"
+                "    pass\n"
+                "def _onerror(func, path, _info):\n"
+                "    try:\n"
+                "        os.chmod(path, 0o700)\n"
+                "        func(path)\n"
+                "    except OSError:\n"
+                "        pass\n"
+                "if p.is_dir():\n"
+                "    try:\n"
+                "        for c in list(p.rglob('*')):\n"
+                "            try:\n"
+                "                if c.is_file() or c.is_symlink():\n"
+                "                    c.chmod(0o700)\n"
+                "                elif c.is_dir():\n"
+                "                    c.chmod(0o700)\n"
+                "            except OSError:\n"
+                "                pass\n"
+                "    except OSError:\n"
+                "        pass\n"
+                "    for c in list(p.iterdir()):\n"
+                "        try:\n"
+                "            if c.is_dir() and not c.is_symlink():\n"
+                "                shutil.rmtree(c, onerror=_onerror)\n"
+                "            else:\n"
+                "                try:\n"
+                "                    c.chmod(0o700)\n"
+                "                except OSError:\n"
+                "                    pass\n"
+                "                c.unlink(missing_ok=True)\n"
+                "        except OSError:\n"
+                "            pass\n"
+                f"for sub in ({subdirs},):\n"
+                "    d = p / sub\n"
+                "    d.mkdir(parents=True, exist_ok=True)\n"
+                "    try:\n"
+                "        d.chmod(0o777)\n"
+                "    except OSError:\n"
+                "        pass\n"
+                "try:\n"
+                "    p.chmod(0o777)\n"
+                "except OSError:\n"
+                "    pass\n"
                 "print('ok')\n"
             )
             try:
@@ -631,10 +794,16 @@ def wipe_user_workspace(
                     [docker, "exec", name, "python3", "-c", script],
                     capture_output=True,
                     text=True,
-                    timeout=60,
+                    timeout=90,
                     check=False,
                 )
                 sandbox_ok = proc.returncode == 0 and "ok" in (proc.stdout or "")
+                if not sandbox_ok:
+                    log.warning(
+                        "wipe_user_workspace sandbox clear rc=%s err=%s",
+                        proc.returncode,
+                        (proc.stderr or "")[:300],
+                    )
             except (OSError, subprocess.TimeoutExpired) as exc:
                 log.warning("wipe_user_workspace sandbox clear failed: %s", exc)
 
@@ -713,18 +882,24 @@ def rebuild_index(user_id: str | int, *, data_dir: Path | None = None) -> list[d
         try:
             if not _path_inside_root(root_res, path):
                 continue
-            st = path.stat()
-        except OSError:
-            continue
-        try:
             rel = _rel_to_root(root, path)
-        except ValueError:
+            if _is_ignored_workspace_path(Path(rel).parts):
+                continue
+            st = path.stat()
+        except (OSError, ValueError):
             continue
-        source = "scripts" if rel.startswith("scripts/") else (
-            "downloads" if rel.startswith("downloads/") else (
-                "inbox" if rel.startswith("inbox/") else "other"
-            )
-        )
+        if rel.startswith("scripts/"):
+            source = "scripts"
+        elif rel.startswith("downloads/"):
+            source = "downloads"
+        elif rel.startswith("inbox/"):
+            source = "inbox"
+        elif rel.startswith("output/"):
+            source = "output"
+        elif rel.startswith("repos/"):
+            source = "repos"
+        else:
+            source = "other"
         entries.append(
             {
                 "path": rel,
@@ -762,7 +937,7 @@ def save_user_document(
 def workspace_list(user_id: str | int, *, data_dir: Path | None = None) -> str:
     entries = rebuild_index(user_id, data_dir=data_dir)
     if not entries:
-        return "(workspace empty — scripts/, downloads/, inbox/)"
+        return "(workspace empty — scripts/, downloads/, inbox/, output/, repos/)"
     lines = [f"{e['path']}\t{e['size']}B\tmtime={e['mtime']}\t{e['source']}" for e in entries]
     return "\n".join(lines)
 
@@ -788,6 +963,8 @@ def workspace_grep(
             if not _path_inside_root(root_res, path):
                 continue
             rel = _rel_to_root(root, path)
+            if _is_ignored_workspace_path(Path(rel).parts):
+                continue
         except ValueError:
             continue
         if not fnmatch.fnmatch(rel, pattern) and not fnmatch.fnmatch(path.name, pattern):
@@ -969,27 +1146,39 @@ def workspace_write(
                 "use office-docs + scripts/ + workspace_run "
                 "(write real bytes under downloads/)"
             )
-        name = _safe_name(Path(raw).name, allowed_exts=_WRITE_EXTS)
-        dest = root / "downloads" / name
-        rel = f"downloads/{name}"
+        try:
+            safe_parts = _safe_nested_rel(raw, allowed_roots=("downloads",))
+        except ValueError as exc:
+            return f"TOOL_ERROR {exc}"
+        dest = root.joinpath(*safe_parts)
+        rel = "/".join(safe_parts)
         deliver = True
     elif raw.startswith("output/"):
-        # Keep under output/ so harvest picks it up (do not collapse into scripts/).
-        parts = [p for p in raw.split("/")[1:] if p and p not in (".", "..")]
-        if not parts:
-            return "TOOL_ERROR output/ path needs a filename"
-        safe_parts = [_safe_name(parts[-1], allowed_exts=_WRITE_EXTS)]
-        if len(parts) > 1:
-            safe_dirs = [
-                re.sub(r"[^\w.\-]+", "_", d)[:64] for d in parts[:-1]
-            ]
-            safe_parts = safe_dirs + safe_parts
-        dest = root / "output"
-        for d in safe_parts[:-1]:
-            dest = dest / d
-        dest = dest / safe_parts[-1]
-        rel = "output/" + "/".join(safe_parts)
+        try:
+            safe_parts = _safe_nested_rel(raw, allowed_roots=("output",))
+        except ValueError as exc:
+            return f"TOOL_ERROR {exc}"
+        dest = root.joinpath(*safe_parts)
+        rel = "/".join(safe_parts)
         deliver = True
+    elif raw.startswith("repos/"):
+        try:
+            safe_parts = _safe_nested_rel(raw, allowed_roots=("repos",))
+        except ValueError as exc:
+            return f"TOOL_ERROR {exc}"
+        if len(safe_parts) < 2:
+            return "TOOL_ERROR repos/ path needs repos/<name>/file"
+        dest = root.joinpath(*safe_parts)
+        rel = "/".join(safe_parts)
+        deliver = False
+    elif raw.startswith("scripts/") and "/" in raw[len("scripts/") :]:
+        try:
+            safe_parts = _safe_nested_rel(raw, allowed_roots=("scripts",))
+        except ValueError as exc:
+            return f"TOOL_ERROR {exc}"
+        dest = root.joinpath(*safe_parts)
+        rel = "/".join(safe_parts)
+        deliver = False
     else:
         name = _safe_name(Path(raw).name, allowed_exts=_WRITE_EXTS)
         dest = root / "scripts" / name

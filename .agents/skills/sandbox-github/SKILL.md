@@ -58,7 +58,15 @@ Default flow when the user wants a change merged:
 3. `git push -u origin HEAD`
 4. `gh pr create --title "…" --body $'## Summary\n- …\n\n## Test plan\n- …'`
 
-If push is denied: ask the user to invite **@CEC-AgentBot** with **Write** (or allow a fork). Do not invent credentials.
+If push/PR is **403** (no Write for **@CEC-AgentBot**):
+
+```bash
+mkdir -p downloads
+git format-patch -1 -o downloads/
+# or: git diff origin/main...HEAD > downloads/REPO.patch
+```
+
+Tell the user to invite **@CEC-AgentBot** with Write (or apply the patch). Never invent credentials; never print the token.
 
 ## Hard rules
 
