@@ -138,6 +138,20 @@ _PR_OR_FORK_URL_RE = re.compile(
     r"|https?://github\.com/[^/\s]+/[^/\s]+(?:\.git)?"
 )
 
+_PR_URL_STRICT_RE = re.compile(
+    r"(?i)https?://(?:github|gitlab)\.com/[^\s\"']+/(?:pull|merge_requests)/\d+"
+)
+
+_PR_REQUEST_RE = re.compile(
+    r"(?i)(?:"
+    r"(?:открой|создай|сделай|open|create)\s+(?:a\s+)?(?:pr|mr|pull\s+request|merge\s+request)"
+    r"|gh\s+pr\s+create"
+    r"|pull\s+request|merge\s+request"
+    r"|pr\s+в\s+(?:ветк|test|main|develop)"
+    r"|в\s+ветку\s+test.{0,40}pr"
+    r")"
+)
+
 _PATCH_PATH_RE = re.compile(
     r"(?i)(?:downloads|output)/[^\s\"']+\.(?:patch|diff)\b"
 )
@@ -154,6 +168,14 @@ def git_repo_deliverable_intent(task: str) -> bool:
     if not cleaned:
         return False
     return bool(_GIT_REPO_TASK_RE.search(cleaned))
+
+
+def git_task_requires_pr(task: str) -> bool:
+    """True when the brief asks to open a PR/MR (not just clone/patch)."""
+    cleaned = strip_harness_task_noise(task or "")
+    if not cleaned:
+        return False
+    return bool(_PR_REQUEST_RE.search(cleaned))
 
 
 def office_intent(task: str) -> bool:
@@ -199,9 +221,18 @@ def git_task_has_valid_outcome(
     media_paths: list[str] | None = None,
     previews: list[dict[str, Any]] | None = None,
     workspace: Path | None = None,
+    task: str = "",
+    require_pr: bool | None = None,
 ) -> bool:
-    """Accept PR/fork URL, downloads/*.patch, or existing repos/<name> work."""
+    """Accept PR URL; for non-PR briefs also patch or repos/<name> work.
+
+    When the user asked to open a PR/MR, only a github/gitlab pull URL counts.
+    downloads/*.patch alone is not a full success (hard-fail fallback only).
+    """
     text = (answer or "").strip()
+    need_pr = bool(require_pr) if require_pr is not None else git_task_requires_pr(task)
+    if need_pr:
+        return bool(_PR_URL_STRICT_RE.search(text))
     if _PR_OR_FORK_URL_RE.search(text) or _PATCH_PATH_RE.search(text):
         return True
     paths = [str(p).strip() for p in (media_paths or []) if str(p).strip()]
@@ -545,6 +576,7 @@ def heuristic_deliverable_check(
         reasons.append("chat_essay_despite_file")
 
     want_files = file_artifact_intent(task_s) and not want_office
+    need_pr = git_task and git_task_requires_pr(task_s)
     git_ok = False
     if git_task and not want_files:
         git_ok = git_task_has_valid_outcome(
@@ -552,7 +584,10 @@ def heuristic_deliverable_check(
             media_paths=paths,
             previews=previews,
             workspace=workspace,
+            task=task_s,
         )
+        if need_pr and not git_ok:
+            reasons.append("git_pr_url_missing")
         if git_ok:
             # PR/fork/patch/repos work satisfies the turn — do not demand CSV/ETL.
             reasons = [
@@ -563,15 +598,15 @@ def heuristic_deliverable_check(
                     "empty_or_tiny_answer",
                     "meta_report_only",
                     "tool_intention_monologue",
+                    "git_pr_url_missing",
                 }
             ]
     if want_files and not any_ok and not paths:
         reasons.append("artifact_intent_no_file")
     if want_files and not any_ok and not paths and len(text) > 400:
         reasons.append("essay_without_artifacts")
-    if git_task and not want_files and not git_ok and not any_ok and not paths:
-        # Soft: only fail if answer is empty/broken XML — otherwise accept progress report
-        # with repos/ work still pending (OpenCode plan loop handles incompleteness).
+    if git_task and not want_files and not git_ok and not any_ok and not paths and not need_pr:
+        # Soft: progress report OK when PR was not required.
         pass
 
     ok = not reasons
@@ -588,11 +623,18 @@ def heuristic_deliverable_check(
             bits.append("Файл битый/пустой — пересобери бинарник через workspace_run.")
         if "chat_essay_despite_file" in reasons:
             bits.append("В чат только краткое резюме 2–4 предложения + имя файла.")
+        if "git_pr_url_missing" in reasons:
+            bits.append(
+                "Нужна ссылка на открытый PR (github.com/.../pull/N) и 2–4 предложения "
+                "сводки. downloads/*.patch не заменяет PR, если fork/push уже прошли — "
+                "вызови gh pr create."
+            )
         if "artifact_intent_no_file" in reasons or "essay_without_artifacts" in reasons:
             if git_task:
                 bits.append(
-                    "Для git/PR-задачи нужны: PR URL, работа в repos/<name>, "
-                    "или downloads/<repo>.patch — не CSV/ETL в downloads/."
+                    "Для git/PR-задачи нужны: PR URL (если просили PR), "
+                    "работа в repos/<name>, или downloads/<repo>.patch при hard-fail — "
+                    "не CSV/ETL в downloads/."
                 )
             else:
                 bits.append(
