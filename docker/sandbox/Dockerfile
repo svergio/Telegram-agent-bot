@@ -6,15 +6,29 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         bash \
         ca-certificates \
+        cmake \
         curl \
+        fd-find \
         g++ \
         gcc \
         git \
+        gnupg \
         jq \
+        make \
         nodejs \
         npm \
+        ripgrep \
+        sqlite3 \
         unzip \
-    && rm -rf /var/lib/apt/lists/*
+    && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+        | dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg \
+    && chmod go+r /usr/share/keyrings/githubcli-archive-keyring.gpg \
+    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+        > /etc/apt/sources.list.d/github-cli.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends gh \
+    && rm -rf /var/lib/apt/lists/* \
+    && (command -v fdfind >/dev/null && ln -sf "$(command -v fdfind)" /usr/local/bin/fd || true)
 
 RUN pip install --no-cache-dir \
     requests \
@@ -33,7 +47,12 @@ RUN pip install --no-cache-dir \
     pytest \
     scipy \
     tabulate \
-    seaborn
+    seaborn \
+    httpx \
+    aiohttp \
+    scikit-learn \
+    ruff \
+    mypy
 
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
 
@@ -67,8 +86,10 @@ RUN useradd -m -u 1000 -s /bin/bash sandbox \
 
 COPY serena_config.yml /home/sandbox/.serena/serena_config.yml
 COPY serena_oneshot.py /opt/serena_oneshot.py
+COPY entrypoint.sh /usr/local/bin/sandbox-entrypoint.sh
 RUN chown sandbox:sandbox /home/sandbox/.serena/serena_config.yml \
-    && chmod 755 /opt/serena_oneshot.py
+    && chmod 755 /opt/serena_oneshot.py \
+    && chmod 755 /usr/local/bin/sandbox-entrypoint.sh
 
 WORKDIR /workspace
 
@@ -76,6 +97,10 @@ USER sandbox
 ENV HOME=/home/sandbox \
     UV_CACHE_DIR=/opt/uv-cache \
     XDG_CACHE_HOME=/opt/uv-cache \
-    PATH="/usr/local/bin:/home/sandbox/.local/bin:${PATH}"
+    PATH="/usr/local/bin:/home/sandbox/.local/bin:${PATH}" \
+    SANDBOX_GIT_USER_NAME="CEC Code Agent" \
+    SANDBOX_GIT_USER_EMAIL="369844411+CEC-AgentBot@users.noreply.github.com" \
+    SANDBOX_GIT_COAUTHOR="Adamant Agent <369844411+CEC-AgentBot@users.noreply.github.com>"
 
+ENTRYPOINT ["/usr/local/bin/sandbox-entrypoint.sh"]
 CMD ["sleep", "infinity"]

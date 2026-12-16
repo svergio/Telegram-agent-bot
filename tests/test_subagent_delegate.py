@@ -24,8 +24,9 @@ def test_child_tool_allowlists_exclude_heavy() -> None:
         assert "delegate_subagent" not in names
         assert "openosint_run" not in names
         assert "clarify_ask_" not in names
-        assert "plan_write_" not in names
         assert "serena_repl" in names
+        if role != "code":
+            assert "plan_write_" not in names
 
     research = {t.name for t in build_child_tools("research", user_id=1)}
     assert "web_search" in research
@@ -48,6 +49,15 @@ def test_child_tool_allowlists_exclude_heavy() -> None:
     assert "serena_repl" in code
     assert "duckdb_query" in code
     assert "duckdb_schema" in code
+    assert "plan_write_" in code
+    assert "plan_update_" in code
+    assert "list_skills" in code
+    assert "load_skill" in code
+
+    code_max = {t.name for t in build_child_tools("code", user_id=1, chat_max=True)}
+    assert "workspace_bash" in code_max
+    assert "workspace_install" in code_max
+    assert "plan_write_" in code_max
 
 
 def test_resolve_child_model_rejects_inkling(monkeypatch) -> None:
@@ -59,6 +69,20 @@ def test_resolve_child_model_rejects_inkling(monkeypatch) -> None:
 
     monkeypatch.setenv("BOT_SUBAGENT_MODEL", "")
     assert ts.resolve_child_model(chat_max=False) == "qwen4-35b-iq2"
+
+
+def test_resolve_child_model_code_max_uses_qwen4_coder(monkeypatch) -> None:
+    from infrastructure import tools_subagent as ts
+
+    monkeypatch.setenv("BOT_CHAT_MODEL", "qwen4-35b-iq2")
+    monkeypatch.setenv("BOT_CHAT_MODEL_MAX", "qwen4-35b-uncensored")
+    monkeypatch.setenv("BOT_CODER_MODEL_MAX", "qwen4-coder")
+    monkeypatch.delenv("BOT_SUBAGENT_MODEL", raising=False)
+
+    assert ts.resolve_child_model("code", chat_max=True) == "qwen4-coder"
+    assert ts.resolve_child_model("code", chat_max=False) != "qwen4-coder"
+    assert "qwen4-coder" not in ts.resolve_child_model("research", chat_max=True).casefold()
+    assert "qwen4-coder" not in ts.resolve_child_model("write", chat_max=True).casefold()
 
 
 def test_mode4_registers_delegate_subagent() -> None:

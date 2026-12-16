@@ -52,6 +52,7 @@ PROMPT_MAX_CHARS = int(os.getenv("PROMPT_MAX_CHARS", "800") or 800)
 
 DEFAULT_DECISION_MODEL = "qwen4-35b-iq2"
 DEFAULT_CHAT_MODEL_MAX = "qwen4-35b-uncensored"
+DEFAULT_CODER_MODEL_MAX = "qwen4-coder"
 DEFAULT_IMAGE_QWEN = "qwen-image-turbo"
 DEFAULT_IMAGE_ANIME = "sdxl-anime"
 DEFAULT_VISION_MODEL = "qwen25-vl-7b"
@@ -524,6 +525,37 @@ def subagent_model(*, chat_max: bool = False) -> str:
     if "inkling" in explicit.casefold():
         return lead
     return explicit
+
+
+def coder_model(*, chat_max: bool = False) -> str:
+    """MAX-only heavy coding model (qwen4-coder). Outside MAX falls back to subagent_model."""
+    if not chat_max:
+        return subagent_model(chat_max=False)
+    return env_first(
+        "BOT_CODER_MODEL_MAX",
+        "LOCAL_CODER_MODEL_MAX",
+        default=DEFAULT_CODER_MODEL_MAX,
+    )
+
+
+def coder_context_limit() -> int:
+    raw = env("BOT_CODER_CONTEXT_LIMIT", "200000")
+    try:
+        return max(32_768, min(512_000, int(raw)))
+    except ValueError:
+        return 200_000
+
+
+def coder_subagent_max_steps(*, chat_max: bool = False) -> int:
+    raw = env("BOT_CODER_SUBAGENT_MAX_STEPS", "")
+    if raw:
+        try:
+            return max(4, min(40, int(raw)))
+        except ValueError:
+            pass
+    if chat_max:
+        return 20
+    return subagent_max_steps()
 
 
 def jev_enabled() -> bool:

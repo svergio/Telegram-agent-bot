@@ -51,6 +51,11 @@ SKILLS_MODE4_NORMAL = (
     "office-docs",
     "frontend-design",
     "modern-web-guidance",
+    "pstack-architect",
+    "pstack-tdd",
+    "pstack-principles",
+    "pstack-clean-code",
+    "sandbox-github",
 )
 SKILLS_MODE4_MAX = SKILLS_MODE4_NORMAL + ("sdcpp-anime-wai", "openosint")
 
@@ -93,7 +98,22 @@ PRELOAD_CODING = (
     "telegram-web-research",
     ("telegram-web-research", "SEARXNG_QUERY.md"),
 )
-PRELOAD_CODING_MAX = PRELOAD_CODING
+# MAX coding lead: same pack + GitHub clone/PR identity skill before delegate to coder
+PRELOAD_CODING_MAX = PRELOAD_CODING + ("sandbox-github",)
+
+# MAX code subagent (qwen4-coder): pstack pack + sandbox TDD
+PRELOAD_CODER_MAX = (
+    "pstack-architect",
+    "pstack-tdd",
+    "pstack-principles",
+    "pstack-clean-code",
+    "sandbox-coding",
+    ("sandbox-coding", "SKELETON_APPEND.md"),
+    "sandbox-github",
+    "verification-before-completion",
+    "dev-coding-router",
+    "jupyter-python",
+)
 
 
 def skills_root() -> Path:

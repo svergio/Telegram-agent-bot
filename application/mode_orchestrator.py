@@ -409,6 +409,7 @@ def _mode4_tools(
     context_id: str = "",
     on_step: Callable[[dict[str, Any]], None] | None = None,
     clarify_block: bool = False,
+    data_dir: Path | None = None,
 ) -> list:
     from infrastructure.tools_clarify import build_clarify_tools
 
@@ -421,19 +422,28 @@ def _mode4_tools(
     images = build_image_tools(chat_max=chat_max, user_id=int_ctx.user_id)
     skills = build_skill_tools(chat_max=chat_max, user_id=int_ctx.user_id)
     workspace = build_workspace_tools(
-        int_ctx.user_id, chat_max=bool(chat_max), context_id=context_id
+        int_ctx.user_id,
+        chat_max=bool(chat_max),
+        context_id=context_id,
+        data_dir=data_dir,
     )
     try:
         from infrastructure.tools_serena import build_serena_tools
 
-        serena = build_serena_tools(int_ctx.user_id, context_id=context_id)
+        serena = build_serena_tools(
+            int_ctx.user_id, data_dir=data_dir, context_id=context_id
+        )
     except Exception:
         serena = []
     deep = build_deep_research_tool(
         user_id=int_ctx.user_id, chat_max=bool(chat_max), on_step=on_step
     )
     subagents = build_subagent_tools(
-        user_id=int_ctx.user_id, chat_max=bool(chat_max), on_step=on_step
+        user_id=int_ctx.user_id,
+        chat_max=bool(chat_max),
+        on_step=on_step,
+        data_dir=data_dir,
+        context_id=context_id,
     )
     clarify = [] if clarify_block else build_clarify_tools()
     tools = (
@@ -515,6 +525,7 @@ def build_tools_for_mode(
         context_id=ctx_id,
         on_step=on_step,
         clarify_block=block_clarify,
+        data_dir=data_dir,
     )
     try:
         from infrastructure.agent_planner import build_plan_tools
@@ -600,10 +611,106 @@ def _maybe_index_chat_turn(user_id: int, ui_mode: int, answer: str) -> None:
         pass
 
 
+_GIT_HOST_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?(?:github\.com|gitlab\.com|bitbucket\.org|codeberg\.org)"
+    r"/[\w.-]+/[\w.-]+|(?:git@|ssh://git@)[\w.-]+[:/][\w.-]+/[\w.-]+",
+    re.IGNORECASE,
+)
+_GIT_CLONE_RE = re.compile(
+    r"(?:git\s+clone|clone\s+repo|fork\s+repo|склониру|клониру|"
+    r"репозитор|pull\s+request|\bpr\b|\bmr\b|merge\s+request)",
+    re.IGNORECASE,
+)
+
+
+def task_has_git_repo(task: str) -> bool:
+    """True when the user pointed at a remote git repo / PR workflow."""
+    text = task or ""
+    if _GIT_HOST_RE.search(text):
+        return True
+    low = text.lower()
+    if ".git" in low and ("http://" in low or "https://" in low or "git@" in low):
+        return True
+    if _GIT_CLONE_RE.search(text) and (
+        "http" in low or "git@" in low or "github" in low or "gitlab" in low
+    ):
+        return True
+    return False
+
+
+def _infer_coding_tier(
+    task: str,
+    triage: dict[str, Any] | None,
+    *,
+    coding_hits: int,
+) -> str:
+    """jupyter_basic | complex_coder | none — JEv first, then heuristics."""
+    if task_has_git_repo(task):
+        return "complex_coder"
+    t = triage or {}
+    raw = str(t.get("coding_tier") or "").strip().casefold()
+    if raw in {"none", "jupyter_basic", "complex_coder"}:
+        if raw == "none" and coding_hits >= 2:
+            return "complex_coder"
+        if raw == "none" and coding_hits == 1 and t.get("domain_intent") == "code_exec":
+            return "jupyter_basic"
+        return raw
+    low = (task or "").lower()
+    complex_markers = (
+        "etl",
+        "pipeline",
+        "пайплайн",
+        "multi-file",
+        "мультифайл",
+        "pytest",
+        "tdd",
+        "dashboard",
+        "plotly",
+        "fastapi",
+        "typescript",
+        "javascript",
+        "leetcode",
+        "o(log",
+        "class solution",
+        "transform.py",
+        "c++",
+        ".cpp",
+        "архитектур",
+        "рефактор",
+        "отлад",
+        "debug",
+        "github.com",
+        "gitlab.com",
+        "git clone",
+        "pull request",
+        "merge request",
+    )
+    basic_markers = (
+        "посчитай",
+        "калькулятор",
+        "jupyter",
+        "numpy",
+        "формул",
+        "math.",
+        "одностроч",
+        "быстрый скрипт",
+        "probe",
+    )
+    if any(m in low for m in complex_markers) or coding_hits >= 2:
+        return "complex_coder"
+    if t.get("domain_intent") == "code_exec" or coding_hits == 1:
+        if any(m in low for m in basic_markers) and coding_hits <= 1:
+            return "jupyter_basic"
+        if coding_hits >= 1:
+            return "complex_coder" if coding_hits >= 2 else "jupyter_basic"
+    return "none"
+
+
 def task_needs_plan(task: str, triage: dict[str, Any] | None = None) -> dict[str, Any]:
     """Decide whether to inject [planner] gate. Returns flags for prompt tweaks."""
     t = triage or {}
     low = (task or "").lower()
+    git_repo = task_has_git_repo(task)
     coding_hits = sum(
         1
         for m in (
@@ -641,9 +748,17 @@ def task_needs_plan(task: str, triage: dict[str, Any] | None = None) -> dict[str
             "парсер",
             "баг",
             "функци",
+            "github.com",
+            "gitlab.com",
+            "git clone",
+            "pull request",
+            "merge request",
+            "репозитор",
         )
         if m in low
     )
+    if git_repo:
+        coding_hits = max(coding_hits, 2)
     creative_hits = sum(
         1
         for m in (
@@ -666,6 +781,7 @@ def task_needs_plan(task: str, triage: dict[str, Any] | None = None) -> dict[str
         for m in ("реклам", "картинк", "тест", "код", "файл", "pdf", "баннер", "image")
         if m in low
     )
+    coding_tier = _infer_coding_tier(task, t, coding_hits=coding_hits)
     need = t.get("task_complexity") in {
         "multi_step_plan",
         "deep_research_needed",
@@ -675,6 +791,8 @@ def task_needs_plan(task: str, triage: dict[str, Any] | None = None) -> dict[str
     ):
         need = True
     if coding_hits >= 2 or creative_hits >= 2 or deliverable_hits >= 2:
+        need = True
+    if coding_tier == "complex_coder":
         need = True
     if (
         not need
@@ -687,6 +805,8 @@ def task_needs_plan(task: str, triage: dict[str, Any] | None = None) -> dict[str
         "coding_hits": coding_hits,
         "creative_hits": creative_hits,
         "deliverable_hits": deliverable_hits,
+        "coding_tier": coding_tier,
+        "git_repo": git_repo,
     }
 
 
@@ -759,7 +879,17 @@ def run_agent_turn(
     coding_hits = int(plan_flags["coding_hits"])
     creative_hits = int(plan_flags["creative_hits"])
     deliverable_hits = int(plan_flags["deliverable_hits"])
-    if need_plan:
+    coding_tier = str(plan_flags.get("coding_tier") or "none")
+    if coding_tier == "jupyter_basic":
+        agent_task = (
+            f"{task.rstrip()}\n\n"
+            "[JUPYTER TASK] Базовый Python-скрипт/расчёт: используй jupyter_exec "
+            "(stateful REPL), без тяжёлого subagent. Durable файл — только если "
+            "явно нужен scripts/*.py + workspace_run."
+        )
+        if on_step:
+            on_step({"phase": "jupyter", "detail": "jupyter_basic"})
+    elif need_plan:
         if max_steps is None:
             steps = max(steps, 32 if use_max else 24)
         # No generic seed checklist — model must plan_write_ solution steps itself.
@@ -770,19 +900,49 @@ def run_agent_turn(
             "не мета про tools. "
             "По ходу plan_update_; если всплыла новая сложность — перепиши plan_write_."
         )
-        if coding_hits >= 2:
+        if coding_tier == "complex_coder" or coding_hits >= 2:
             agent_task += (
                 "\n[CODING TASK] Preloaded: dev-coding-router, agent-tool-discipline, "
                 "sandbox-coding+SKELETON_APPEND, verification-before-completion, "
                 "jupyter-python, duckdb-analytics, frontend-design, "
-                "telegram-web-research. "
+                "telegram-web-research"
+                + (", sandbox-github" if use_max or plan_flags.get("git_repo") else "")
+                + ". "
                 "Hermes packs via load_skill when needed: tdd-iron, "
                 "systematic-debugging, spike, simplify-code, requesting-code-review, "
                 "subagent-driven-development. "
                 "Follow skeleton→append → workspace_run → downloads/|output/. "
                 "Product = files on disk via tools; not a text report instead of files."
             )
-        if coding_hits < 2 and (
+            if plan_flags.get("git_repo"):
+                agent_task += (
+                    "\n[GIT REPO -> CLONE SCOUT THEN CODE] Пользователь дал git/GitHub "
+                    "репозиторий. Порядок жёсткий:\n"
+                    "1) СНАЧАЛА lead сам: workspace_bash `git clone` в "
+                    "`repos/<name>` (skill sandbox-github, учётка CEC-AgentBot).\n"
+                    "2) Базовая разведка: дерево, README, точки входа "
+                    "(workspace_bash / workspace_read / serena) — короткий обзор, "
+                    "без глубокого рефактора.\n"
+                    "3) Потом реализация: "
+                    + (
+                        "delegate_subagent(role=\"code\", task=...) на qwen4-coder "
+                        "с путём клона + ТЗ пользователя (субагент сам plan_write_). "
+                        "PR/MR — sandbox-github + Co-authored-by Adamant Agent."
+                        if use_max
+                        else "правь в sandbox сам; PR/MR через sandbox-github "
+                        "если попросили."
+                    )
+                    + " Не правь код до clone. Не выводи токен."
+                )
+            elif use_max:
+                agent_task += (
+                    "\n[COMPLEX CODING -> QWEN4-CODER] Сложная задача кодинга в MAX: "
+                    "делегируй реализацию через delegate_subagent(role=\"code\", "
+                    "task=...) — крутится на qwen4-coder (200k контекст, pstack "
+                    "скиллы, полный sandbox). Сам субагент пишет свой plan_write_ "
+                    "для разработки. Простые проверочные расчёты — jupyter_exec."
+                )
+        if coding_hits < 2 and coding_tier != "complex_coder" and (
             creative_hits >= 2 or deliverable_hits >= 2
         ):
             agent_task += (
@@ -797,6 +957,7 @@ def run_agent_turn(
                     "phase": "plan",
                     "detail": "await_plan_write",
                     "jev": triage.get("task_complexity") or "heuristic",
+                    "coding_tier": coding_tier,
                 }
             )
     model = chat_model(chat_max=use_max) if mode == 4 else chat_model(chat_max=False)
@@ -815,14 +976,19 @@ def run_agent_turn(
                 )
         except Exception:
             pass
-    coding_turn = coding_hits >= 2
+    coding_turn = (
+        coding_tier == "complex_coder"
+        or coding_hits >= 2
+        or bool(plan_flags.get("git_repo"))
+    )
     if (
         not coding_turn
         and coding_hits >= 1
         and triage.get("task_complexity") == "multi_step_plan"
     ):
         coding_turn = True
-    if not coding_turn:
+    want_file_artifacts = False
+    if not coding_turn and coding_tier != "jupyter_basic":
         try:
             from infrastructure.deliverable_preview import (
                 file_artifact_intent,
@@ -834,6 +1000,24 @@ def run_agent_turn(
             )
         except Exception:
             pass
+    try:
+        from infrastructure.deliverable_preview import (
+            file_artifact_intent,
+            office_intent,
+        )
+
+        want_file_artifacts = bool(file_artifact_intent(task)) and not bool(
+            office_intent(task)
+        )
+    except Exception:
+        want_file_artifacts = False
+    # Git clone/PR work lands in repos/ — do not force downloads/ artifacts.
+    if plan_flags.get("git_repo") and not want_file_artifacts:
+        force_files = False
+    else:
+        force_files = bool(want_file_artifacts) or (
+            bool(coding_turn) and not bool(plan_flags.get("git_repo"))
+        )
     result = run_bot_agent_loop(
         user_id=user_id,
         ui_mode=mode,
@@ -845,7 +1029,7 @@ def run_agent_turn(
             mode, chat_max=use_max, coding=coding_turn
         ),
         intent_task=task,
-        force_files=bool(coding_turn),
+        force_files=force_files,
         max_steps=steps,
         on_step=on_step,
         data_dir=data_dir,
