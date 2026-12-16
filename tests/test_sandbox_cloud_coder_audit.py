@@ -323,3 +323,124 @@ def test_lead_repos_edit_allowed_after_delegate_code() -> None:
     )
     assert isinstance(out, ToolMessage)
     assert str(out.content) == "edited"
+
+
+def test_pr_required_rejects_patch_only_accepts_pr_url(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from infrastructure.deliverable_preview import (
+        git_task_has_valid_outcome,
+        git_task_requires_pr,
+        heuristic_deliverable_check,
+    )
+    from infrastructure import tools_workspace as tw
+
+    monkeypatch.setenv("TELEGRAM_BOT_WORKSPACE_DIR", str(tmp_path / "ws"))
+    monkeypatch.setattr(tw, "_sandbox_container_running", lambda: False)
+    root = tw.ensure_workspace(11, data_dir=tmp_path)
+    patch = root / "downloads" / "Telegram-agent-bot.patch"
+    patch.parent.mkdir(parents=True, exist_ok=True)
+    patch.write_text("diff\n", encoding="utf-8")
+    (root / "repos" / "Telegram-agent-bot" / ".git").mkdir(parents=True, exist_ok=True)
+
+    task = (
+        "https://github.com/svergio/Telegram-agent-bot — открой PR в ветку test. "
+        "Если push/PR невозможны — downloads/Telegram-agent-bot.patch"
+    )
+    assert git_task_requires_pr(task) is True
+    assert (
+        git_task_has_valid_outcome(
+            answer="Готово, вот downloads/Telegram-agent-bot.patch",
+            media_paths=["downloads/Telegram-agent-bot.patch"],
+            workspace=root,
+            task=task,
+        )
+        is False
+    )
+    heur_bad = heuristic_deliverable_check(
+        task=task,
+        answer="Сделано, патч: downloads/Telegram-agent-bot.patch",
+        media_paths=["downloads/Telegram-agent-bot.patch"],
+        previews=[{"name": "Telegram-agent-bot.patch", "ext": ".patch", "exists": True, "size_bytes": 10}],
+        workspace=root,
+    )
+    assert heur_bad["ok"] is False
+    assert "git_pr_url_missing" in heur_bad["reasons"]
+
+    heur_ok = heuristic_deliverable_check(
+        task=task,
+        answer=(
+            "Добавил send_animation для GIF. "
+            "PR: https://github.com/svergio/Telegram-agent-bot/pull/99"
+        ),
+        media_paths=[],
+        previews=[],
+        workspace=root,
+    )
+    assert heur_ok["ok"] is True
+    assert "git_pr_url_missing" not in heur_ok["reasons"]
+
+
+def test_plan_pr_step_requires_pr_url_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from infrastructure import agent_planner as ap
+    from infrastructure import tools_workspace as tw
+
+    monkeypatch.setenv("TELEGRAM_BOT_WORKSPACE_DIR", str(tmp_path / "ws"))
+    monkeypatch.setattr(tw, "_sandbox_container_running", lambda: False)
+    root = tw.ensure_workspace(12, data_dir=tmp_path)
+    (root / "repos" / "demo" / ".git").mkdir(parents=True, exist_ok=True)
+    (root / "downloads").mkdir(parents=True, exist_ok=True)
+    (root / "downloads" / "x.patch").write_text("p\n", encoding="utf-8")
+
+    assert ap.step_title_requires_pr("Open PR into test") is True
+    bad, msg = ap.evidence_satisfies_done(
+        12,
+        "downloads/x.patch",
+        data_dir=tmp_path,
+        require_pr_url=True,
+    )
+    assert bad is False
+    assert "pull" in msg.lower() or "pr" in msg.lower()
+
+    ok, detail = ap.evidence_satisfies_done(
+        12,
+        "https://github.com/owner/demo/pull/3",
+        data_dir=tmp_path,
+        require_pr_url=True,
+    )
+    assert ok is True
+    assert "pull/3" in detail
+
+
+def test_coder_preload_includes_pstack_and_sandbox_github() -> None:
+    from infrastructure.bot_skills import PRELOAD_CODER_MAX, with_skills
+    from infrastructure.tools_subagent import _ROLE_SYSTEM, _build_code_system
+
+    names = []
+    for item in PRELOAD_CODER_MAX:
+        if isinstance(item, (tuple, list)):
+            names.append(str(item[0]))
+        else:
+            names.append(str(item))
+    for need in (
+        "pstack-architect",
+        "pstack-tdd",
+        "pstack-principles",
+        "pstack-clean-code",
+        "sandbox-github",
+    ):
+        assert need in names
+
+    blob = with_skills("BASE", PRELOAD_CODER_MAX, chat_max=True, max_chars=48_000)
+    assert "pstack-architect" in blob
+    assert "sandbox-github" in blob
+    assert "generate_image_qwen" in _ROLE_SYSTEM["code"]
+    assert "NEVER" in _ROLE_SYSTEM["code"] or "never" in _ROLE_SYSTEM["code"].lower()
+    assert "gh pr create" in _ROLE_SYSTEM["code"]
+    assert "format-patch" in _ROLE_SYSTEM["code"]
+
+    sys_max = _build_code_system(chat_max=True)
+    assert "pstack-architect" in sys_max
+    assert "sandbox-github" in sys_max

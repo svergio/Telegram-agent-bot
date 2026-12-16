@@ -417,6 +417,11 @@ def with_skills(
     base = (system or "").rstrip()
     skills = build_skills_append(names, chat_max=chat_max, max_chars=max_chars)
     if not skills:
+        log.error(
+            "with_skills: empty append for names=%s chat_max=%s",
+            [str(n) for n in names][:12],
+            chat_max,
+        )
         return base
     if not base:
         return skills

@@ -929,10 +929,13 @@ def run_agent_turn(
                         "3) Сразу после scout: "
                         "delegate_subagent(role=\"code\", task=...) на qwen4-coder — "
                         "в task передай путь `repos/<name>`, найденные файлы/строки "
-                        "и полное ТЗ (ветка, правки, тесты, fork+PR или "
-                        "downloads/<repo>.patch). Субагент сам plan_write_, "
+                        "и полное ТЗ (ветка, правки, тесты, fork+PR; patch только "
+                        "если gh pr create упал). Субагент сам plan_write_, "
                         "commit с Co-authored-by Adamant Agent, fork/PR.\n"
-                        "Не правь код до clone. Не выводи токен."
+                        "4) Финал юзеру (после coder): 2–4 предложения RU + URL PR "
+                        "(не дамп .patch). Демо GIF для send_animation — готовый "
+                        ".gif из сети/jupyter/downloads/, НЕ generate_image_qwen.\n"
+                        "Не правь код до clone. Не выводи токен. Clarify — только lead."
                     )
                 else:
                     agent_task += (

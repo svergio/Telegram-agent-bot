@@ -1,16 +1,13 @@
 from __future__ import annotations
 
-import io
+import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
-
-import pytest
 
 from interfaces.telegram_handlers import _send_media
 
 
-@pytest.mark.asyncio
-async def test_gif_disk_path_uses_send_animation(tmp_path):
+def test_gif_disk_path_uses_send_animation(tmp_path):
     gif_file = tmp_path / "test.gif"
     gif_file.write_bytes(b"GIF89a" + b"\x00" * 100)
 
@@ -24,21 +21,21 @@ async def test_gif_disk_path_uses_send_animation(tmp_path):
 
     with patch("interfaces.telegram_handlers._resolve_media_paths") as mock_resolve:
         mock_resolve.return_value = [gif_file]
-
-        await _send_media(
-            chat_id=123,
-            context=context,
-            paths=[str(gif_file)],
-            user_id=456,
-            ui_mode=0,
+        asyncio.run(
+            _send_media(
+                chat_id=123,
+                context=context,
+                paths=[str(gif_file)],
+                user_id=456,
+                ui_mode=0,
+            )
         )
 
     bot.send_animation.assert_called_once()
     bot.send_photo.assert_not_called()
 
 
-@pytest.mark.asyncio
-async def test_png_disk_path_uses_send_photo(tmp_path):
+def test_png_disk_path_uses_send_photo(tmp_path):
     png_file = tmp_path / "test.png"
     png_file.write_bytes(b"\x89PNG" + b"\x00" * 100)
 
@@ -52,21 +49,21 @@ async def test_png_disk_path_uses_send_photo(tmp_path):
 
     with patch("interfaces.telegram_handlers._resolve_media_paths") as mock_resolve:
         mock_resolve.return_value = [png_file]
-
-        await _send_media(
-            chat_id=123,
-            context=context,
-            paths=[str(png_file)],
-            user_id=456,
-            ui_mode=0,
+        asyncio.run(
+            _send_media(
+                chat_id=123,
+                context=context,
+                paths=[str(png_file)],
+                user_id=456,
+                ui_mode=0,
+            )
         )
 
     bot.send_photo.assert_called_once()
     bot.send_animation.assert_not_called()
 
 
-@pytest.mark.asyncio
-async def test_gif_pg_path_uses_send_animation():
+def test_gif_pg_path_uses_send_animation():
     bot = MagicMock()
     bot.send_animation = AsyncMock()
     bot.send_photo = AsyncMock()
@@ -85,21 +82,21 @@ async def test_gif_pg_path_uses_send_animation():
 
     with patch("interfaces.telegram_handlers._resolve_media_paths") as mock_resolve:
         mock_resolve.return_value = pg_items
-
-        await _send_media(
-            chat_id=123,
-            context=context,
-            paths=["pg://media/test123"],
-            user_id=456,
-            ui_mode=0,
+        asyncio.run(
+            _send_media(
+                chat_id=123,
+                context=context,
+                paths=["pg://media/test123"],
+                user_id=456,
+                ui_mode=0,
+            )
         )
 
     bot.send_animation.assert_called_once()
     bot.send_photo.assert_not_called()
 
 
-@pytest.mark.asyncio
-async def test_png_pg_path_uses_send_photo():
+def test_png_pg_path_uses_send_photo():
     bot = MagicMock()
     bot.send_animation = AsyncMock()
     bot.send_photo = AsyncMock()
@@ -118,13 +115,14 @@ async def test_png_pg_path_uses_send_photo():
 
     with patch("interfaces.telegram_handlers._resolve_media_paths") as mock_resolve:
         mock_resolve.return_value = pg_items
-
-        await _send_media(
-            chat_id=123,
-            context=context,
-            paths=["pg://media/test456"],
-            user_id=456,
-            ui_mode=0,
+        asyncio.run(
+            _send_media(
+                chat_id=123,
+                context=context,
+                paths=["pg://media/test456"],
+                user_id=456,
+                ui_mode=0,
+            )
         )
 
     bot.send_photo.assert_called_once()
