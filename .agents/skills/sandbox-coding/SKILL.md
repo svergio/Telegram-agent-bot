@@ -48,6 +48,7 @@ Prefer for **single-file / TDD micro-steps**:
 
 - `workspace_write` / `workspace_edit` / `workspace_read` / `workspace_run`
 - MAX: `workspace_bash`, `workspace_install` if a package is missing
+- Repo clone / commit / PR → load `sandbox-github` (CEC-AgentBot + Adamant co-author)
 
 Deliverables the user must receive → `downloads/` (or `output/`, auto-harvested).  
 User-facing answer = final method/code after green — not a Тест/PASS meta-table.

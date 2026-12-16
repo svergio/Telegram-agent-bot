@@ -10,6 +10,9 @@ from typing import Any, Callable
 
 from config import (
     chat_model,
+    coder_context_limit,
+    coder_model,
+    coder_subagent_max_steps,
     effective_subagent_parallel,
     subagent_max_steps,
     subagent_model,
@@ -56,19 +59,30 @@ _ROLE_TOOL_NAMES: dict[str, frozenset[str]] = {
         {
             "web_search",
             "fetch_url",
+            "scrape_site",
+            "browser_navigate",
+            "browser_snapshot",
+            "browser_click",
+            "browser_screenshot",
             "jupyter_exec",
+            "list_skills",
+            "load_skill",
             "workspace_list",
             "workspace_grep",
             "workspace_read",
             "workspace_write",
             "workspace_edit",
+            "workspace_state_patch",
             "workspace_run",
             "workspace_bash",
             "workspace_install",
+            "workspace_download",
             "workspace_send",
             "serena_repl",
             "duckdb_query",
             "duckdb_schema",
+            "plan_write_",
+            "plan_update_",
         }
     ),
 }
@@ -96,10 +110,16 @@ _ROLE_SYSTEM: dict[str, str] = {
         "Draft body language: Russian when the task is RU."
     ),
     "code": (
-        "You are a code subagent. Loop: brief think -> one small tool act "
+        "You are a code subagent. For non-trivial work: first plan_write_ with 3–6 "
+        "SOLUTION milestones (shape/tests/impl/artifacts), then execute; "
+        "plan_update_ with path evidence after each milestone; rewrite plan_write_ "
+        "if scope grows. "
+        "Loop: brief think -> one small tool act "
         "(prefer serena_repl for multi-file create/edit; workspace_write for a "
         "single simple file; then workspace_run/jupyter_exec/duckdb_* to verify) -> "
         "observe stdout/files -> fix if red. "
+        "Follow pstack-architect (shape first), pstack-tdd (RED then GREEN), "
+        "pstack-principles, pstack-clean-code. "
         "CSV/ETL/multi-file: skeleton ≤1.5k then append/s.edit chunks ≤1.5k — "
         "never one giant tool-arg. Chat code is NOT a deliverable; use tools. "
         "No content.md / office-docs as product. Docs via web_search/fetch only if required. "
@@ -160,7 +180,13 @@ def normalize_role(role: str) -> str | None:
     return aliases.get(key)
 
 
-def resolve_child_model(*, chat_max: bool = False) -> str:
+def resolve_child_model(role: str = "", *, chat_max: bool = False) -> str:
+    """Pick child model. MAX code role → qwen4-coder; never Inkling."""
+    normalized = normalize_role(role) if role else None
+    if normalized == "code" and chat_max:
+        chosen = (coder_model(chat_max=True) or "").strip()
+        if chosen and "inkling" not in chosen.casefold():
+            return chosen
     chosen = (subagent_model(chat_max=bool(chat_max)) or "").strip()
     lead = chat_model(chat_max=bool(chat_max))
     if not chosen:
@@ -171,7 +197,14 @@ def resolve_child_model(*, chat_max: bool = False) -> str:
     return chosen
 
 
-def build_child_tools(role: str, *, user_id: int, chat_max: bool = False) -> list[Any]:
+def build_child_tools(
+    role: str,
+    *,
+    user_id: int,
+    chat_max: bool = False,
+    task: str = "",
+    turn_id: str = "",
+) -> list[Any]:
     allowed = _ROLE_TOOL_NAMES.get(role) or frozenset()
     tools: list[Any] = []
     try:
@@ -192,6 +225,26 @@ def build_child_tools(role: str, *, user_id: int, chat_max: bool = False) -> lis
         tools.extend(build_serena_tools(user_id))
     except Exception:  # noqa: BLE001
         log.debug("serena tools unavailable for subagent", exc_info=True)
+    if role == "code":
+        try:
+            from infrastructure.bot_skills import build_skill_tools
+
+            tools.extend(build_skill_tools(chat_max=bool(chat_max), user_id=user_id))
+        except Exception:  # noqa: BLE001
+            log.debug("skill tools unavailable for code subagent", exc_info=True)
+        try:
+            from infrastructure.agent_planner import build_plan_tools
+
+            tid = (turn_id or "").strip() or f"subagent-code-{user_id}-{int(time.time())}"
+            tools.extend(
+                build_plan_tools(
+                    user_id=user_id,
+                    turn_id=tid,
+                    task=(task or "").strip(),
+                )
+            )
+        except Exception:  # noqa: BLE001
+            log.debug("plan tools unavailable for code subagent", exc_info=True)
     return [t for t in tools if getattr(t, "name", "") in allowed]
 
 
@@ -240,6 +293,24 @@ def _merge_fresh_downloads(
     return files_out, media_out
 
 
+def _build_code_system(*, chat_max: bool) -> str:
+    base = _ROLE_SYSTEM["code"]
+    if not chat_max:
+        return base
+    try:
+        from infrastructure.bot_skills import PRELOAD_CODER_MAX, with_skills
+
+        return with_skills(
+            base,
+            PRELOAD_CODER_MAX,
+            chat_max=True,
+            max_chars=48_000,
+        )
+    except Exception:  # noqa: BLE001
+        log.debug("PRELOAD_CODER_MAX failed", exc_info=True)
+        return base
+
+
 def run_subagent(
     role: str,
     task: str,
@@ -269,14 +340,39 @@ def run_subagent(
 
     from infrastructure.agent_harness import run_bot_agent_loop
 
-    model = resolve_child_model(chat_max=bool(chat_max))
-    max_steps = subagent_max_steps()
-    tools = build_child_tools(normalized, user_id=user_id, chat_max=bool(chat_max))
-    system = _ROLE_SYSTEM[normalized]
+    lead_model = chat_model(chat_max=bool(chat_max))
+    model = resolve_child_model(normalized, chat_max=bool(chat_max))
+    heavy_coder = normalized == "code" and bool(chat_max)
+    if heavy_coder:
+        max_steps = coder_subagent_max_steps(chat_max=True)
+        max_tokens = 4096
+        enable_headroom = True
+        ctx_limit: int | None = coder_context_limit()
+        system = _build_code_system(chat_max=True)
+    else:
+        max_steps = subagent_max_steps()
+        max_tokens = 1200
+        enable_headroom = False
+        ctx_limit = None
+        system = _ROLE_SYSTEM[normalized]
+
+    child_turn_id = f"subagent-{normalized}-{user_id}-{int(time.time())}"
+    tools = build_child_tools(
+        normalized,
+        user_id=user_id,
+        chat_max=bool(chat_max),
+        task=brief,
+        turn_id=child_turn_id,
+    )
     child_task = (
         f"Role: {normalized}. Complete the task with tools and return a compact result.\n"
-        f"Task:\n{brief}"
     )
+    if heavy_coder:
+        child_task += (
+            "Non-trivial coding: start with plan_write_ (3–6 solution milestones), "
+            "then tools; plan_update_ with path/PASS evidence.\n"
+        )
+    child_task += f"Task:\n{brief}"
     timeout_sec = max(120.0, float(max_steps) * 40.0)
     turn_start_mtime_ns = time.time_ns()
 
@@ -301,10 +397,13 @@ def run_subagent(
             model=model,
             system_prompt=system,
             max_steps=max_steps,
+            max_tokens=max_tokens,
             on_step=_forward,
             enable_history=False,
-            enable_headroom=False,
+            enable_headroom=enable_headroom,
             chat_max=bool(chat_max),
+            context_limit=ctx_limit,
+            force_files=heavy_coder,
         )
 
     _emit(
@@ -326,7 +425,18 @@ def run_subagent(
             "files": [],
             "model": model,
         }
+
+    swapped = False
     try:
+        if heavy_coder and model and model != lead_model:
+            try:
+                from infrastructure.local_llm import prepare_swap_for_model
+
+                prepare_swap_for_model(model, wait_ready_sec=45.0)
+                swapped = True
+            except Exception as exc:  # noqa: BLE001
+                log.warning("coder swap to %s failed: %s", model, exc)
+
         with ThreadPoolExecutor(max_workers=1) as pool:
             fut = pool.submit(_run)
             try:
@@ -351,6 +461,13 @@ def run_subagent(
             "model": model,
         }
     finally:
+        if swapped and lead_model:
+            try:
+                from infrastructure.local_llm import prepare_swap_for_model
+
+                prepare_swap_for_model(lead_model, wait_ready_sec=30.0)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("restore lead model %s failed: %s", lead_model, exc)
         sem.release()
 
     answer = str(result.get("answer") or "").strip()
@@ -406,12 +523,14 @@ def build_subagent_tools(
 
     @tool
     def delegate_subagent(role: str, task: str) -> str:
-        """Spawn a castrated subagent on the same chat model (not Inkling).
+        """Spawn a castrated subagent.
 
-        Roles: research (search/scrape), write (essay/referat draft), code (sandbox script).
-        Use for >=2 independent parallel workstreams; children have serena_repl too.
+        Roles: research (search/scrape), write (essay/referat draft), code (sandbox).
+        In MAX, role=code runs on qwen4-coder (200k ctx, pstack skills, full sandbox).
+        Use for >=2 independent parallel workstreams or heavy coding; children have serena_repl.
         Parent may still edit sequentially via serena_repl/workspace_* — use BOTH
         appropriately. Keep images, deep_research, plan, clarify on the parent.
+        Basic Python probes stay on jupyter_exec (parent), not this tool.
         Returns JSON: ok, role, summary, files.
         """
         result = run_subagent(

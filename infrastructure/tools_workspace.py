@@ -88,6 +88,7 @@ _CXX_EXTS = {".c", ".cc", ".cpp", ".cxx"}
 _LOCAL_ENV_WHITELIST = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "PYTHONPATH", "NODE_PATH")
 _GC_MAX_AGE_SEC = 7 * 24 * 3600
 _READ_MAX = 50_000
+_READ_MAX_CHAT_MAX = 120_000
 _OUT_MAX = 12_000
 _DOWNLOAD_MAX = 20 * 1024 * 1024
 _ATTACH_MAX_BYTES = 45 * 1024 * 1024
@@ -95,10 +96,10 @@ _GREP_MAX_HITS = 40
 _GREP_MAX_FILE = 2_000_000
 _RUN_TIMEOUT_DEFAULT = 30
 _RUN_TIMEOUT_MAX_NORMAL = 60
-_RUN_TIMEOUT_MAX_CHAT_MAX = 120
+_RUN_TIMEOUT_MAX_CHAT_MAX = 300
 _BASH_TIMEOUT_DEFAULT = 60
 _BASH_TIMEOUT_MAX_NORMAL = 60
-_BASH_TIMEOUT_MAX_CHAT_MAX = 120
+_BASH_TIMEOUT_MAX_CHAT_MAX = 300
 
 
 def _workspace_uid(user_id: str | int) -> str:
@@ -805,17 +806,29 @@ def workspace_grep(
     return "\n".join(hits) if hits else f"(no hits for {q!r})"
 
 
+def _read_cap(*, chat_max: bool = False) -> int:
+    raw = (env("WORKSPACE_READ_MAX_CHARS") or "").strip()
+    if raw:
+        try:
+            return max(8_000, min(500_000, int(raw)))
+        except ValueError:
+            pass
+    return _READ_MAX_CHAT_MAX if chat_max else _READ_MAX
+
+
 def workspace_read(
     user_id: str | int,
     path: str,
     *,
     data_dir: Path | None = None,
+    chat_max: bool = False,
 ) -> str:
     target = resolve_in_workspace(user_id, path, data_dir=data_dir, must_exist=True)
     data = target.read_bytes()
     text = data.decode("utf-8", errors="replace")
-    if len(text) > _READ_MAX:
-        return text[:_READ_MAX] + "\n…(truncated)"
+    cap = _read_cap(chat_max=chat_max)
+    if len(text) > cap:
+        return text[:cap] + "\n…(truncated)"
     return text
 
 
@@ -1141,14 +1154,16 @@ def _run_script_local(
     *,
     timeout: int,
     data_dir: Path | None = None,
+    argv: str = "",
 ) -> str:
     ext = target.suffix.lower()
     rel = _rel_to_root(root, target)
     env_local = _local_env(user_id, data_dir=data_dir)
+    extra_parts = shlex.split(argv) if argv else []
     if ext == ".py":
-        cmd = [_python_bin(user_id, data_dir=data_dir), str(target)]
+        cmd = [_python_bin(user_id, data_dir=data_dir), str(target), *extra_parts]
     elif ext == ".sh":
-        cmd = ["bash", str(target)]
+        cmd = ["bash", str(target), *extra_parts]
     elif ext in _CXX_EXTS:
         cc = _cxx_compiler(ext)
         if not shutil.which(cc):
@@ -1164,7 +1179,12 @@ def _run_script_local(
         build_dir = root / ".build"
         build_dir.mkdir(parents=True, exist_ok=True)
         out_bin = build_dir / f"{target.stem}_{os.getpid()}"
-        shell = _cxx_compile_and_run_cmd(str(target), str(out_bin), ext=ext)
+        std = "-std=c11" if ext == ".c" else "-std=c++17"
+        extra = (" " + " ".join(shlex.quote(p) for p in extra_parts)) if extra_parts else ""
+        shell = (
+            f"{cc} -O2 {std} -o {shlex.quote(str(out_bin))} {shlex.quote(str(target))} "
+            f"&& {shlex.quote(str(out_bin))}{extra}"
+        )
         try:
             proc = subprocess.run(
                 ["bash", "-lc", shell],
@@ -1190,7 +1210,7 @@ def _run_script_local(
         node = _node_bin()
         if not shutil.which(node) and node == "node":
             return "TOOL_ERROR node not found on PATH"
-        cmd = [node, str(target)]
+        cmd = [node, str(target), *extra_parts]
     try:
         proc = subprocess.run(
             cmd,
@@ -1215,26 +1235,32 @@ def _run_script_sandbox(
     *,
     timeout: int,
     ext: str,
+    argv: str = "",
 ) -> str:
     wd = _container_workdir(user_id)
     container_script = f"{wd}/{rel_path}"
+    extra = f" {argv}" if argv else ""
     if ext == ".py":
         runner = (
             f'if [ -x "{wd}/.venv/bin/python" ]; then '
-            f'"{wd}/.venv/bin/python" {shlex.quote(container_script)}; '
-            f"else python3 {shlex.quote(container_script)}; fi"
+            f'"{wd}/.venv/bin/python" {shlex.quote(container_script)}{extra}; '
+            f"else python3 {shlex.quote(container_script)}{extra}; fi"
         )
     elif ext == ".sh":
-        runner = f'bash {shlex.quote(container_script)}'
+        runner = f"bash {shlex.quote(container_script)}{extra}"
     elif ext in _CXX_EXTS:
         out_bin = f"{wd}/.build/{Path(rel_path).stem}_$$"
+        # Compile once; run binary with argv (compile cmd has no argv).
         runner = (
             f'mkdir -p "{wd}/.build" && '
-            f"{_cxx_compile_and_run_cmd(container_script, out_bin, ext=ext)}; "
+            f"{_cxx_compiler(ext)} -O2 "
+            f"{'-std=c11' if ext == '.c' else '-std=c++17'} "
+            f"-o {shlex.quote(out_bin)} {shlex.quote(container_script)} && "
+            f"{shlex.quote(out_bin)}{extra}; "
             f"ec=$?; rm -f {shlex.quote(out_bin)}; exit $ec"
         )
     else:
-        runner = f"node {shlex.quote(container_script)}"
+        runner = f"node {shlex.quote(container_script)}{extra}"
     try:
         proc = _docker_exec_bash(user_id, runner, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -1253,6 +1279,22 @@ def _run_script_sandbox(
             ensure_ascii=False,
         )
     return _format_exec_result(proc, path=rel_path, timeout=timeout, backend="docker")
+
+
+def _safe_cli_args(args: str) -> str:
+    raw = (args or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = shlex.split(raw)
+    except ValueError as exc:
+        raise ValueError(f"invalid argv: {exc}") from exc
+    if len(parts) > 32:
+        raise ValueError("too many argv tokens (max 32)")
+    for p in parts:
+        if len(p) > 512:
+            raise ValueError("argv token too long")
+    return " ".join(shlex.quote(p) for p in parts)
 
 
 def workspace_run(
@@ -1280,9 +1322,7 @@ def workspace_run(
         raise ValueError("only .py / .js / .mjs / .ts / .sh / .c / .cc / .cpp / .cxx")
     timeout = _clip_run_timeout(timeout_sec, chat_max=chat_max)
     rel = _rel_to_root(root, target)
-    extra = (args or "").strip()
-    if extra:
-        raise ValueError("args not supported yet; bake arguments into the script")
+    argv_q = _safe_cli_args(args)
 
     before = _snapshot_downloads(root)
     merge_kw = {
@@ -1292,14 +1332,18 @@ def workspace_run(
     }
     if _sandbox_ready():
         log.info("workspace backend=docker path=%s", rel)
-        result = _run_script_sandbox(user_id, rel, timeout=timeout, ext=ext)
+        result = _run_script_sandbox(
+            user_id, rel, timeout=timeout, ext=ext, argv=argv_q
+        )
         return _merge_media_attachments(
             result, _changed_download_paths(root, before), **merge_kw
         )
     if _sandbox_require():
         return _sandbox_unavailable_error()
     log.info("workspace backend=local path=%s", rel)
-    result = _run_script_local(user_id, target, root, timeout=timeout, data_dir=data_dir)
+    result = _run_script_local(
+        user_id, target, root, timeout=timeout, data_dir=data_dir, argv=argv_q
+    )
     return _merge_media_attachments(
         result, _changed_download_paths(root, before), **merge_kw
     )
@@ -1565,7 +1609,7 @@ def build_workspace_tools(
     def workspace_read_(path: str) -> str:
         """Read a text file from workspace (e.g. scripts/foo.py). Not for .pdf/.xlsx/.docx — use office-docs + jupyter_exec."""
         try:
-            return workspace_read(uid, path, data_dir=ddir)
+            return workspace_read(uid, path, data_dir=ddir, chat_max=max_mode)
         except Exception as exc:  # noqa: BLE001
             return f"TOOL_ERROR workspace_read: {exc}"
 
@@ -1618,7 +1662,7 @@ def build_workspace_tools(
     ) -> str:
         """Run scripts/*.py|.js|.ts|.mjs|.sh|.c|.cpp in Docker sandbox (C/C++ via g++/gcc).
         Follow skill sandbox-coding: exit_code 0 + FAIL in stdout = still failure; iterate until PASS.
-        argv unused — bake CLI args into the script."""
+        argv: optional CLI args string (shell-split, max 32 tokens)."""
         try:
             return workspace_run(
                 uid,
