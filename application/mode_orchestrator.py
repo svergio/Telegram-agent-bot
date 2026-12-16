@@ -915,25 +915,36 @@ def run_agent_turn(
                 "Product = files on disk via tools; not a text report instead of files."
             )
             if plan_flags.get("git_repo"):
-                agent_task += (
-                    "\n[GIT REPO -> CLONE SCOUT THEN CODE] Пользователь дал git/GitHub "
-                    "репозиторий. Порядок жёсткий:\n"
-                    "1) СНАЧАЛА lead сам: workspace_bash `git clone` в "
-                    "`repos/<name>` (skill sandbox-github, учётка CEC-AgentBot).\n"
-                    "2) Базовая разведка: дерево, README, точки входа "
-                    "(workspace_bash / workspace_read / serena) — короткий обзор, "
-                    "без глубокого рефактора.\n"
-                    "3) Потом реализация: "
-                    + (
-                        "delegate_subagent(role=\"code\", task=...) на qwen4-coder "
-                        "с путём клона + ТЗ пользователя (субагент сам plan_write_). "
-                        "PR/MR — sandbox-github + Co-authored-by Adamant Agent."
-                        if use_max
-                        else "правь в sandbox сам; PR/MR через sandbox-github "
-                        "если попросили."
+                if use_max:
+                    agent_task += (
+                        "\n[GIT REPO -> CLONE SCOUT THEN CODE] Пользователь дал "
+                        "git/GitHub репозиторий. Порядок жёсткий (MAX):\n"
+                        "1) Lead: только workspace_bash `git clone` в "
+                        "`repos/<name>` + короткий read-only scout "
+                        "(ls/tree/README/grep, максимум 2–3 команды). "
+                        "Skill sandbox-github, учётка CEC-AgentBot.\n"
+                        "2) ЗАПРЕЩЕНО лиду: workspace_edit/workspace_write внутри "
+                        "`repos/`, git commit, gh repo fork, gh pr create, "
+                        "глубокий рефактор.\n"
+                        "3) Сразу после scout: "
+                        "delegate_subagent(role=\"code\", task=...) на qwen4-coder — "
+                        "в task передай путь `repos/<name>`, найденные файлы/строки "
+                        "и полное ТЗ (ветка, правки, тесты, fork+PR или "
+                        "downloads/<repo>.patch). Субагент сам plan_write_, "
+                        "commit с Co-authored-by Adamant Agent, fork/PR.\n"
+                        "Не правь код до clone. Не выводи токен."
                     )
-                    + " Не правь код до clone. Не выводи токен."
-                )
+                else:
+                    agent_task += (
+                        "\n[GIT REPO -> CLONE SCOUT THEN CODE] Пользователь дал "
+                        "git/GitHub репозиторий. Порядок жёсткий:\n"
+                        "1) СНАЧАЛА: workspace_bash `git clone` в "
+                        "`repos/<name>` (skill sandbox-github).\n"
+                        "2) Базовая разведка: дерево, README, точки входа — "
+                        "короткий обзор.\n"
+                        "3) Потом правь в sandbox сам; PR/MR через sandbox-github "
+                        "если попросили. Не правь код до clone. Не выводи токен."
+                    )
             elif use_max:
                 agent_task += (
                     "\n[COMPLEX CODING -> QWEN4-CODER] Сложная задача кодинга в MAX: "
@@ -1011,11 +1022,12 @@ def run_agent_turn(
         )
     except Exception:
         want_file_artifacts = False
-    # Git clone/PR work lands in repos/ — do not force downloads/ artifacts.
-    if want_file_artifacts:
-        force_files = True
-    elif plan_flags.get("git_repo"):
+    # Git clone/PR work lands in repos/ — do not force downloads/ artifacts
+    # even when the brief mentions *.py paths or a conditional downloads/*.patch.
+    if plan_flags.get("git_repo") and not want_file_artifacts:
         force_files = False
+    elif want_file_artifacts:
+        force_files = True
     else:
         force_files = bool(coding_turn)
     result = run_bot_agent_loop(
