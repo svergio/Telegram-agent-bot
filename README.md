@@ -228,3 +228,7 @@ BOT_EDITION=personal PAYWALL_ENABLED=0 .venv/bin/python -m pytest tests/test_edi
 - **Брендинг:** имя в UI задаётся `PRODUCT_NAME` / `PRODUCT_SHORT_NAME` (в т.ч. для paywall). **Paywall-хост** обязан участвовать в развитии, делиться проблемами и быть в [docs/users.md](./docs/users.md). Подробности: [docs/brand.md](./docs/brand.md), [CONTRIBUTING.md](./CONTRIBUTING.md).  
 - **Privacy:** [PRIVACY.md](./PRIVACY.md) — self-hosted: оператор инстанса отвечает за данные пользователей  
 - **Security:** [SECURITY.md](./SECURITY.md)
+
+## Sandbox GitHub identity
+
+MAX Cloud-Coder commits and PRs use the collaborator [`CEC-AgentBot`](https://github.com/CEC-AgentBot) (CEC Code Agent) with product co-author **Adamant Agent**.
