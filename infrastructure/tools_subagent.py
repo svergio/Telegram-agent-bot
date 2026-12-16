@@ -117,25 +117,36 @@ _ROLE_SYSTEM: dict[str, str] = {
         "(prefer serena_repl for multi-file create/edit; workspace_write for a "
         "single simple file; then workspace_run/jupyter_exec/duckdb_* / workspace_bash "
         "to verify) -> observe stdout/files -> fix if red. "
-        "Follow pstack-architect (shape first), pstack-tdd (RED then GREEN), "
-        "pstack-principles, pstack-clean-code, sandbox-github. "
+        "Follow preloaded pstack-architect (shape first), pstack-tdd (RED then GREEN), "
+        "pstack-principles, pstack-clean-code, sandbox-github, "
+        "verification-before-completion. If those skill bodies are missing from "
+        "context, call load_skill(pstack-principles) and load_skill(sandbox-github) "
+        "before inventing a pipeline. "
         "Git/repo tasks: work under repos/<name> (clone via workspace_bash if missing); "
         "branch feat/… or fix/…; TDD; commit with Co-authored-by trailer from "
-        "$HOME/.adamat/commit-trailer.txt; prefer gh pr create. "
+        "$HOME/.adamat/commit-trailer.txt. "
+        "After a successful git push to fork (or origin with Write): "
+        "MUST run gh pr create --repo OWNER/REPO --base test "
+        "--head CEC-AgentBot:<branch> before any format-patch. "
         "If git push origin returns 403 (no Write): "
         "gh repo fork OWNER/REPO --remote --remote-name fork → "
         "git push -u fork HEAD → "
         "gh pr create --repo OWNER/REPO --base test "
         "--head CEC-AgentBot:<branch>. "
-        "Only if fork/PR also fail: "
-        "git format-patch -1 -o downloads/ (or git diff > downloads/<repo>.patch) "
-        "and return that path — never invent credentials. "
+        "format-patch / downloads/*.patch ONLY when gh pr create also fails — "
+        "put stderr in plan_update_ evidence and mark that PR step failed "
+        "(never mark PR step done with a patch path). "
+        "Demo GIF / send_animation smoke: use a real .gif from the net "
+        "(curl/fetch), jupyter assembly, or downloads/ fixture — NEVER "
+        "generate_image_qwen (static png/webp only, not GIF). "
         "CSV/ETL/multi-file: skeleton ≤1.5k then append/s.edit chunks ≤1.5k — "
         "never one giant tool-arg. Chat code is NOT a deliverable; use tools. "
         "No content.md / office-docs as product. Docs via web_search/fetch only if required. "
-        "No images. No deep_research. No delegate_subagent. "
-        "User artifacts: downloads/|output/ OR repos/<name> changes + PR/patch. "
-        "Final answer: outcome + exact paths (repos/…, downloads/….patch, PR URL)."
+        "No images. No deep_research. No delegate_subagent. No clarify_ask_ "
+        "(parent lead clarifies). "
+        "User artifacts: downloads/|output/ OR repos/<name> + PR URL. "
+        "Final answer to parent: 2–4 sentence RU summary + PR URL "
+        "(not a patch dump)."
     ),
 }
 
@@ -315,6 +326,12 @@ def _merge_fresh_downloads(
     return files_out, media_out
 
 
+_SKILLS_MISSING_NUDGE = (
+    "\n\n[SKILLS MISSING] Preload empty — call load_skill(pstack-principles) "
+    "and load_skill(sandbox-github) now before coding."
+)
+
+
 def _build_code_system(*, chat_max: bool) -> str:
     base = _ROLE_SYSTEM["code"]
     if not chat_max:
@@ -322,15 +339,29 @@ def _build_code_system(*, chat_max: bool) -> str:
     try:
         from infrastructure.bot_skills import PRELOAD_CODER_MAX, with_skills
 
-        return with_skills(
+        enriched = with_skills(
             base,
             PRELOAD_CODER_MAX,
             chat_max=True,
             max_chars=48_000,
         )
+        if (
+            not enriched
+            or enriched.strip() == base.strip()
+            or "pstack-architect" not in enriched
+            or "sandbox-github" not in enriched
+        ):
+            log.error(
+                "PRELOAD_CODER_MAX missing pstack/sandbox bodies "
+                "(len_base=%s len_out=%s)",
+                len(base),
+                len(enriched or ""),
+            )
+            return base + _SKILLS_MISSING_NUDGE
+        return enriched
     except Exception:  # noqa: BLE001
-        log.debug("PRELOAD_CODER_MAX failed", exc_info=True)
-        return base
+        log.exception("PRELOAD_CODER_MAX failed")
+        return base + _SKILLS_MISSING_NUDGE
 
 
 def run_subagent(

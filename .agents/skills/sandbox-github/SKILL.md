@@ -57,7 +57,10 @@ Default flow when the user wants a change merged:
 2. Edit → test → commit with co-author trailer
 3. Try push to the clone remote:
    `git push -u origin HEAD`
-4. `gh pr create --title "…" --body $'## Summary\n- …\n\n## Test plan\n- …'`
+4. **Always** open the PR next (do not stop at push):
+   `gh pr create --title "…" --body $'## Summary\n- …\n\n## Test plan\n- …'`
+
+Final user-facing answer = **2–4 sentence RU summary + PR URL**. Do not dump `.patch` files as the success answer.
 
 ### No Write on origin (403) — fork then PR
 
@@ -67,7 +70,7 @@ Default flow when the user wants a change merged:
 # From repos/REPO (origin = upstream OWNER/REPO)
 gh repo fork OWNER/REPO --remote --remote-name fork
 git push -u fork HEAD
-# Open PR into upstream (adjust --base to test/develop/main per CONTRIBUTING)
+# REQUIRED after successful fork push — before any format-patch
 gh pr create --repo OWNER/REPO --base test \
   --head CEC-AgentBot:$(git branch --show-current) \
   --title "…" --body $'## Summary\n- …\n\n## Test plan\n- …'
@@ -75,9 +78,11 @@ gh pr create --repo OWNER/REPO --base test \
 
 If fork already exists: `git remote add fork https://github.com/CEC-AgentBot/REPO.git` (or `gh repo sync`), then push + `gh pr create` as above.
 
-### Last resort — patch only
+After a successful `git push -u fork`, **do not** jump to `format-patch`. Run `gh pr create` first.
 
-If fork/PR are also impossible (private repo, blocked forks):
+### Last resort — patch only (hard-fail)
+
+Only if **`gh pr create` also fails** (private repo, blocked forks, API error) — save stderr into plan evidence, mark the PR plan step `failed`, then:
 
 ```bash
 mkdir -p downloads
@@ -85,7 +90,14 @@ git format-patch -1 -o downloads/
 # or: git diff origin/main...HEAD > downloads/REPO.patch
 ```
 
-Never invent credentials; never print the token.
+Never invent credentials; never print the token. Never mark a PR plan step `done` with only a patch path.
+
+## Demo GIF / send_animation smoke
+
+When verifying animated GIF delivery:
+
+- Use a **real `.gif`**: `curl`/`fetch` from the net, assemble in jupyter, or a fixture under `downloads/`.
+- **Never** use `generate_image_qwen` as a GIF source (qwen-image is static png/webp only).
 
 ## Hard rules
 

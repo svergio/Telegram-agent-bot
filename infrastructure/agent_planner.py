@@ -29,9 +29,17 @@ _EVIDENCE_PR_URL_RE = re.compile(
     r"(?:pull|merge_requests)/\d+",
     re.IGNORECASE,
 )
+_PR_STEP_TITLE_RE = re.compile(
+    r"(?i)\b(?:pr|mr|pull\s+request|merge\s+request|gh\s+pr|открой\s+pr|"
+    r"создай\s+pr|open\s+pr)\b",
+)
 _MIN_EVIDENCE_FILE_BYTES = 1
 _BANNED_EVIDENCE_NAMES = frozenset({"content.md"})
 _BANNED_EVIDENCE_PREFIXES = ("inbox/",)
+
+
+def step_title_requires_pr(title: str) -> bool:
+    return bool(_PR_STEP_TITLE_RE.search(title or ""))
 
 
 def evidence_satisfies_done(
@@ -40,12 +48,15 @@ def evidence_satisfies_done(
     *,
     data_dir: Path | None = None,
     require_product_dirs: bool = True,
+    require_pr_url: bool = False,
 ) -> tuple[bool, str]:
     """Filesystem-truth for plan_update_ done: real path on disk (not bare PASS).
 
     When require_product_dirs (default), downloads/|output/|repos/ count — scripts/
     alone is not enough to mark a deliverable step done. PR/MR URLs are accepted
     when a repos/<name> clone exists on disk.
+    When require_pr_url (PR step title), only a github/gitlab pull URL counts —
+    downloads/*.patch or repos/ paths alone are rejected.
     """
     ev = (evidence or "").strip()
     if not ev:
@@ -58,6 +69,17 @@ def evidence_satisfies_done(
         return False, f"workspace unavailable: {exc}"
 
     pr_urls = _EVIDENCE_PR_URL_RE.findall(ev)
+    if require_pr_url:
+        if not pr_urls:
+            return (
+                False,
+                "PR/MR step needs github.com/.../pull/N (or gitlab merge_requests/N) "
+                "in evidence — patch/repos alone is not enough; use gh pr create",
+            )
+        repos_root = root / "repos"
+        if repos_root.is_dir() and any(repos_root.iterdir()):
+            return True, pr_urls[0]
+        return False, "PR/MR URL given but no repos/<name> clone on disk"
     if pr_urls:
         repos_root = root / "repos"
         if repos_root.is_dir() and any(repos_root.iterdir()):
@@ -500,7 +522,21 @@ def build_plan_tools(
         evidence: path / PR URL, not «I will write a file»."""
         st = str(status or "").strip().lower()
         if st == "done":
-            ok_ev, detail = evidence_satisfies_done(uid, evidence, data_dir=ddir)
+            require_pr = False
+            cur = get_plan(uid, turn_id=tid)
+            if cur:
+                steps_cur = list(cur.get("steps") or [])
+                sid = int(step_id)
+                if 0 <= sid < len(steps_cur):
+                    require_pr = step_title_requires_pr(
+                        str(steps_cur[sid].get("title") or "")
+                    )
+            ok_ev, detail = evidence_satisfies_done(
+                uid,
+                evidence,
+                data_dir=ddir,
+                require_pr_url=require_pr,
+            )
             if not ok_ev:
                 return (
                     f"TOOL_ERROR plan_update_: cannot mark done — {detail}. "
