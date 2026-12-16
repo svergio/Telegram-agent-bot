@@ -55,10 +55,29 @@ Default flow when the user wants a change merged:
 
 1. `git checkout -b fix/short-topic` (or `feat/…`)
 2. Edit → test → commit with co-author trailer
-3. `git push -u origin HEAD`
+3. Try push to the clone remote:
+   `git push -u origin HEAD`
 4. `gh pr create --title "…" --body $'## Summary\n- …\n\n## Test plan\n- …'`
 
-If push/PR is **403** (no Write for **@CEC-AgentBot**):
+### No Write on origin (403) — fork then PR
+
+`@CEC-AgentBot` can fork without Write on the upstream. Prefer this over inviting Write:
+
+```bash
+# From repos/REPO (origin = upstream OWNER/REPO)
+gh repo fork OWNER/REPO --remote --remote-name fork
+git push -u fork HEAD
+# Open PR into upstream (adjust --base to test/develop/main per CONTRIBUTING)
+gh pr create --repo OWNER/REPO --base test \
+  --head CEC-AgentBot:$(git branch --show-current) \
+  --title "…" --body $'## Summary\n- …\n\n## Test plan\n- …'
+```
+
+If fork already exists: `git remote add fork https://github.com/CEC-AgentBot/REPO.git` (or `gh repo sync`), then push + `gh pr create` as above.
+
+### Last resort — patch only
+
+If fork/PR are also impossible (private repo, blocked forks):
 
 ```bash
 mkdir -p downloads
@@ -66,7 +85,7 @@ git format-patch -1 -o downloads/
 # or: git diff origin/main...HEAD > downloads/REPO.patch
 ```
 
-Tell the user to invite **@CEC-AgentBot** with Write (or apply the patch). Never invent credentials; never print the token.
+Never invent credentials; never print the token.
 
 ## Hard rules
 

@@ -95,6 +95,8 @@ services:
       - bot_data:/app/data
       - workspace_data:/workspace
       - /var/run/docker.sock:/var/run/docker.sock
+      # host CLI fallback if image rebuild lags (Debian docker.io has no /usr/bin/docker)
+      - /usr/bin/docker:/usr/bin/docker:ro
     depends_on:
       postgres:
         condition: service_healthy
