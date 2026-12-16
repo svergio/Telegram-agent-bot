@@ -114,10 +114,46 @@ _HARNESS_BLOCK_RE = re.compile(
     r"GIT\s+REPO\s*->\s*CLONE\s+SCOUT\s+THEN\s+CODE)\][^\[]*"
 )
 
+_GIT_REPO_TASK_RE = re.compile(
+    r"(?i)(?:"
+    r"github\.com/|gitlab\.com/|bitbucket\.org/|git@"
+    r"|git\s+clone|fork\s+(?:repo|репо)|склониру|клониру"
+    r"|pull\s+request|merge\s+request|\bpr\b|\bmr\b"
+    r"|repos/[A-Za-z0-9_.-]+"
+    r"|открой\s+pr|сделай\s+pr|создай\s+pr|форк"
+    r")"
+)
+
+_CONDITIONAL_PATCH_FALLBACK_RE = re.compile(
+    r"(?is)(?:если|if).{0,120}(?:невозможн|fail|403|нет\s+прав|no\s+write|не\s+удаст)"
+    r".{0,120}downloads/[^\s\"']+\.(?:patch|diff)"
+)
+
+_REPO_SOURCE_PATH_RE = re.compile(
+    r"(?i)\b(?:[A-Za-z0-9_./-]+?\.(?:py|ts|tsx|js|jsx|go|rs|java|kt|rb|php))\b"
+)
+
+_PR_OR_FORK_URL_RE = re.compile(
+    r"(?i)https?://(?:github|gitlab)\.com/[^\s\"']+/(?:pull|merge_requests)/\d+"
+    r"|https?://github\.com/[^/\s]+/[^/\s]+(?:\.git)?"
+)
+
+_PATCH_PATH_RE = re.compile(
+    r"(?i)(?:downloads|output)/[^\s\"']+\.(?:patch|diff)\b"
+)
+
 
 def strip_harness_task_noise(task: str) -> str:
     raw = re.sub(_HARNESS_BLOCK_RE, " ", task or "")
     return re.sub(r"\s+", " ", raw).strip()
+
+
+def git_repo_deliverable_intent(task: str) -> bool:
+    """True when the user asked for clone/fork/PR work in a git repo."""
+    cleaned = strip_harness_task_noise(task or "")
+    if not cleaned:
+        return False
+    return bool(_GIT_REPO_TASK_RE.search(cleaned))
 
 
 def office_intent(task: str) -> bool:
@@ -135,15 +171,63 @@ def office_intent(task: str) -> bool:
 
 
 def file_artifact_intent(task: str) -> bool:
-    """True when the user asked for real files (CSV/SQL/HTML/PY/…) not chat-only."""
+    """True when the user asked for real files (CSV/SQL/HTML/PY/…) not chat-only.
+
+    Git clone/fork/PR briefs that mention repo paths (*.py) or a conditional
+    downloads/*.patch fallback must NOT force downloads/|output/ artifacts.
+    """
     cleaned = strip_harness_task_noise(task or "")
     if not cleaned:
         return False
+    if git_repo_deliverable_intent(cleaned):
+        cleaned = _CONDITIONAL_PATCH_FALLBACK_RE.sub(" ", cleaned)
+        cleaned = _REPO_SOURCE_PATH_RE.sub(" ", cleaned)
+        cleaned = re.sub(r"(?i)\brepos/[^\s\"']+", " ", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if not cleaned:
+            return False
     if _FILE_ARTIFACT_RE.search(cleaned):
         return True
-    # dashboard/viz alone is weak; require a language/coding cue too
     if _DASHBOARD_ARTIFACT_RE.search(cleaned) and _LANG_FILE_CUE_RE.search(cleaned):
         return True
+    return False
+
+
+def git_task_has_valid_outcome(
+    *,
+    answer: str,
+    media_paths: list[str] | None = None,
+    previews: list[dict[str, Any]] | None = None,
+    workspace: Path | None = None,
+) -> bool:
+    """Accept PR/fork URL, downloads/*.patch, or existing repos/<name> work."""
+    text = (answer or "").strip()
+    if _PR_OR_FORK_URL_RE.search(text) or _PATCH_PATH_RE.search(text):
+        return True
+    paths = [str(p).strip() for p in (media_paths or []) if str(p).strip()]
+    for p in paths:
+        low = p.lower().replace("\\", "/")
+        if low.endswith((".patch", ".diff")) and (
+            "downloads/" in low or "output/" in low or low.startswith("downloads")
+        ):
+            return True
+    for prev in previews or []:
+        if not isinstance(prev, dict):
+            continue
+        ext = str(prev.get("ext") or "").lower()
+        name = str(prev.get("name") or "").lower()
+        if ext in {".patch", ".diff"} and prev.get("exists"):
+            return True
+        if name.endswith((".patch", ".diff")) and prev.get("exists"):
+            return True
+    if workspace is not None:
+        repos = workspace / "repos"
+        if repos.is_dir():
+            for child in repos.iterdir():
+                if child.is_dir() and (
+                    (child / ".git").exists() or any(child.rglob("*.py"))
+                ):
+                    return True
     return False
 
 
@@ -387,6 +471,7 @@ def heuristic_deliverable_check(
     answer: str,
     media_paths: list[str],
     previews: list[dict[str, Any]] | None = None,
+    workspace: Path | None = None,
 ) -> dict[str, Any]:
     """Deterministic pre-send checks. ok=False → must repair/block."""
     text = (answer or "").strip()
@@ -394,6 +479,7 @@ def heuristic_deliverable_check(
     paths = [str(p).strip() for p in (media_paths or []) if str(p).strip()]
     previews = list(previews or [])
     reasons: list[str] = []
+    git_task = git_repo_deliverable_intent(task_s)
 
     try:
         from infrastructure.agent_harness import (
@@ -459,10 +545,34 @@ def heuristic_deliverable_check(
         reasons.append("chat_essay_despite_file")
 
     want_files = file_artifact_intent(task_s) and not want_office
+    git_ok = False
+    if git_task and not want_files:
+        git_ok = git_task_has_valid_outcome(
+            answer=text,
+            media_paths=paths,
+            previews=previews,
+            workspace=workspace,
+        )
+        if git_ok:
+            # PR/fork/patch/repos work satisfies the turn — do not demand CSV/ETL.
+            reasons = [
+                r
+                for r in reasons
+                if r
+                not in {
+                    "empty_or_tiny_answer",
+                    "meta_report_only",
+                    "tool_intention_monologue",
+                }
+            ]
     if want_files and not any_ok and not paths:
         reasons.append("artifact_intent_no_file")
     if want_files and not any_ok and not paths and len(text) > 400:
         reasons.append("essay_without_artifacts")
+    if git_task and not want_files and not git_ok and not any_ok and not paths:
+        # Soft: only fail if answer is empty/broken XML — otherwise accept progress report
+        # with repos/ work still pending (OpenCode plan loop handles incompleteness).
+        pass
 
     ok = not reasons
     feedback = ""
@@ -479,12 +589,18 @@ def heuristic_deliverable_check(
         if "chat_essay_despite_file" in reasons:
             bits.append("В чат только краткое резюме 2–4 предложения + имя файла.")
         if "artifact_intent_no_file" in reasons or "essay_without_artifacts" in reasons:
-            bits.append(
-                "Нужны файлы в downloads/|output/ (CSV/SQL/HTML/PY/JSON) — не текстовый "
-                "отчёт вместо артефактов. CSV/данные: skeleton→append ≤1.5k за вызов; "
-                "один модуль кода ≤~8k (hard ~16k) через workspace_write/serena_repl, "
-                "потом workspace_run; plan_update_ только с path evidence на диске."
-            )
+            if git_task:
+                bits.append(
+                    "Для git/PR-задачи нужны: PR URL, работа в repos/<name>, "
+                    "или downloads/<repo>.patch — не CSV/ETL в downloads/."
+                )
+            else:
+                bits.append(
+                    "Нужны файлы в downloads/|output/ (CSV/SQL/HTML/PY/JSON) — не текстовый "
+                    "отчёт вместо артефактов. CSV/данные: skeleton→append ≤1.5k за вызов; "
+                    "один модуль кода ≤~8k (hard ~16k) через workspace_write/serena_repl, "
+                    "потом workspace_run; plan_update_ только с path evidence на диске."
+                )
         if "tool_json_overflow" in reasons or "xml_tool_dump" in reasons:
             bits.append("Не пихай весь документ в один tool-arg; исправь доставку файла.")
         if "tool_intention_monologue" in reasons or "meta_report_only" in reasons:

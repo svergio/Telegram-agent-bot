@@ -396,16 +396,23 @@ class ToolBudgetMiddleware(AgentMiddleware):
         on_step: Callable[[dict[str, Any]], None] | None = None,
         user_id: str | int | None = None,
         data_dir: Path | None = None,
+        chat_max: bool = False,
+        turn_id: str = "",
+        has_delegate_subagent: bool = False,
     ) -> None:
         self.max_tool_steps = max(0, int(max_tool_steps))
         self.counter = counter
         self.on_step = on_step
         self.user_id = user_id
         self.data_dir = data_dir
+        self.chat_max = bool(chat_max)
+        self.turn_id = (turn_id or "").strip()
+        self.has_delegate_subagent = bool(has_delegate_subagent)
         self._call_sigs: list[str] = []
         self._llm_rounds = 0
         self._empty_run_streak = 0
         self._pending_empty_run_nudge = ""
+        self._saw_delegate_code = False
 
     def _emit(self, payload: dict[str, Any]) -> None:
         if not self.on_step:
@@ -558,6 +565,53 @@ class ToolBudgetMiddleware(AgentMiddleware):
                 "args": args,
             }
         )
+        if name == "delegate_subagent" and isinstance(args, dict):
+            role = str(args.get("role") or "").strip().casefold()
+            if role in {"code", "script", "coding"}:
+                self._saw_delegate_code = True
+        # MAX lead must not edit repos/ before handing off to qwen4-coder.
+        if (
+            self.chat_max
+            and self.has_delegate_subagent
+            and not self.turn_id.startswith("subagent-")
+            and not self._saw_delegate_code
+            and name in {"workspace_edit", "workspace_write", "workspace_write_"}
+            and isinstance(args, dict)
+        ):
+            path_hint = str(
+                args.get("path")
+                or args.get("filename")
+                or args.get("file")
+                or args.get("target")
+                or ""
+            ).replace("\\", "/")
+            if path_hint.startswith("repos/") or "/repos/" in path_hint:
+                refuse = (
+                    "TOOL_REDIRECT: In MAX mode, do not edit files inside repos/ "
+                    "directly from lead. Call delegate_subagent(role=\"code\", "
+                    "task=\"...\") so qwen4-coder performs the branch, edits, "
+                    "tests, fork, and PR."
+                )
+                from langchain_core.messages import ToolMessage as _TM
+
+                tc_id = ""
+                if isinstance(tool_call, dict):
+                    tc_id = str(tool_call.get("id") or "")
+                result = _TM(
+                    content=refuse,
+                    tool_call_id=tc_id or f"redirect_{n}",
+                    name=name,
+                )
+                self._emit(
+                    {
+                        "step": n,
+                        "max_steps": self.max_tool_steps,
+                        "phase": "tool_done",
+                        "tool": name,
+                        "result": refuse[:400],
+                    }
+                )
+                return result
         # Refuse only pathological dumps (JSON overflow). Full modules ≤~16k are OK.
         if isinstance(args, dict):
             from infrastructure.code_autosave import TOOL_ARG_GUIDANCE, TOOL_ARG_HARD_CAP
@@ -623,14 +677,33 @@ class ToolBudgetMiddleware(AgentMiddleware):
             else:
                 self._empty_run_streak += 1
                 if self._empty_run_streak >= 4:
-                    self._pending_empty_run_nudge = (
-                        f"[empty-run {self._empty_run_streak}] "
-                        "4+ runs without NEW files in output/|downloads/ "
-                        "(scripts/*.py alone does NOT count). "
-                        "OUT=Path('output'); OUT.mkdir(exist_ok=True); "
-                        "write CSV via to_csv(OUT/'…') and PNG via savefig(OUT/'…'); "
-                        "workspace_list('output'); fix paths — do not repeat the same run."
-                    )
+                    has_repos = False
+                    try:
+                        from infrastructure.tools_workspace import ensure_workspace
+
+                        root = ensure_workspace(self.user_id, data_dir=self.data_dir)
+                        has_repos = (root / "repos").is_dir() and any(
+                            (root / "repos").iterdir()
+                        )
+                    except Exception:
+                        has_repos = False
+                    if has_repos:
+                        self._pending_empty_run_nudge = (
+                            f"[empty-run {self._empty_run_streak}] "
+                            "4+ runs without NEW changes under repos/|downloads/|output/. "
+                            "For git tasks: edit files in repos/<name>, run tests, "
+                            "commit/push/PR (or downloads/<repo>.patch). "
+                            "Do not invent CSV/PNG ETL mid git/PR work."
+                        )
+                    else:
+                        self._pending_empty_run_nudge = (
+                            f"[empty-run {self._empty_run_streak}] "
+                            "4+ runs without NEW files in output/|downloads/ "
+                            "(scripts/*.py alone does NOT count). "
+                            "OUT=Path('output'); OUT.mkdir(exist_ok=True); "
+                            "write CSV via to_csv(OUT/'…') and PNG via savefig(OUT/'…'); "
+                            "workspace_list('output'); fix paths — do not repeat the same run."
+                        )
                     self._emit(
                         {
                             "step": n,
@@ -672,7 +745,22 @@ class ToolBudgetMiddleware(AgentMiddleware):
             root = ensure_workspace(self.user_id, data_dir=self.data_dir)
         except Exception:
             return keys
-        for sub in ("output", "downloads"):
+        skip_dir_names = {
+            "node_modules",
+            ".venv",
+            "venv",
+            "__pycache__",
+            ".mypy_cache",
+            ".pytest_cache",
+            ".ruff_cache",
+            ".tox",
+            ".eggs",
+            "dist",
+            "build",
+            ".serena",
+            ".pylibs",
+        }
+        for sub in ("output", "downloads", "repos"):
             base = root / sub
             if not base.is_dir():
                 continue
@@ -680,8 +768,16 @@ class ToolBudgetMiddleware(AgentMiddleware):
                 if not p.is_file():
                     continue
                 try:
+                    rel_parts = p.relative_to(root).parts
+                except ValueError:
+                    continue
+                if any(part in skip_dir_names for part in rel_parts):
+                    continue
+                if ".git" in rel_parts and p.name not in {"HEAD", "index"}:
+                    continue
+                try:
                     st = p.stat()
-                    if st.st_size <= 0:
+                    if st.st_size <= 0 and p.name not in {"HEAD", "index"}:
                         continue
                     rel = str(p.relative_to(root)).replace("\\", "/")
                     keys.add(f"{rel}:{st.st_mtime_ns}:{st.st_size}")
@@ -1323,19 +1419,25 @@ def opencode_plan_incomplete_message(
     ]
     ws = (workspace_summary or "").strip()
     empty_ws = (not ws) or "(workspace empty" in ws.lower()
+    has_repos = bool(ws) and "repos/" in ws.lower()
     if ws:
         lines.append("Current workspace files:")
         lines.append(ws[:800] + ("\n...(truncated)" if len(ws) > 800 else ""))
     if empty_ws:
         lines.append(
             "CRITICAL: workspace is EMPTY — you have NOT done sandbox work yet. "
-            "Do NOT write a user-facing summary. Do NOT paste a multi-table CSV ETL "
-            "into jupyter_exec (JSON will break). "
-            "NOW: one native tool_call — SHORT skeleton only (≤1.5k), e.g. "
-            "workspace_write('downloads/customers.csv', 'customer_id,name,...\\n') "
-            "or create scripts/etl_seed.py with imports+empty shell. "
-            "NEXT calls: append chunks / one CSV per call. NEVER one giant ETL dump. "
+            "Do NOT write a user-facing summary. "
+            "If this is a git/PR task: workspace_bash `git clone` into repos/<name>, "
+            "then (in MAX) delegate_subagent(role=\"code\", ...). "
+            "If this is CSV/ETL: one short skeleton ≤1.5k "
+            "(workspace_write downloads/… or scripts/…), then append chunks. "
             "Then plan_update_ with the path as evidence."
+        )
+    elif has_repos:
+        lines.append(
+            "Do NOT write a final answer yet. Continue in repos/<name>: edit, test, "
+            "commit, fork/PR (or downloads/<repo>.patch). "
+            "plan_update_ with repos/… or PR URL evidence. No CSV/ETL digression."
         )
     else:
         lines.append(
@@ -1964,12 +2066,19 @@ def run_bot_agent_loop(
         max_tokens=dyn_max,
         prompt_cache_key=cache_key,
     )
+    tool_names = {
+        str(getattr(t, "name", None) or getattr(t, "__name__", "") or "")
+        for t in (tools or [])
+    }
     budget_mw = ToolBudgetMiddleware(
         max_tool_steps=max_steps,
         counter=tool_step,
         on_step=on_step,
         user_id=user_id,
         data_dir=data_dir,
+        chat_max=bool(chat_max) and int(ui_mode) == 4,
+        turn_id=tid,
+        has_delegate_subagent="delegate_subagent" in tool_names,
     )
 
     middleware: list[Any] = []
@@ -2793,6 +2902,7 @@ def run_bot_agent_loop(
                 answer=answer or _extract_answer(messages),
                 media_paths=list(media_attachments or []),
                 previews=previews,
+                workspace=ws,
             )
             if clarify_paused:
                 # Soft check only — no repair loop while waiting for clarify answers.
@@ -2918,6 +3028,7 @@ def run_bot_agent_loop(
                         answer=answer or _extract_answer(messages),
                         media_paths=list(media_attachments or []),
                         previews=previews,
+                        workspace=ws,
                     )
                     jev2: dict[str, Any] = {"disabled": True, "ok": True, "action": "accept"}
                     if heur2.get("ok"):

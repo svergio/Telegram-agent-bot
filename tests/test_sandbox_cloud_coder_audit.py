@@ -205,3 +205,121 @@ def test_force_files_false_for_git_only_max(monkeypatch: pytest.MonkeyPatch) -> 
     )
     assert captured.get("force_files") is False
     assert "[GIT REPO -> CLONE SCOUT THEN CODE]" in captured["task"]
+    assert "ЗАПРЕЩЕНО лиду" in captured["task"]
+    assert 'delegate_subagent(role="code"' in captured["task"]
+
+
+def test_git_prompt_with_py_and_patch_fallback_not_file_artifact() -> None:
+    from infrastructure.deliverable_preview import (
+        file_artifact_intent,
+        git_repo_deliverable_intent,
+        heuristic_deliverable_check,
+    )
+
+    task = (
+        "Репозиторий: https://github.com/svergio/Telegram-agent-bot\n"
+        "правь interfaces/telegram_handlers.py — send_animation для .gif.\n"
+        "Если push/PR невозможны — downloads/Telegram-agent-bot.patch.\n"
+        "Открой PR в ветку test."
+    )
+    assert git_repo_deliverable_intent(task) is True
+    assert file_artifact_intent(task) is False
+
+    heur = heuristic_deliverable_check(
+        task=task,
+        answer=(
+            "Fork готов: https://github.com/CEC-AgentBot/Telegram-agent-bot\n"
+            "PR: https://github.com/svergio/Telegram-agent-bot/pull/26"
+        ),
+        media_paths=[],
+        previews=[],
+    )
+    assert heur["ok"] is True
+    assert "artifact_intent_no_file" not in heur["reasons"]
+
+
+def test_deliverable_snapshot_keys_include_repos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from infrastructure import agent_harness as ah
+    from infrastructure import tools_workspace as tw
+
+    monkeypatch.setenv("TELEGRAM_BOT_WORKSPACE_DIR", str(tmp_path / "ws"))
+    monkeypatch.setattr(tw, "_sandbox_container_running", lambda: False)
+    root = tw.ensure_workspace(9, data_dir=tmp_path)
+    repo_file = root / "repos" / "demo" / "src" / "main.py"
+    repo_file.parent.mkdir(parents=True, exist_ok=True)
+    repo_file.write_text("print(1)\n", encoding="utf-8")
+    git_head = root / "repos" / "demo" / ".git" / "HEAD"
+    git_head.parent.mkdir(parents=True, exist_ok=True)
+    git_head.write_text("ref: refs/heads/main\n", encoding="utf-8")
+    pack = root / "repos" / "demo" / ".git" / "objects" / "pack" / "x.pack"
+    pack.parent.mkdir(parents=True, exist_ok=True)
+    pack.write_bytes(b"pack")
+
+    mw = ah.ToolBudgetMiddleware(
+        max_tool_steps=10,
+        counter={},
+        user_id=9,
+        data_dir=tmp_path,
+    )
+    keys = mw._deliverable_snapshot_keys()
+    joined = " ".join(keys)
+    assert "repos/demo/src/main.py" in joined
+    assert "repos/demo/.git/HEAD" in joined
+    assert "x.pack" not in joined
+
+
+def test_lead_repos_edit_redirect_before_delegate() -> None:
+    from langchain_core.messages import ToolMessage
+
+    from infrastructure import agent_harness as ah
+
+    mw = ah.ToolBudgetMiddleware(
+        max_tool_steps=10,
+        counter={},
+        chat_max=True,
+        turn_id="turn-lead",
+        has_delegate_subagent=True,
+    )
+
+    class _Req:
+        tool_call = {
+            "name": "workspace_edit",
+            "id": "c1",
+            "args": {"path": "repos/demo/src/main.py", "content": "x"},
+        }
+
+    out = mw.wrap_tool_call(_Req(), handler=lambda _r: ToolMessage(content="ok", tool_call_id="c1"))
+    assert isinstance(out, ToolMessage)
+    assert "TOOL_REDIRECT" in str(out.content)
+    assert "delegate_subagent" in str(out.content)
+
+
+def test_lead_repos_edit_allowed_after_delegate_code() -> None:
+    from langchain_core.messages import ToolMessage
+
+    from infrastructure import agent_harness as ah
+
+    mw = ah.ToolBudgetMiddleware(
+        max_tool_steps=10,
+        counter={},
+        chat_max=True,
+        turn_id="turn-lead",
+        has_delegate_subagent=True,
+    )
+    mw._saw_delegate_code = True
+
+    class _Req:
+        tool_call = {
+            "name": "workspace_edit",
+            "id": "c2",
+            "args": {"path": "repos/demo/src/main.py", "content": "x"},
+        }
+
+    out = mw.wrap_tool_call(
+        _Req(),
+        handler=lambda _r: ToolMessage(content="edited", tool_call_id="c2", name="workspace_edit"),
+    )
+    assert isinstance(out, ToolMessage)
+    assert str(out.content) == "edited"
