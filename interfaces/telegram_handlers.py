@@ -70,6 +70,7 @@ from infrastructure.session_repo import (
     CONTEXT_MODE_4,
     CONTEXT_MODE_4_MAX,
     CONTEXT_MODE_OBSIDIAN,
+    VOICE_NOTES_BUFFER_KEY,
     append_session_turn,
     clear_session,
     format_stats_detail,
@@ -79,6 +80,11 @@ from infrastructure.session_repo import (
     resolve_context_id,
     session_stats,
     voice_human_message_content,
+)
+from infrastructure.turn_cancel import (
+    TurnCancelledError,
+    cancel_user_turns,
+    user_turn_scope,
 )
 from infrastructure.usage_tracker import (
     begin_turn,
@@ -405,6 +411,52 @@ def _clear_stuck_turn(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> None:
                 path.unlink()
         except Exception:
             pass
+
+
+_TRANSIENT_USER_DATA_KEYS = (
+    "ui_mode",
+    "pending_clarify",
+    "pending_cot_continue",
+    "resume_turn_id",
+    "clarify_qid",
+    "clarify_block",
+    "clarify_depth",
+    "pending_media_task",
+    "last_user_task",
+    "state",
+    "topup_amount",
+    "last_transcription",
+    VOICE_NOTES_BUFFER_KEY,
+)
+
+
+async def _abort_active_turns(
+    user_id: int,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    chat_id: int | None = None,
+) -> dict[str, int]:
+    uid = int(user_id)
+    was_generating = int(_batcher(context).is_generating(uid))
+    tokens = cancel_user_turns(uid)
+    broker_stats = _broker(context).cancel_for_user(uid, chat_id=chat_id)
+    # Yield once so cancelled tasks delete ThinkingAnimator status and release TurnBroker lock immediately.
+    await asyncio.sleep(0)
+    try:
+        _batcher(context).reset(uid)
+    except Exception:
+        pass
+    _clear_stuck_turn(uid, context)
+    if chat_id is not None:
+        try:
+            clear_pending(chat_id=int(chat_id), user_id=uid, data_dir=_data_dir(context))
+        except Exception:
+            pass
+    return {
+        "was_generating": was_generating,
+        "tokens": tokens,
+        **broker_stats,
+    }
 
 
 def _data_dir(context: ContextTypes.DEFAULT_TYPE) -> Path | None:
@@ -1585,29 +1637,92 @@ async def aunt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    config = context.bot_data.get("config")
-    if not config:
-        await update.message.reply_text("Ошибка конфигурации.")
+    if not update.effective_user:
         return
+    user_id = update.effective_user.id
     chat_id = update.effective_chat.id if update.effective_chat else None
-    if chat_id is None:
-        await update.message.reply_text("Нет активного напоминания в этом чате.")
+    stats = await _abort_active_turns(user_id, context, chat_id=chat_id)
+
+    try:
+        drafts_dir = _drafts_dir(context)
+        for draft in note_draft_repo.list_pending_for_user(user_id, drafts_dir):
+            note_draft_repo.mark_status(draft.draft_id, "cancelled", drafts_dir)
+    except Exception:
+        pass
+
+    try:
+        auth.cancel_registration_wait(user_id)
+    except Exception:
+        pass
+
+    try:
+        if get_access_policy().paywall_active():
+            from domain import shop as shop_mod
+
+            shop_mod.clear_pending_topup(user_id)
+    except Exception:
+        pass
+
+    ud = context.user_data
+    if ud is not None:
+        for key in _TRANSIENT_USER_DATA_KEYS:
+            ud.pop(key, None)
+        set_chat_max(ud, False)
+        set_deep_research(ud, False)
+
+    data_dir = _data_dir(context)
+    try:
+        await asyncio.to_thread(
+            mode_orchestrator.hard_reset_user_contexts,
+            user_id,
+            data_dir=data_dir,
+        )
+    except Exception:
+        logger.exception("hard reset contexts failed user_id=%s", user_id)
+
+    ringing_stopped = False
+    config = context.bot_data.get("config")
+    if config is not None and chat_id is not None:
+        try:
+            backend = config.get_reminder_backend()
+            if not (isinstance(backend, Path) and not backend.is_dir()):
+                ringing = [
+                    r
+                    for r in reminder_repo.list_reminders(backend)
+                    if r.get("chat_id") == chat_id
+                    and not r.get("stopped")
+                    and bool(r.get("sent_stages"))
+                    and not reminder_use_case.notifications_complete(r)
+                ]
+                if ringing:
+                    last = max(ringing, key=lambda r: r.get("created_at") or "")
+                    reminder_repo.update_reminder(backend, last["id"], {"stopped": True})
+                    ringing_stopped = True
+        except Exception:
+            logger.debug("ringing reminder check on /stop failed", exc_info=True)
+
+    _touch_user(
+        update,
+        context,
+        ui_mode=None,
+        chat_max=False,
+        deep_research=False,
+        action="hard_reset",
+    )
+    if await _require_tos(update, context):
         return
-    backend = config.get_reminder_backend()
-    if isinstance(backend, Path) and (not backend.is_dir()):
-        await update.message.reply_text("Нет активного напоминания в этом чате.")
-        return
-    active = [
-        r
-        for r in reminder_repo.list_reminders(backend)
-        if r.get("chat_id") == chat_id and not r.get("stopped") and not reminder_use_case.notifications_complete(r)
-    ]
-    if not active:
-        await update.message.reply_text("Нет активного напоминания в этом чате.")
-        return
-    last = max(active, key=lambda r: r.get("created_at") or "")
-    reminder_repo.update_reminder(backend, last["id"], {"stopped": True})
-    await update.message.reply_text("Напоминание остановлено, уведомления больше не придут.")
+
+    aborted = any(
+        stats.get(k, 0) > 0
+        for k in ("was_generating", "tokens", "cancelled_tasks", "removed_queued", "was_active")
+    )
+    if aborted:
+        prefix = "Хард-ресет выполнен: активный запрос и очередь остановлены, сессии, локи и workspace очищены."
+    else:
+        prefix = "Хард-ресет выполнен: сессии, память чата, локи и workspace очищены."
+    if ringing_stopped:
+        prefix += "\nАктивное уведомление напоминания тоже остановлено."
+    await _send_mode_menu(update, context, prefix=prefix)
 
 
 async def _try_registration(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> bool:
@@ -2502,6 +2617,18 @@ async def _run_agent_once(
                     source == "clarify_resume" or context.user_data.get("clarify_block")
                 ),
             )
+        except (asyncio.CancelledError, TurnCancelledError) as exc:
+            outcome = AgentRunOutcome(
+                ok=False,
+                answer="",
+                trace=[],
+                media_paths=[],
+                reminder_ids=[],
+                draft_id=None,
+                vault_image_paths=[],
+                error="cancelled",
+            )
+            raise asyncio.CancelledError("turn cancelled") from exc
         except Exception as exc:
             logger.exception("agent turn failed user=%s mode=%s source=%s", user_id, ui_mode, source)
             err_txt = str(exc or "").strip()
@@ -2638,6 +2765,18 @@ async def _run_deep_research_once(
                 vault_image_paths=[],
                 error=None if result.get("ok") else str(result.get("error") or "deep research failed"),
             )
+    except (asyncio.CancelledError, TurnCancelledError) as exc:
+        outcome = AgentRunOutcome(
+            ok=False,
+            answer="",
+            trace=[],
+            media_paths=[],
+            reminder_ids=[],
+            draft_id=None,
+            vault_image_paths=[],
+            error="cancelled",
+        )
+        raise asyncio.CancelledError("turn cancelled") from exc
     except Exception:
         logger.exception("deep research failed user=%s", user_id)
         outcome = AgentRunOutcome(
@@ -2654,7 +2793,12 @@ async def _run_deep_research_once(
         err_code = None
         if not outcome.ok:
             raw_err = (outcome.error or "internal").strip().lower()
-            err_code = "timeout" if "timeout" in raw_err else "internal"
+            if raw_err == "cancelled":
+                err_code = "cancelled"
+            elif "timeout" in raw_err:
+                err_code = "timeout"
+            else:
+                err_code = "internal"
         end_turn(
             turn_id,
             ok=bool(outcome.ok),
@@ -2917,36 +3061,44 @@ async def _run_user_task(
                 pass
             await animator.stop(delete_status=True, keep_log=False)
 
-    try:
-        if quota_kind:
-            policy = get_access_policy()
-            gate = policy.can_run(user_id, quota_kind)
-            if not gate.ok:
-                payload = policy.exhausted_payload(user_id, quota_kind, gate.message or "")
-                markup = exhausted_inline_keyboard(
-                    free_reset=bool(payload.get("free_reset")),
-                    layer=str(payload.get("layer") or "day"),
-                )
-                lead = gate.message or quota_exhausted_message(quota_kind)
-                await _safe_send_message(
-                    context.bot,
-                    chat_id,
-                    lead,
-                    reply_markup=markup,
-                    parse_mode=ParseMode.HTML,
-                    reply_to_message_id=reply_to_message_id,
-                    disable_web_page_preview=True,
-                )
-                return
-        await broker.run(
-            chat_id,
-            execute,
-            on_queued=on_queued,
-            user_id=user_id,
-            username=_username_of(update),
-        )
-    finally:
-        batcher.end(user_id)
+    with user_turn_scope(user_id) as cancel_token:
+        try:
+            if quota_kind:
+                policy = get_access_policy()
+                gate = policy.can_run(user_id, quota_kind)
+                if not gate.ok:
+                    payload = policy.exhausted_payload(user_id, quota_kind, gate.message or "")
+                    markup = exhausted_inline_keyboard(
+                        free_reset=bool(payload.get("free_reset")),
+                        layer=str(payload.get("layer") or "day"),
+                    )
+                    lead = gate.message or quota_exhausted_message(quota_kind)
+                    await _safe_send_message(
+                        context.bot,
+                        chat_id,
+                        lead,
+                        reply_markup=markup,
+                        parse_mode=ParseMode.HTML,
+                        reply_to_message_id=reply_to_message_id,
+                        disable_web_page_preview=True,
+                    )
+                    return
+            await broker.run(
+                chat_id,
+                execute,
+                on_queued=on_queued,
+                user_id=user_id,
+                username=_username_of(update),
+            )
+        except (asyncio.CancelledError, TurnCancelledError):
+            logger.info("user turn cancelled user=%s chat=%s", user_id, chat_id)
+            try:
+                clear_pending(chat_id=chat_id, user_id=user_id, data_dir=_data_dir(context))
+            except Exception:
+                pass
+        finally:
+            if not cancel_token.cancelled:
+                batcher.end(user_id)
 
 
 async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3064,7 +3216,8 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await _activate_ui_mode(update, context, mode_btn)
         return
     if is_dialog_stop_button(text):
-        _clear_stuck_turn(user_id, context)
+        chat_id = update.effective_chat.id if update.effective_chat else None
+        await _abort_active_turns(user_id, context, chat_id=chat_id)
         context.user_data.pop("ui_mode", None)
         set_chat_max(context.user_data, False)
         set_deep_research(context.user_data, False)
@@ -4063,6 +4216,8 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     if data == CB_DIALOG_STOP:
+        chat_id = update.effective_chat.id if update.effective_chat else None
+        await _abort_active_turns(update.effective_user.id, context, chat_id=chat_id)
         ud.pop("ui_mode", None)
         ud.pop("pending_clarify", None)
         ud.pop("pending_cot_continue", None)
@@ -4326,67 +4481,73 @@ async def recover_pending_turns_after_restart(application: Any) -> None:
             batcher.begin(_user_id)
             animator = ThinkingAnimator(bot, _chat_id, debug_tools=False)
             await animator.start()
-            try:
+            with user_turn_scope(_user_id) as cancel_token:
+                try:
 
-                def _sync() -> AgentRunOutcome:
-                    return run_agent_turn(
-                        user_id=_user_id,
-                        ui_mode=_ui_mode,
-                        task=_task,
-                        chat_id=_chat_id,
-                        backend=None,
-                        llm=application.bot_data.get("llm"),
-                        on_step=None,
-                        data_dir=None,
-                        drafts_dir=None,
-                        chat_max=_chat_max,
-                        turn_id="",
-                        on_plan_change=None,
-                    )
-
-                outcome = await asyncio.to_thread(_sync)
-                text = (outcome.answer or "").strip() or (
-                    "Готово." if outcome.ok else "Не удалось обработать восстановленный запрос."
-                )
-                media = list(outcome.media_paths or [])
-                if media:
-                    try:
-                        ctx = type("Ctx", (), {"bot": bot})()
-                        await _send_media_or_warn(
-                            _chat_id,
-                            ctx,
-                            media,
+                    def _sync() -> AgentRunOutcome:
+                        return run_agent_turn(
                             user_id=_user_id,
                             ui_mode=_ui_mode,
+                            task=_task,
+                            chat_id=_chat_id,
+                            backend=None,
+                            llm=application.bot_data.get("llm"),
+                            on_step=None,
+                            data_dir=None,
+                            drafts_dir=None,
+                            chat_max=_chat_max,
+                            turn_id="",
+                            on_plan_change=None,
+                        )
+
+                    outcome = await asyncio.to_thread(_sync)
+                    text = (outcome.answer or "").strip() or (
+                        "Готово." if outcome.ok else "Не удалось обработать восстановленный запрос."
+                    )
+                    media = list(outcome.media_paths or [])
+                    if media:
+                        try:
+                            ctx = type("Ctx", (), {"bot": bot})()
+                            await _send_media_or_warn(
+                                _chat_id,
+                                ctx,
+                                media,
+                                user_id=_user_id,
+                                ui_mode=_ui_mode,
+                            )
+                        except Exception:
+                            logger.debug("recovery media send failed", exc_info=True)
+                    await send_formatted_chunks(bot, _chat_id, text)
+                    clear_pending(chat_id=_chat_id, user_id=_user_id)
+                except (asyncio.CancelledError, TurnCancelledError):
+                    logger.info("recovery turn cancelled chat_id=%s user_id=%s", _chat_id, _user_id)
+                    clear_pending(chat_id=_chat_id, user_id=_user_id)
+                    raise
+                except Exception as exc:
+                    logger.exception("recovery requeue failed chat_id=%s", _chat_id)
+                    upsert_pending(
+                        chat_id=_chat_id,
+                        user_id=_user_id,
+                        task=_task,
+                        source="recovery",
+                        ui_mode=_ui_mode,
+                        chat_max=_chat_max,
+                        username=_username,
+                        status="deliver_failed",
+                        error=str(exc)[:200],
+                    )
+                    try:
+                        await _safe_send_message(
+                            bot,
+                            _chat_id,
+                            "Не удалось автоматически добить прошлую задачу. Пришли её ещё раз текстом.",
                         )
                     except Exception:
-                        logger.debug("recovery media send failed", exc_info=True)
-                await send_formatted_chunks(bot, _chat_id, text)
-                clear_pending(chat_id=_chat_id, user_id=_user_id)
-            except Exception as exc:
-                logger.exception("recovery requeue failed chat_id=%s", _chat_id)
-                upsert_pending(
-                    chat_id=_chat_id,
-                    user_id=_user_id,
-                    task=_task,
-                    source="recovery",
-                    ui_mode=_ui_mode,
-                    chat_max=_chat_max,
-                    username=_username,
-                    status="deliver_failed",
-                    error=str(exc)[:200],
-                )
-                try:
-                    await _safe_send_message(
-                        bot,
-                        _chat_id,
-                        "Не удалось автоматически добить прошлую задачу. Пришли её ещё раз текстом.",
-                    )
-                except Exception:
-                    pass
-            finally:
-                await animator.stop(delete_status=True, keep_log=False)
-                batcher.end(_user_id)
+                        pass
+                finally:
+                    await animator.stop(delete_status=True, keep_log=False)
+                    if not cancel_token.cancelled:
+                        batcher.end(_user_id)
 
         try:
             await broker.run(
@@ -4395,5 +4556,7 @@ async def recover_pending_turns_after_restart(application: Any) -> None:
                 user_id=user_id,
                 username=username,
             )
+        except asyncio.CancelledError:
+            logger.info("recovery broker cancelled chat_id=%s", chat_id)
         except Exception:
             logger.exception("recovery broker failed chat_id=%s", chat_id)

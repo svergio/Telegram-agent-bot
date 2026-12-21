@@ -400,11 +400,21 @@ class RetryPolicy:
         sleep: Callable[[float], None] = time.sleep,
         on_retry: Callable[[int, BaseException, float], None] | None = None,
     ) -> T:
+        from infrastructure.turn_cancel import (
+            TurnCancelledError,
+            interruptible_sleep,
+            raise_if_cancelled,
+        )
+
+        wait_fn = interruptible_sleep if sleep is time.sleep else sleep
         attempt = 0
         timeouts = 0
         while True:
+            raise_if_cancelled()
             try:
                 return fn()
+            except TurnCancelledError:
+                raise
             except Exception as exc:
                 kind = classify_error(exc)
                 if not self.should_retry(kind, attempt, timeouts):
@@ -417,7 +427,7 @@ class RetryPolicy:
                 if on_retry is not None:
                     on_retry(attempt, exc, wait)
                 log.warning("llm retry %d/%d after %s (%s), sleep %.1fs", attempt, self.max_retries, kind, exc, wait)
-                sleep(wait)
+                wait_fn(wait)
 
 
 def with_failover(
@@ -605,15 +615,25 @@ try:
             self._sleep = sleep
 
         def handle_request(self, request: Any) -> Any:
+            from infrastructure.turn_cancel import (
+                TurnCancelledError,
+                interruptible_sleep,
+                raise_if_cancelled,
+            )
+
+            wait_fn = interruptible_sleep if self._sleep is time.sleep else self._sleep
             core = self._core
             info = _chat_request_info(request)
             attempt = timeouts = 0
             failed_over = False
             while True:
+                raise_if_cancelled()
                 req, cold = core.prepare(request, info, escalate=timeouts > 0)
                 t0 = time.monotonic()
                 try:
                     resp = self._inner.handle_request(req)
+                except TurnCancelledError:
+                    raise
                 except Exception as exc:
                     kind = classify_error(exc)
                     if core.policy.should_retry(kind, attempt, timeouts):
@@ -622,7 +642,7 @@ try:
                         timeouts += kind == "timeout"
                         forget_running()
                         log.warning("llm http retry %d after %s: %s", attempt, kind, exc)
-                        self._sleep(wait)
+                        wait_fn(wait)
                         continue
                     if kind == "transport" and not failed_over and core.try_failover(req):
                         failed_over = True
@@ -636,7 +656,7 @@ try:
                         attempt += 1
                         forget_running()
                         log.warning("llm http retry %d after HTTP %d", attempt, resp.status_code)
-                        self._sleep(wait)
+                        wait_fn(wait)
                         continue
                     return _rebuilt_response(resp, body, req)
                 if info.is_chat and not info.stream and resp.status_code == 200:

@@ -21,6 +21,11 @@ from config.media import (
 from infrastructure.llm_resilience import RetryPolicy
 from infrastructure.local_llm import prepare_swap_for_model
 from infrastructure.tools_external import _save_media_bytes
+from infrastructure.turn_cancel import (
+    TurnCancelledError,
+    interruptible_sleep,
+    raise_if_cancelled,
+)
 
 log = logging.getLogger(__name__)
 
@@ -140,9 +145,12 @@ def wait_job(
     last: dict[str, Any] = {"id": job_id, "status": "queued"}
     poll_errors = 0
     while True:
+        raise_if_cancelled()
         try:
             last = get_job(base, job_id)
             poll_errors = 0
+        except TurnCancelledError:
+            raise
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
             poll_errors += 1
             log.warning("media job poll failed id=%s err=%s", job_id, exc)
@@ -152,7 +160,7 @@ def wait_job(
             return last
         if time.monotonic() >= deadline:
             return {**last, "status": "timeout"}
-        (sleep or time.sleep)(poll)
+        (sleep or interruptible_sleep)(poll)
 
 
 def _file_names(result: dict[str, Any]) -> dict[str, str]:
@@ -214,9 +222,12 @@ def run_media_job(
         val = opts.get(key)
         if val is not None and val != "" and val != []:
             payload[key] = val
+    raise_if_cancelled()
     t0 = time.monotonic()
     try:
         base, job_id = submit_job(payload)
+    except TurnCancelledError:
+        raise
     except MediaJobsUnavailable as exc:
         log.warning("media-jobs unavailable: %s", exc)
         return {"ok": False, "unavailable": True, "error": str(exc)}
@@ -250,8 +261,11 @@ def run_media_job(
         out.update(ok=False, error=f"no {job_type} file in result", files=sorted(names))
         return _finish(out, t0, chat_max, warm_chat)
     name = names[wanted]
+    raise_if_cancelled()
     try:
         data = download_job_file(base, job_id, name)
+    except TurnCancelledError:
+        raise
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         out.update(ok=False, error=f"download failed: {type(exc).__name__}: {exc}")
         return _finish(out, t0, chat_max, warm_chat)

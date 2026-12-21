@@ -331,13 +331,17 @@ def run_deep_research(
     all_urls: list[str] = []
     next_brief = ""
 
+    from infrastructure.turn_cancel import raise_if_cancelled
+
     try:
         for round_n in range(1, rounds + 1):
+            raise_if_cancelled(user_id)
             prior = "\n\n".join(all_notes) if all_notes else ""
             plan = _lead_plan(lead, q, prior + (("\n" + next_brief) if next_brief else ""), round_n)
             directions = plan["directions"]
             brief = next_brief or plan["scout_brief"]
 
+            raise_if_cancelled(user_id)
             scout_out = _run_scout_round(
                 scout_model=scout_name,
                 user_id=int(user_id),
@@ -408,6 +412,7 @@ def run_deep_research(
                     next_brief = f"Закрой пробел ({missing}); отфильтрованы слабые URL."
                     continue
 
+            raise_if_cancelled(user_id)
             review = _lead_review(
                 lead,
                 q,
@@ -421,6 +426,7 @@ def run_deep_research(
             if not next_brief and review.get("gaps"):
                 next_brief = "Закрой пробелы: " + "; ".join(review["gaps"][:4])
 
+        raise_if_cancelled(user_id)
         summary = _lead_synthesize(lead, q, "\n\n".join(all_notes))
         if not summary:
             summary = "\n\n".join(all_notes)
@@ -438,6 +444,10 @@ def run_deep_research(
             "scout_model": scout_name,
         }
     except Exception as exc:  # noqa: BLE001
+        from infrastructure.turn_cancel import TurnCancelledError
+
+        if isinstance(exc, TurnCancelledError):
+            raise
         log.exception("run_deep_research failed")
         return {
             "ok": False,
