@@ -26,6 +26,8 @@ from infrastructure.session_repo import (
     maybe_aggressively_compress_session,
     resolve_context_id,
 )
+from infrastructure.turn_cancel import TurnCancelledError, raise_if_cancelled
+from infrastructure.turn_cancel import TurnCancelledError, raise_if_cancelled
 
 log = logging.getLogger(__name__)
 
@@ -441,6 +443,7 @@ class ToolBudgetMiddleware(AgentMiddleware):
         return False
 
     def before_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+        raise_if_cancelled(self.user_id)
         self._llm_rounds += 1
         self._emit(
             {
@@ -453,6 +456,7 @@ class ToolBudgetMiddleware(AgentMiddleware):
         return None
 
     def after_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+        raise_if_cancelled(self.user_id)
         msgs = list((state or {}).get("messages") or [])
         last = next((m for m in reversed(msgs) if isinstance(m, AIMessage)), None)
         if last is None:
@@ -543,6 +547,7 @@ class ToolBudgetMiddleware(AgentMiddleware):
         )
 
     def wrap_tool_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:
+        raise_if_cancelled(self.user_id)
         tool_call = getattr(request, "tool_call", None) or {}
         name = str(
             (tool_call.get("name") if isinstance(tool_call, dict) else getattr(tool_call, "name", None))
@@ -650,6 +655,8 @@ class ToolBudgetMiddleware(AgentMiddleware):
         if name in _EMPTY_RUN_TOOLS and self.user_id is not None:
             before_keys = self._deliverable_snapshot_keys()
         result = handler(request)
+        raise_if_cancelled(self.user_id)
+        raise_if_cancelled(self.user_id)
         content = ""
         if isinstance(result, ToolMessage):
             content = result.content if isinstance(result.content, str) else str(result.content or "")
@@ -977,8 +984,11 @@ class InflightMiddleware(AgentMiddleware):
         request: ModelRequest,
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelResponse:
+        raise_if_cancelled()
         with track_inflight(self.model_name):
-            return handler(request)
+            resp = handler(request)
+        raise_if_cancelled()
+        return resp
 
 
 def _extract_answer(messages: list[Any]) -> str:
@@ -2189,10 +2199,13 @@ def run_bot_agent_loop(
     office_rescue: dict[str, Any] | None = None
     code_rescue: dict[str, Any] | None = None
     try:
+        raise_if_cancelled(user_id)
         result = agent.invoke(
             {"messages": invoke_messages},
             config={"recursion_limit": max(64, max_steps * 12)},
         )
+    except TurnCancelledError:
+        raise
     except Exception as exc:  # noqa: BLE001
         if _parse_tool_json_error(exc) or looks_like_tool_json_overflow(str(exc)):
             log.warning("[harness] invoke tool-JSON parse fail; rescue: %s", exc)
@@ -3225,6 +3238,7 @@ def run_bot_agent_loop(
     except Exception:  # noqa: BLE001
         log.debug("cot continue decision skipped", exc_info=True)
 
+    raise_if_cancelled(user_id)
     if use_history:
         hist_messages = (
             _drop_trailing_monologue_ai(messages) if cot_continue_payload else messages
