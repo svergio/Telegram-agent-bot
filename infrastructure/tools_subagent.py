@@ -14,6 +14,7 @@ from config import (
     coder_model,
     coder_subagent_max_steps,
     effective_subagent_parallel,
+    env,
     subagent_max_steps,
     subagent_model,
 )
@@ -160,8 +161,64 @@ _PATH_RE = re.compile(
     re.IGNORECASE,
 )
 
-_SEM_LOCK = threading.Lock()
-_SEMS: dict[int, threading.BoundedSemaphore] = {}
+
+class SubagentGate:
+    """Readers/writer gate: role=code holds the GPU alone; research/write share it up to a cap."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._shared = 0
+        self._exclusive = False
+        self._exclusive_waiting = 0
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._cond:
+            return {
+                "shared": self._shared,
+                "exclusive": self._exclusive,
+                "exclusive_waiting": self._exclusive_waiting,
+            }
+
+    def acquire_shared(self, limit: int, timeout: float) -> bool:
+        cap = max(1, int(limit))
+        with self._cond:
+            # Waiting code subagents block new readers so a stream of research/write cannot starve them.
+            ok = self._cond.wait_for(
+                lambda: not self._exclusive and not self._exclusive_waiting and self._shared < cap,
+                timeout=max(0.0, timeout),
+            )
+            if ok:
+                self._shared += 1
+            return ok
+
+    def release_shared(self) -> None:
+        with self._cond:
+            self._shared = max(0, self._shared - 1)
+            self._cond.notify_all()
+
+    def acquire_exclusive(self, timeout: float) -> bool:
+        with self._cond:
+            self._exclusive_waiting += 1
+            try:
+                ok = self._cond.wait_for(
+                    lambda: not self._exclusive and self._shared == 0,
+                    timeout=max(0.0, timeout),
+                )
+                if ok:
+                    self._exclusive = True
+                return ok
+            finally:
+                self._exclusive_waiting -= 1
+                self._cond.notify_all()
+
+    def release_exclusive(self) -> None:
+        with self._cond:
+            self._exclusive = False
+            self._cond.notify_all()
+
+
+_GATE_LOCK = threading.Lock()
+_GATE = SubagentGate()
 
 
 def _emit(on_step: Callable[[dict[str, Any]], None] | None, payload: dict[str, Any]) -> None:
@@ -178,19 +235,22 @@ def subagent_parallel_cap(*, chat_max: bool = False) -> int:
     return max(1, min(effective_subagent_parallel(chat_max=bool(chat_max)), llm_parallel_slots() - 1))
 
 
-def _semaphore(*, chat_max: bool = False) -> threading.BoundedSemaphore:
-    n = subagent_parallel_cap(chat_max=bool(chat_max))
-    with _SEM_LOCK:
-        sem = _SEMS.get(n)
-        if sem is None:
-            sem = threading.BoundedSemaphore(n)
-            _SEMS[n] = sem
-        return sem
+def subagent_gate_wait_sec(default: float) -> float:
+    try:
+        return max(0.0, float(env("BOT_SUBAGENT_GATE_WAIT_SEC", "") or default))
+    except ValueError:
+        return float(default)
+
+
+def subagent_gate() -> SubagentGate:
+    with _GATE_LOCK:
+        return _GATE
 
 
 def reset_subagent_semaphore_for_tests() -> None:
-    with _SEM_LOCK:
-        _SEMS.clear()
+    global _GATE
+    with _GATE_LOCK:
+        _GATE = SubagentGate()
 
 
 def normalize_role(role: str) -> str | None:
@@ -501,12 +561,27 @@ def run_subagent(
             "detail": f"subagent:{normalized}",
         },
     )
-    sem = _semaphore(chat_max=bool(chat_max))
-    acquired = sem.acquire(timeout=timeout_sec)
+    gate = subagent_gate()
+    exclusive = normalized == "code"
+    wait_sec = subagent_gate_wait_sec(timeout_sec)
+    if exclusive:
+        acquired = gate.acquire_exclusive(wait_sec)
+    else:
+        acquired = gate.acquire_shared(subagent_parallel_cap(chat_max=bool(chat_max)), wait_sec)
     if not acquired:
+        busy = gate.snapshot()
+        if exclusive:
+            reason = f"{busy['shared']} research/write subagent(s) still running"
+        else:
+            reason = "a code subagent is running or queued" if (
+                busy["exclusive"] or busy["exclusive_waiting"]
+            ) else "all subagent slots busy"
         return {
             "ok": False,
-            "error": "subagent semaphore timeout",
+            "error": (
+                f"subagent gate timeout after {int(wait_sec)}s: {reason}; "
+                "code subagents run alone — retry after the running subagents finish"
+            ),
             "role": normalized,
             "summary": "",
             "files": [],
@@ -564,7 +639,10 @@ def run_subagent(
         except Exception:
             # best-effort: child plan must not leak into parent :latest
             log.debug("subagent plan_clear skipped", exc_info=True)
-        sem.release()
+        if exclusive:
+            gate.release_exclusive()
+        else:
+            gate.release_shared()
 
     answer = str(result.get("answer") or "").strip()
     media = [str(p) for p in (result.get("media_attachments") or []) if str(p).strip()]
@@ -630,8 +708,9 @@ def build_subagent_tools(
         research/write run in parallel on the already-loaded chat model. The server has
         3 parallel slots (~64k ctx each): lead + concurrent subagents must stay <= 3, so
         spawn at most 2 at once. In MAX, role=code swaps the GPU to qwen4-coder
-        (reasoning off, ~64k ctx, pstack skills, full sandbox) — run it alone, not next
-        to research/write. Brief children compactly; they cannot see your history.
+        (reasoning off, ~64k ctx, pstack skills, full sandbox). role=code always runs
+        alone: it waits for running research/write children and blocks new ones until
+        it finishes. Brief children compactly; they cannot see your history.
         Use for >=2 independent parallel workstreams or heavy coding; children have serena_repl.
         Parent may still edit sequentially via serena_repl/workspace_* — use BOTH
         appropriately. Keep images, deep_research, plan, clarify on the parent.
