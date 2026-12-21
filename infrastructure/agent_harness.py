@@ -11,12 +11,14 @@ from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
+from config.llm import llm_slot_context_limit
 from infrastructure.context_compress import (
     HeadroomCompressMiddleware,
     compute_dynamic_output_limit,
     headroom_enabled,
     headroom_model_limit,
 )
+from infrastructure.local_llm import strip_think, track_inflight
 from infrastructure.session_repo import (
     append_session_turn,
     history_enabled,
@@ -947,7 +949,7 @@ def extract_message_text(resp: Any) -> str:
     if isinstance(resp, AIMessage):
         content = resp.content
         if isinstance(content, str):
-            return content.strip()
+            return strip_think(content)
         if isinstance(content, list):
             parts = []
             for block in content:
@@ -955,9 +957,28 @@ def extract_message_text(resp: Any) -> str:
                     parts.append(str(block.get("text") or ""))
                 elif isinstance(block, str):
                     parts.append(block)
-            return "".join(parts).strip()
+            return strip_think("".join(parts))
     content = getattr(resp, "content", "")
-    return str(content or "").strip()
+    return strip_think(str(content or ""))
+
+
+def _llm_model_name(llm: Any) -> str:
+    return str(getattr(llm, "model_name", None) or getattr(llm, "model", None) or "")
+
+
+class InflightMiddleware(AgentMiddleware):
+    tools = ()
+
+    def __init__(self, *, model_name: str) -> None:
+        self.model_name = (model_name or "").strip()
+
+    def wrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], ModelResponse],
+    ) -> ModelResponse:
+        with track_inflight(self.model_name):
+            return handler(request)
 
 
 def _extract_answer(messages: list[Any]) -> str:
@@ -1763,7 +1784,7 @@ _MEDIA_ATTACH_RE = re.compile(
 )
 _MEDIA_PATH_QUOTED_RE = re.compile(
     r'"(pg://media/[^"]+|[^"]+\.(?:png|jpg|jpeg|webp|gif|pdf|txt|md|csv|docx|xlsx|zip|'
-    r'py|sql|json|yaml|yml|html|toml|xml))"'
+    r'py|sql|json|yaml|yml|html|toml|xml|mp4|webm|mov|ogg|oga|opus|mp3|wav|m4a))"'
 )
 _MEDIA_SUFFIXES = {
     ".png",
@@ -1786,6 +1807,15 @@ _MEDIA_SUFFIXES = {
     ".zip",
     ".toml",
     ".xml",
+    ".mp4",
+    ".webm",
+    ".mov",
+    ".ogg",
+    ".oga",
+    ".opus",
+    ".mp3",
+    ".wav",
+    ".m4a",
 }
 
 
@@ -1900,7 +1930,8 @@ def _continue_truncated_answer(
         log.info("[harness] output-limit continuation %s/%s", i + 1, max_continuations)
         cont_msgs = working + [HumanMessage(content=CONTINUE_AFTER_OUTPUT_LIMIT)]
         try:
-            resp = cont_llm.invoke(cont_msgs)
+            with track_inflight(_llm_model_name(llm)):
+                resp = cont_llm.invoke(cont_msgs)
         except Exception as exc:  # noqa: BLE001
             log.warning("[harness] continuation failed: %s", exc)
             if _parse_tool_json_error(exc) or looks_like_tool_json_overflow(str(exc)):
@@ -1988,15 +2019,20 @@ def _resolve_llm(
     model: str,
     max_tokens: int,
     prompt_cache_key: str = "",
+    role: str = "",
+    coding: bool = False,
 ) -> Any:
     if llm is not None:
         return llm
-    from infrastructure.local_llm import make_chat_openai
+    from infrastructure.local_llm import make_chat_openai, resolve_model_profile
 
     chosen = (model or "").strip() or "qwen4-35b-iq2"
+    profile = resolve_model_profile(chosen, role=role, coding=coding)
     return make_chat_openai(
         chosen,
-        temperature=0.2,
+        thinking=bool(profile["thinking"]),
+        reasoning_effort=profile["reasoning_effort"],
+        temperature=float(profile.get("temperature", 0.2)),
         max_tokens=max_tokens,
         prompt_cache_key=prompt_cache_key,
     )
@@ -2023,6 +2059,8 @@ def run_bot_agent_loop(
     intent_task: str | None = None,
     force_files: bool = False,
     context_limit: int | None = None,
+    coding: bool = False,
+    role: str = "",
 ) -> dict[str, Any]:
     try:
         from infrastructure.tools_external import set_media_user_id
@@ -2037,10 +2075,13 @@ def run_bot_agent_loop(
     tid = (turn_id or "").strip()
     est_input = max(500, (len(system_prompt) + len(task)) // 4)
     use_max_ctx = bool(chat_max) and int(ui_mode) == 4
-    model_ctx = (
-        int(context_limit)
-        if context_limit is not None and int(context_limit) > 0
-        else headroom_model_limit(chat_max=use_max_ctx)
+    model_ctx = min(
+        (
+            int(context_limit)
+            if context_limit is not None and int(context_limit) > 0
+            else headroom_model_limit(chat_max=use_max_ctx)
+        ),
+        llm_slot_context_limit(),
     )
     dyn_max = compute_dynamic_output_limit(
         max_tokens,
@@ -2065,6 +2106,8 @@ def run_bot_agent_loop(
         model=chosen,
         max_tokens=dyn_max,
         prompt_cache_key=cache_key,
+        role=role,
+        coding=coding,
     )
     tool_names = {
         str(getattr(t, "name", None) or getattr(t, "__name__", "") or "")
@@ -2081,7 +2124,7 @@ def run_bot_agent_loop(
         has_delegate_subagent="delegate_subagent" in tool_names,
     )
 
-    middleware: list[Any] = []
+    middleware: list[Any] = [InflightMiddleware(model_name=chosen)]
     use_headroom = headroom_enabled() if enable_headroom is None else bool(enable_headroom)
     if use_headroom:
         middleware.append(
@@ -2433,9 +2476,10 @@ def run_bot_agent_loop(
                 cont_llm = resolved_llm
                 if hasattr(resolved_llm, "bind"):
                     cont_llm = resolved_llm.bind(tool_choice="none")
-                resp = cont_llm.invoke(
-                    list(messages) + [HumanMessage(content=nudge)]
-                )
+                with track_inflight(chosen):
+                    resp = cont_llm.invoke(
+                        list(messages) + [HumanMessage(content=nudge)]
+                    )
                 piece = extract_message_text(resp)
                 if piece and not looks_like_tool_json_overflow(piece):
                     answer = piece

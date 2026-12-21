@@ -13,6 +13,9 @@ from infrastructure.local_llm import (
     model_id_matches,
     model_is_ready,
     prepare_swap_for_model,
+    resolve_model_profile,
+    strip_think,
+    track_inflight,
 )
 
 log = logging.getLogger(__name__)
@@ -94,8 +97,20 @@ def resolve_scout_model(lead_model: str, *, chat_max: bool = False) -> str:
 def _invoke_text(llm: Any, prompt: str) -> str:
     from langchain_core.messages import HumanMessage
 
-    resp = llm.invoke([HumanMessage(content=prompt)])
-    return extract_message_text(resp) or str(getattr(resp, "content", "") or "").strip()
+    with track_inflight(str(getattr(llm, "model_name", "") or "")):
+        resp = llm.invoke([HumanMessage(content=prompt)])
+    return extract_message_text(resp) or strip_think(str(getattr(resp, "content", "") or ""))
+
+
+def _make_lead_llm(lead_name: str) -> Any:
+    profile = resolve_model_profile(lead_name)
+    return make_chat_openai(
+        lead_name,
+        thinking=bool(profile["thinking"]),
+        reasoning_effort=profile["reasoning_effort"],
+        temperature=float(profile.get("temperature", 0.2)),
+        max_tokens=2400 if profile["thinking"] else 1800,
+    )
 
 
 def _parse_json_object(text: str) -> dict[str, Any] | None:
@@ -308,7 +323,7 @@ def run_deep_research(
     rounds = _clamp_rounds(max_rounds)
     lead_name = chat_model(chat_max=bool(chat_max))
     scout_name = resolve_scout_model(lead_name, chat_max=bool(chat_max))
-    lead = lead_llm or make_chat_openai(lead_name, temperature=0.2, max_tokens=1800)
+    lead = lead_llm or _make_lead_llm(lead_name)
 
     all_notes: list[str] = []
     all_trace: list[dict[str, Any]] = []

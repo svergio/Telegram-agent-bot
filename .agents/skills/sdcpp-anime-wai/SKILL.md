@@ -20,10 +20,9 @@ When the user asks for a picture:
 
 `generate_image_anime(prompt, size="832x1216", negative_prompt="")`
 
-- Alias: `sdxl-anime` (`anime`, `wai-illustrious`)
-- `POST {llama-swap}/v1/images/generations` — not `/sdapi`
+- media-jobs `style=anime`; direct fallback `comfy-sdxl-anime` via `/v1/images/generations` only when the queue is down
 - Default size `832x1216`
-- Exclusive VRAM swap (~17–24s); chat reloads cold after
+- ~40 s per image; chat reloads cold after
 
 ## How to prompt (WAI v17 / Illustrious)
 
@@ -70,3 +69,10 @@ Never: `loli`, `shota`, `child`, `underage`, young ages. Tool rejects these in t
 ## VRAM
 
 Exclusive swap: chat unloads for the render, then reloads cold.
+
+## Backend: media-jobs (image / GIF / video)
+
+- Renders go through the **media-jobs** queue (one job at a time): server rewrites the prompt (`rewrite=true`) and runs a content guard.
+- `blocked=true` in the result → reply neutrally in one line («запрос отклонён»); no guard details, do not retry the same idea.
+- Video: `generate_video(prompt, style="anime", duration=2, voice_text="", voice_name="")` — 1–6 s, ~2 min; warn the user before calling. `voice_text` adds a spoken line.
+- GIF: `generate_gif(prompt, style="anime", duration=2)` — same queue, ~2 min.

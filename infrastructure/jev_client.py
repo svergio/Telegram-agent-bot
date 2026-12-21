@@ -4,12 +4,18 @@ import json
 import logging
 import os
 import re
+import threading
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
 from typing import Any, Callable, Iterator
 
 log = logging.getLogger(__name__)
+
+# nemotron-decision runs with -np 1: concurrent systemone posts only queue or 503.
+_SYSTEMONE_LOCK = threading.Lock()
+_STATE_CLIP_MARK = "\n...[state clipped]...\n"
+_INFLIGHT_DRAIN_SEC = 30.0
 
 _LETTER_RE = re.compile(r"\b([A-Da-d])\b")
 _LETTER_ONLY_RE = re.compile(r"^\s*([A-Da-d])\b")
@@ -21,7 +27,8 @@ NOUL_LETTER_VALUES = {
     "D": 0.0,
 }
 
-DEFAULT_JEV_MODEL = "openjev-2"
+DEFAULT_JEV_MODEL = "nemotron-decision"
+_LEGACY_JEV_ALIASES = frozenset({"openjev-2", "openjev", "jev", "decision", "nemotron"})
 
 
 def jev_enabled() -> bool:
@@ -38,9 +45,29 @@ def jev_model() -> str:
     try:
         from config import jev_model as cfg_model
 
-        return (cfg_model() or DEFAULT_JEV_MODEL).strip() or DEFAULT_JEV_MODEL
+        mid = (cfg_model() or DEFAULT_JEV_MODEL).strip() or DEFAULT_JEV_MODEL
     except Exception:
-        return (os.getenv("JEV_MODEL") or DEFAULT_JEV_MODEL).strip() or DEFAULT_JEV_MODEL
+        mid = (os.getenv("JEV_MODEL") or DEFAULT_JEV_MODEL).strip() or DEFAULT_JEV_MODEL
+    # llama-swap aliases: /running reports the canonical id, so alias names never match "ready".
+    return DEFAULT_JEV_MODEL if mid.casefold() in _LEGACY_JEV_ALIASES else mid
+
+
+def jev_mode() -> str:
+    try:
+        from config.llm import jev_mode as cfg_mode
+
+        return cfg_mode()
+    except Exception:
+        return "chat" if (os.getenv("JEV_MODE") or "").strip().casefold() == "chat" else "systemone"
+
+
+def _context_limit() -> int:
+    try:
+        from config.llm import jev_context_limit
+
+        return int(jev_context_limit())
+    except Exception:
+        return 8192
 
 
 def _max_tokens() -> int:
@@ -285,14 +312,161 @@ def _ask_one_chat(
     return decoded
 
 
+def _systemone_url() -> str:
+    override = (os.getenv("JEV_BASE_URL") or "").strip().rstrip("/")
+    if override.endswith("/systemone"):
+        return override
+    return f"{_chat_base_url().rstrip('/')}/systemone"
+
+
+def _question_type(q: dict[str, Any]) -> str:
+    qtype = str(q.get("type") or "choice").strip().lower()
+    return qtype if qtype in {"score", "noul"} else "choice"
+
+
+def systemone_question(q: dict[str, Any]) -> dict[str, Any]:
+    qtype = _question_type(q)
+    instructions = str(q.get("instructions") or "").strip() or "Answer the question about STATE."
+    criteria = q.get("criteria")
+    if qtype == "score":
+        if isinstance(criteria, dict):
+            levels = [str(v) for v in criteria.values()]
+        elif isinstance(criteria, (list, tuple)):
+            levels = [str(v) for v in criteria]
+        else:
+            levels = []
+        if not levels:
+            levels = ["0", "1", "2", "3"]
+        while len(levels) < 2:
+            levels.append(f"level {len(levels)}")
+        return {"type": "score", "instructions": instructions, "criteria": levels[:256]}
+    if qtype == "noul":
+        out: dict[str, Any] = {"type": "noul", "instructions": instructions}
+        if isinstance(criteria, dict) and criteria:
+            out["criteria"] = {str(k): str(v) for k, v in criteria.items()}
+        return out
+    if isinstance(criteria, dict):
+        options = {str(k): str(v) for k, v in criteria.items()}
+    elif isinstance(criteria, (list, tuple)):
+        options = {str(i): str(v) for i, v in enumerate(criteria)}
+    else:
+        options = {}
+    return {"type": "choice", "instructions": instructions, "criteria": options or {"yes": "Yes", "no": "No"}}
+
+
+def _float_map(raw: Any) -> dict[str, float]:
+    out: dict[str, float] = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            try:
+                out[str(k)] = float(v)
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def map_systemone_answer(qtype: str, raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        out = _decode_answer(qtype, None, {})
+        out["error"] = "missing answer"
+        return out
+    probs = _float_map(raw.get("probabilities"))
+    try:
+        conf = float(raw.get("confidence")) if raw.get("confidence") is not None else None
+    except (TypeError, ValueError):
+        conf = None
+    if qtype == "choice":
+        choice = raw.get("choice")
+        return {
+            "choice": str(choice) if choice is not None else None,
+            "confidence": conf if conf is not None else float(probs.get(str(choice), 0.0)),
+            "probabilities": probs,
+        }
+    if qtype == "score":
+        try:
+            score = float(raw.get("score")) if raw.get("score") is not None else None
+        except (TypeError, ValueError):
+            score = None
+        out = {"score": score, "confidence": conf or 0.0, "probabilities": probs}
+        if isinstance(raw.get("legend"), dict):
+            out["legend"] = raw["legend"]
+        return out
+    try:
+        val = float(raw.get("noul")) if raw.get("noul") is not None else None
+    except (TypeError, ValueError):
+        val = None
+    if conf is None:
+        conf = abs(val - 0.5) * 2.0 if val is not None else 0.0
+    return {"noul": val, "confidence": conf}
+
+
+def clip_state_for_systemone(state: str, questions_payload: dict[str, Any]) -> str:
+    q_chars = len(json.dumps(questions_payload, ensure_ascii=False))
+    # ~2 chars/token keeps RU/code/URL-heavy STATE (2.5-3.5 chars/token measured) under n_ctx.
+    budget = max(1_000, int((_context_limit() - 512) * 2) - q_chars)
+    if len(state) <= budget:
+        return state
+    keep = max(200, budget - len(_STATE_CLIP_MARK))
+    head = keep * 2 // 3
+    return state[:head] + _STATE_CLIP_MARK + state[-(keep - head):]
+
+
+def _ask_systemone(state: str, questions: dict[str, Any], *, model: str, timeout: int) -> dict[str, Any]:
+    payload_q: dict[str, Any] = {}
+    types: dict[str, str] = {}
+    for qid, q in (questions or {}).items():
+        if not isinstance(q, dict):
+            continue
+        types[str(qid)] = _question_type(q)
+        payload_q[str(qid)] = systemone_question(q)
+    meta: dict[str, Any] = {"model": model, "mode": "systemone", "state_chars": len(state)}
+    if not payload_q:
+        return {"answers": {}, **meta}
+    clipped = clip_state_for_systemone(state, payload_q)
+    key = _api_key()
+    headers = {"Authorization": f"Bearer {key}"} if key else None
+    url = _systemone_url()
+    resp: dict[str, Any] = {}
+    error = ""
+    with _SYSTEMONE_LOCK:
+        for attempt in range(2):
+            try:
+                resp = _post_json(
+                    url,
+                    {"model": model, "state": clipped, "questions": payload_q},
+                    timeout=timeout,
+                    headers=headers,
+                )
+                error = ""
+                break
+            except Exception as exc:  # noqa: BLE001
+                error = str(exc)
+                n = len(clipped)
+                if attempt == 0 and "too large" in error.lower() and n > 2_000:
+                    clipped = clipped[: n // 3] + _STATE_CLIP_MARK + clipped[-(n // 6) :]
+                    continue
+                break
+    meta["state_chars_sent"] = len(clipped)
+    if error:
+        log.warning("Jev systemone failed: %s", error[:300])
+        return {"answers": {qid: {"error": error[:300]} for qid in payload_q}, "error": error[:300], **meta}
+    raw_answers = resp.get("answers") if isinstance(resp.get("answers"), dict) else {}
+    answers = {qid: map_systemone_answer(types[qid], raw_answers.get(qid)) for qid in payload_q}
+    if isinstance(resp.get("usage"), dict):
+        meta["usage"] = resp["usage"]
+    return {"answers": answers, **meta}
+
+
 def ask_many(state: str, questions: dict[str, Any], *, timeout: int | None = None) -> dict[str, Any]:
-    """Batch questions with identical STATE prefix for llama.cpp KV reuse."""
+    """Batch questions with identical STATE prefix (one POST on /systemone)."""
     if not jev_enabled():
         return {"disabled": True, "answers": {}, "model": jev_model()}
     model = jev_model()
     to = int(timeout) if timeout is not None else _timeout_sec()
-    answers: dict[str, Any] = {}
     state_s = (state or "").strip()
+    if jev_mode() == "systemone":
+        return _ask_systemone(state_s, questions, model=model, timeout=to)
+    answers: dict[str, Any] = {}
     for qid, q in (questions or {}).items():
         if not isinstance(q, dict):
             continue
@@ -363,9 +537,15 @@ def jev_can_run_without_thrash(*, allow_if_unloaded: bool = False) -> bool:
     if not jev_enabled():
         return False
     try:
-        from infrastructure.local_llm import fetch_running_models, model_id_matches
+        from infrastructure.local_llm import (
+            fetch_running_models,
+            model_id_matches,
+            other_models_inflight,
+        )
 
         mid = jev_model()
+        if other_models_inflight(mid):
+            return False
         snap = fetch_running_models()
         if not snap.get("ok"):
             return bool(allow_if_unloaded)
@@ -387,18 +567,28 @@ def run_jev_phase(*, return_model: str = "", force: bool = False, wait_ready_sec
         meta["disabled"] = True
         yield meta
         return
-    from infrastructure.local_llm import prepare_swap_for_model
+    from infrastructure.local_llm import (
+        other_models_inflight,
+        prepare_swap_for_model,
+        wait_other_models_idle,
+    )
 
     mid = jev_model()
     parent = (return_model or "").strip()
     need_swap = force or not jev_can_run_without_thrash(allow_if_unloaded=False)
     try:
+        if need_swap and other_models_inflight(mid):
+            if not force or not wait_other_models_idle(mid, timeout=_INFLIGHT_DRAIN_SEC):
+                # Any systemone POST would make llama-swap evict the streaming model anyway.
+                meta["deferred"] = "inflight"
+                meta["disabled"] = True
+                need_swap = False
         if need_swap:
             meta["swap_in"] = prepare_swap_for_model(mid, wait_ready_sec=float(wait_ready_sec or 0.0))
             meta["rotated_in"] = True
         yield meta
     finally:
-        if parent and parent != mid:
+        if parent and parent != mid and not meta.get("deferred"):
             try:
                 meta["swap_out"] = prepare_swap_for_model(parent, wait_ready_sec=float(wait_ready_sec or 0.0))
                 meta["rotated_back"] = True

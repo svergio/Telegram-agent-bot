@@ -19,6 +19,7 @@ from config import (
     paywall_limit_max,
     paywall_limit_reminders,
     paywall_limit_smart,
+    paywall_limit_videos,
     paywall_max_mult,
     paywall_month_day_factor,
     paywall_ref_bonus_images,
@@ -33,7 +34,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 USER_PROFILES_FILE = PROJECT_ROOT / "data" / "user_profiles.json"
 REDIS_PROFILES_KEY = "bot:user_profiles"
 
-_QUOTA_KINDS = frozenset({"smart_chat", "max_chat", "images", "reminders"})
+_QUOTA_KINDS = frozenset({"smart_chat", "max_chat", "images", "videos", "reminders"})
 _MSK = ZoneInfo("Europe/Moscow")
 _LEDGER_MAX = 40
 _ACCRUAL_MAX = 50
@@ -230,7 +231,7 @@ def _normalize_profile(raw: dict[str, Any], user_id: int) -> dict[str, Any]:
     merged["user_id"] = int(user_id)
     usage = raw.get("daily_usage") if isinstance(raw.get("daily_usage"), dict) else {}
     du = _empty_daily_usage()
-    for key in ("date", "smart_chat", "max_chat", "images", "reminders"):
+    for key in ("date", *_QUOTA_KINDS):
         if key in usage:
             du[key] = usage[key]
     try:
@@ -682,6 +683,7 @@ def _base_limits() -> dict[str, int]:
         "smart_chat": paywall_limit_smart(),
         "max_chat": paywall_limit_max(),
         "images": paywall_limit_images(),
+        "videos": paywall_limit_videos(),
         "reminders": paywall_limit_reminders(),
     }
 
@@ -796,6 +798,7 @@ def check_quota(user_id: int, kind: str) -> tuple[bool, str | None]:
             "smart_chat": "Умный чат",
             "max_chat": "MAX-чат",
             "images": "Генерация картинок",
+            "videos": "Генерация видео",
             "reminders": "Напоминания и таймеры",
         }
         label = labels.get(kind, kind)
@@ -1048,7 +1051,7 @@ def remaining_quotas(profile: dict[str, Any]) -> dict[str, dict[str, int | None]
     _roll_daily_usage(profile)
     _roll_quota_windows(profile)
     out: dict[str, dict[str, int | None]] = {}
-    for kind in ("smart_chat", "max_chat", "images", "reminders"):
+    for kind in ("smart_chat", "max_chat", "images", "videos", "reminders"):
         rem = layered_remaining(profile, kind)
         day = rem["day"]
         out[kind] = {
@@ -1128,6 +1131,7 @@ def quota_exhausted_message(kind: str) -> str:
         "smart_chat": "Умный чат",
         "max_chat": "Режим MAX",
         "images": "Генерация арта",
+        "videos": "Генерация видео",
         "reminders": "Напоминания",
     }
     label = labels.get(kind, kind)
