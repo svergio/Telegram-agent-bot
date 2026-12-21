@@ -15,8 +15,7 @@ log = logging.getLogger(__name__)
 THINK_STRIP_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
 HEADROOM_MIN_CHARS = 8_000
-HEADROOM_MODEL_LIMIT = 100_000
-HEADROOM_MODEL_LIMIT_MAX = 200_000
+HEADROOM_MODEL_LIMIT = 56_000
 TOOL_COMPACT_MAX_CHARS = 2_000
 POST_TURN_TOOL_MAX_CHARS = 900
 AGGRESSIVE_TOOL_MAX_CHARS = 600
@@ -46,22 +45,23 @@ def headroom_mode() -> str:
     return (os.environ.get("TELEGRAM_BOT_HEADROOM_MODE") or "agent").strip().lower() or "agent"
 
 
+def headroom_model_limit_max() -> int:
+    from config.llm import llm_slot_context_limit
+
+    return llm_slot_context_limit()
+
+
 def headroom_model_limit(*, chat_max: bool = False) -> int:
-    if chat_max:
-        raw = (os.environ.get("TELEGRAM_BOT_HEADROOM_MODEL_LIMIT_MAX") or "").strip()
-        if raw:
-            try:
-                return max(4_096, int(raw))
-            except ValueError:
-                pass
-        return HEADROOM_MODEL_LIMIT_MAX
-    raw = (os.environ.get("TELEGRAM_BOT_HEADROOM_MODEL_LIMIT") or "").strip()
+    slot = headroom_model_limit_max()
+    name = "TELEGRAM_BOT_HEADROOM_MODEL_LIMIT_MAX" if chat_max else "TELEGRAM_BOT_HEADROOM_MODEL_LIMIT"
+    default = slot if chat_max else min(HEADROOM_MODEL_LIMIT, slot)
+    raw = (os.environ.get(name) or "").strip()
     if raw:
         try:
-            return max(4_096, int(raw))
+            return min(slot, max(4_096, int(raw)))
         except ValueError:
             pass
-    return HEADROOM_MODEL_LIMIT
+    return default
 
 
 def compute_dynamic_output_limit(
@@ -73,11 +73,14 @@ def compute_dynamic_output_limit(
     min_output_tokens: int = 1024,
     max_output_cap: int = 32_768,
 ) -> int:
-    ctx = int(context_limit if context_limit is not None else headroom_model_limit())
+    ctx = min(
+        int(context_limit if context_limit is not None else headroom_model_limit()),
+        headroom_model_limit_max(),
+    )
     req = max(1, int(requested_max_tokens or 0))
     room = int(ctx * (1.0 - float(headroom_ratio))) - int(float(input_tokens) * 1.10)
-    desired = max(req, int(min_output_tokens))
-    return max(int(min_output_tokens), min(desired, max(1, room), int(max_output_cap)))
+    desired = min(max(req, int(min_output_tokens)), int(max_output_cap))
+    return max(1, min(desired, room))
 
 
 def _content_hash(content: Any) -> str:
@@ -491,10 +494,23 @@ def llm_summarize_messages(
         f"Транскрипт:\n{transcript}"
     )
     try:
-        from infrastructure.local_llm import extract_message_text, make_chat_openai
+        from infrastructure.local_llm import (
+            extract_message_text,
+            make_chat_openai,
+            resolve_model_profile,
+            track_inflight,
+        )
 
-        llm = make_chat_openai(mid, thinking=False, max_tokens=900, temperature=0.2)
-        resp = llm.invoke([{"role": "user", "content": prompt}])
+        profile = resolve_model_profile(mid, utility=True)
+        llm = make_chat_openai(
+            mid,
+            thinking=bool(profile["thinking"]),
+            reasoning_effort=profile["reasoning_effort"],
+            max_tokens=900,
+            temperature=0.2,
+        )
+        with track_inflight(mid):
+            resp = llm.invoke([{"role": "user", "content": prompt}])
         text = extract_message_text(resp).strip()
     except Exception as exc:  # noqa: BLE001
         log.warning("[summarize] llm failed: %s", exc)

@@ -157,6 +157,17 @@ def _ensure_media_dir() -> Path:
 
 
 def _save_png_bytes(data: bytes, *, prefix: str = "plot", user_id: int | None = None) -> str:
+    return _save_media_bytes(data, ".png", prefix=prefix, user_id=user_id)
+
+
+def _save_media_bytes(
+    data: bytes,
+    suffix: str,
+    *,
+    prefix: str = "media",
+    user_id: int | None = None,
+) -> str:
+    ext = "." + (suffix or ".bin").lstrip(".").lower()
     uid = int(user_id if user_id is not None else get_media_user_id() or 0)
     force_file = (os.getenv("TELEGRAM_BOT_MEDIA_FORCE_FILE") or "").strip() in {"1", "true", "yes"}
     try:
@@ -166,18 +177,36 @@ def _save_png_bytes(data: bytes, *, prefix: str = "plot", user_id: int | None = 
             return save_media_blob(
                 user_id=uid,
                 data=data,
-                kind=prefix or "plot",
-                filename=f"{prefix}.png",
-                mime_type="image/png",
+                kind=prefix or "media",
+                filename=f"{prefix}{ext}",
+                mime_type=_MEDIA_MIME.get(ext) or "application/octet-stream",
             )
     except Exception:
         pass
     out_dir = _ensure_media_dir()
-    fd, name = tempfile.mkstemp(suffix=".png", prefix=f"{prefix}_", dir=str(out_dir))
+    fd, name = tempfile.mkstemp(suffix=ext, prefix=f"{prefix}_", dir=str(out_dir))
     os.close(fd)
     path = Path(name)
     path.write_bytes(data)
     return str(path)
+
+
+_MEDIA_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".ogg": "audio/ogg",
+    ".oga": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
+}
 
 
 def _save_b64_image(data_b64: str, *, prefix: str = "plot", user_id: int | None = None) -> str | None:

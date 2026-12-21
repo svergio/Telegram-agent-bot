@@ -170,7 +170,7 @@ def test_parse_qwen_xml_tool_calls() -> None:
     assert anime[0]["args"]["negative_prompt"] == "bad quality, scissors"
 
 
-def test_collect_media_attachments() -> None:
+def test_collect_media_attachments(tmp_path: Path) -> None:
     from infrastructure.agent_harness import (
         collect_media_attachments,
         collect_media_attachments_current_turn,
@@ -220,6 +220,17 @@ def test_collect_media_attachments() -> None:
     assert collect_media_attachments(
         [ToolMessage(content=compacted, tool_call_id="img")]
     ) == ["/tmp/keep_me.png"]
+
+    broken = '{"ok": true, "media_attachments": ["/tmp/clip.mp4", "/tmp/voice.ogg", "/tmp/song.m4a"], "x": "'
+    assert collect_media_attachments([ToolMessage(content=broken, tool_call_id="vid")]) == [
+        "/tmp/clip.mp4",
+        "/tmp/voice.ogg",
+        "/tmp/song.m4a",
+    ]
+    video_file = tmp_path / "clip.webm"
+    video_file.write_bytes(b"\x1a\x45\xdf\xa3")
+    payload = json.dumps({"ok": True, "path": str(video_file)})
+    assert collect_media_attachments([ToolMessage(content=payload, tool_call_id="p")]) == [str(video_file)]
 
 
 def test_run_bot_agent_loop_on_step_and_context(
@@ -460,3 +471,59 @@ def test_open_plan_continue_without_monologue(
     )
     assert open_left == []
     agent_planner.plan_clear(uid, turn_id=tid)
+
+
+def test_run_bot_agent_loop_coding_profile_and_slot_clamp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from infrastructure import agent_harness as harness_mod
+
+    resolved: dict[str, Any] = {}
+    created: dict[str, Any] = {}
+
+    def fake_resolve(llm, **kwargs):
+        resolved.update(kwargs)
+        return MagicMock()
+
+    class _FakeAgent:
+        def invoke(self, *_a, **_k):
+            return {
+                "messages": [
+                    HumanMessage(content="task"),
+                    AIMessage(
+                        content="<think>scratch</think>Привет, чем помочь?",
+                        response_metadata={"finish_reason": "stop"},
+                    ),
+                ]
+            }
+
+    def fake_create_agent(**kwargs):
+        created.update(kwargs)
+        return _FakeAgent()
+
+    monkeypatch.setattr(harness_mod, "_resolve_llm", fake_resolve)
+    with patch.object(harness_mod, "create_agent", fake_create_agent):
+        out = harness_mod.run_bot_agent_loop(
+            user_id=7,
+            ui_mode=4,
+            task="привет",
+            tools=[],
+            model="qwen4-35b-iq2",
+            system_prompt="sys",
+            max_tokens=60_000,
+            enable_headroom=True,
+            enable_history=False,
+            data_dir=tmp_path / "data",
+            context_limit=200_000,
+            coding=True,
+            role="code",
+        )
+    assert out["answer"] == "Привет, чем помочь?"
+    assert resolved["coding"] is True
+    assert resolved["role"] == "code"
+    assert resolved["max_tokens"] <= 32_768
+    mws = created["middleware"]
+    assert isinstance(mws[0], harness_mod.InflightMiddleware)
+    assert mws[0].model_name == "qwen4-35b-iq2"
+    headroom = next(m for m in mws if type(m).__name__ == "HeadroomCompressMiddleware")
+    assert headroom.model_limit == 64_000

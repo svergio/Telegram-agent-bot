@@ -53,8 +53,8 @@ PROMPT_MAX_CHARS = int(os.getenv("PROMPT_MAX_CHARS", "800") or 800)
 DEFAULT_DECISION_MODEL = "qwen4-35b-iq2"
 DEFAULT_CHAT_MODEL_MAX = "qwen4-35b-uncensored"
 DEFAULT_CODER_MODEL_MAX = "qwen4-coder"
-DEFAULT_IMAGE_QWEN = "qwen-image-turbo"
-DEFAULT_IMAGE_ANIME = "sdxl-anime"
+DEFAULT_IMAGE_QWEN = "comfy-qwen-image"
+DEFAULT_IMAGE_ANIME = "comfy-sdxl-anime"
 DEFAULT_VISION_MODEL = "qwen25-vl-7b"
 DEFAULT_STT_MODEL = "whisper-1"
 VLM_MAX_EDGE = int(os.getenv("VLM_MAX_EDGE", "1280") or 1280)
@@ -343,6 +343,23 @@ def api_base_meta() -> dict[str, str]:
     }
 
 
+def failover_api_base(failed_base: str = "") -> str:
+    """Drop the cached base after a transport failure and pin the other reachable one."""
+    failed = normalize_api_base(failed_base) if failed_base else str(_API_CACHE.get("base") or "")
+    invalidate_api_base_cache()
+    force = env_first("OMLX_API_BASE_FORCE", "LLM_API_BASE_FORCE", default="").lower()
+    if force in ("primary", "fallback"):
+        return api_base()
+    candidates = [b for b in (api_base_primary(), api_base_fallback()) if b and b != failed]
+    for base in candidates:
+        if probe_api_base(base):
+            _API_CACHE["base"] = base
+            _API_CACHE["source"] = "failover"
+            _API_CACHE["ts"] = time.monotonic()
+            return base
+    return failed or api_base_primary()
+
+
 def api_base() -> str:
     return api_base_meta()["active"]
 
@@ -539,11 +556,11 @@ def coder_model(*, chat_max: bool = False) -> str:
 
 
 def coder_context_limit() -> int:
-    raw = env("BOT_CODER_CONTEXT_LIMIT", "200000")
+    raw = env("BOT_CODER_CONTEXT_LIMIT", "64000")
     try:
-        return max(32_768, min(512_000, int(raw)))
+        return max(16_384, min(512_000, int(raw)))
     except ValueError:
-        return 200_000
+        return 64_000
 
 
 def coder_subagent_max_steps(*, chat_max: bool = False) -> int:
@@ -568,7 +585,7 @@ def jev_model() -> str:
         "JEV_MODEL",
         "LOCAL_JEV_MODEL",
         "LOCAL_OPENJEV_MODEL",
-        default="openjev-2",
+        default="nemotron-decision",
     )
 
 
@@ -697,6 +714,10 @@ def paywall_limit_max() -> int:
 
 def paywall_limit_images() -> int:
     return _paywall_int("PAYWALL_LIMIT_IMAGES", 8)
+
+
+def paywall_limit_videos() -> int:
+    return _paywall_int("PAYWALL_LIMIT_VIDEOS", 2)
 
 
 def paywall_limit_reminders() -> int:
