@@ -17,7 +17,7 @@ Prompt craft adapted from [QwenLM image-generate](https://github.com/QwenLM/qwen
 
 ## Tool
 
-`generate_image_qwen(prompt, size="1024x1024")` — alias `qwen-image-turbo`. VRAM swap; chat reloads cold after.
+`generate_image_qwen(prompt, size="1024x1024")` — media-jobs `style=general` (direct fallback `comfy-qwen-image`). Chat reloads cold after.
 
 Sizes: `1024x1024`, `1280x720`, `720x1280` (prefer these for local turbo).
 
@@ -30,6 +30,12 @@ Sizes: `1024x1024`, `1280x720`, `720x1280` (prefer these for local turbo).
 5. **One clear subject + lighting + materials** — concrete nouns and light (softbox, golden hour, rim light). See craft sheet for vocabulary.
 6. Prefer **one dense paragraph** (not a 500-word DashScope essay — local turbo works better shorter and sharper).
 7. No long readable UI paragraphs / watermarks in the prompt unless the user asked for on-image text.
+
+## Backend: media-jobs
+
+- `generate_image_qwen` runs on the **media-jobs** queue (`style=general`): server rewrites the prompt (`rewrite=true`) and runs a content guard; ~40 s.
+- `blocked=true` → one neutral line to the user («запрос отклонён»), no details, no retry of the same idea.
+- MAX only: `generate_video(prompt, style="general", duration=2)` (1–6 s, ~2 min, optional `voice_text`) and `generate_gif(prompt, style="general")`. Warn the user before calling.
 
 ## When NOT this skill
 
