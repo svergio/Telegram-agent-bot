@@ -445,13 +445,13 @@ async def _abort_active_turns(
     try:
         _batcher(context).reset(uid)
     except Exception:
-        pass
+        logger.debug("batcher reset failed on abort", exc_info=True)
     _clear_stuck_turn(uid, context)
     if chat_id is not None:
         try:
             clear_pending(chat_id=int(chat_id), user_id=uid, data_dir=_data_dir(context))
         except Exception:
-            pass
+            logger.debug("clear_pending failed on abort", exc_info=True)
     return {
         "was_generating": was_generating,
         "tokens": tokens,
@@ -1648,12 +1648,12 @@ async def stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         for draft in note_draft_repo.list_pending_for_user(user_id, drafts_dir):
             note_draft_repo.mark_status(draft.draft_id, "cancelled", drafts_dir)
     except Exception:
-        pass
+        logger.debug("note draft cancel skipped on /stop", exc_info=True)
 
     try:
         auth.cancel_registration_wait(user_id)
     except Exception:
-        pass
+        logger.debug("registration wait cancel skipped on /stop", exc_info=True)
 
     try:
         if get_access_policy().paywall_active():
@@ -1661,7 +1661,7 @@ async def stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
             shop_mod.clear_pending_topup(user_id)
     except Exception:
-        pass
+        logger.debug("pending topup clear skipped on /stop", exc_info=True)
 
     ud = context.user_data
     if ud is not None:
@@ -3095,7 +3095,7 @@ async def _run_user_task(
             try:
                 clear_pending(chat_id=chat_id, user_id=user_id, data_dir=_data_dir(context))
             except Exception:
-                pass
+                logger.debug("clear_pending after cancel failed", exc_info=True)
         finally:
             if not cancel_token.cancelled:
                 batcher.end(user_id)

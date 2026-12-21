@@ -548,6 +548,7 @@ def clear_session(
 
             clear_workspace_for_context(user_id, context_id, data_dir=data_dir)
         except Exception:
+            # Workspace/PG cleanup is best-effort once session history is removed.
             pass
     try:
         # Lazy import: avoid import cycle with agent_planner at module load.

@@ -70,6 +70,7 @@ class MessageBatcher:
             try:
                 r.delete(_gen_key(uid), _followup_key(uid))
             except Exception:
+                # In-memory state is already cleared; Redis outage must not block /stop.
                 pass
 
     def heartbeat(self, user_id: int) -> None:

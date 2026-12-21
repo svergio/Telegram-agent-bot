@@ -53,14 +53,14 @@ def _clean_cancel_state():
 
 def test_cancel_wakes_interruptible_sleep_and_isolates_next_turn():
     started = threading.Event()
-    caught: list[BaseException] = []
+    caught: list[Exception] = []
 
     def _worker_first_turn():
         with user_turn_scope(101) as tok:
             started.set()
             try:
                 interruptible_sleep(10.0)
-            except BaseException as exc:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
                 caught.append(exc)
             assert tok.cancelled is True
 
@@ -85,14 +85,14 @@ def test_cancel_wakes_subagent_gate_waiter_immediately():
     gate = subagent_gate()
     assert gate.acquire_exclusive(timeout=1.0) is True
     entered = threading.Event()
-    errors: list[BaseException] = []
+    errors: list[Exception] = []
 
     def _waiter():
         with user_turn_scope(202):
             entered.set()
             try:
                 gate.acquire_shared(limit=2, timeout=20.0)
-            except BaseException as exc:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
                 errors.append(exc)
 
     try:
@@ -115,14 +115,14 @@ def test_media_job_wait_aborts_immediately_on_stop(monkeypatch):
         lambda base, jid: {"id": jid, "status": "running"},
     )
     polling = threading.Event()
-    errors: list[BaseException] = []
+    errors: list[Exception] = []
 
     def _poll_worker():
         with user_turn_scope(303):
             polling.set()
             try:
                 wait_job("https://example.invalid/v1/jobs", "job-1", timeout_sec=30.0, poll_sec=10.0)
-            except BaseException as exc:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
                 errors.append(exc)
 
     t = threading.Thread(target=_poll_worker, daemon=True)
