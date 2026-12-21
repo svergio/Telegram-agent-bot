@@ -135,6 +135,17 @@ def test_tracker_persists_roundtrip(tmp_path):
     assert again.rate("qwen4-coder", "decode_tps") == 25
 
 
+def test_tracker_tolerates_missing_or_unwritable_state_dir(tmp_path):
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x")
+    t = lr.LatencyTracker(blocker / "data" / "llm.json", alpha=1.0)
+    assert t.snapshot() == {}
+    t.observe("qwen4-coder", decode_tps=25)
+    t.flush()
+    assert t.rate("qwen4-coder", "decode_tps") == 25
+    assert blocker.read_text() == "x"
+
+
 def test_tracker_ignores_corrupt_state(tmp_path):
     path = tmp_path / "llm.json"
     path.write_text("{not json")
