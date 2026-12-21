@@ -504,6 +504,10 @@ def fetch_running_models(
     if not out.get("ok"):
         return {**out, "models": [], "ready": [], "ids": []}
     data = out.get("data")
+    try:
+        from infrastructure.llm_resilience import note_running
+    except Exception:
+        note_running = None
     models: list[dict[str, Any]] = []
     if isinstance(data, dict):
         if isinstance(data.get("running"), list):
@@ -529,6 +533,8 @@ def fetch_running_models(
         state = str(m.get("state") or m.get("status") or m.get("State") or "").strip().lower()
         if state in ("", "ready", "running", "loaded", "active", "ok"):
             ready.append(mid)
+    if note_running is not None:
+        note_running(ready)
     return {"ok": True, "models": models, "ids": ids, "ready": ready, "raw": data}
 
 
@@ -546,7 +552,7 @@ def model_is_ready(
     base_url: str = "",
     api_key_override: str = "",
 ) -> bool:
-    snap = fetch_running_models(base_url=base_url, api_key_override=api_key_override)
+    snap = fetch_running_models(base_url=base_url, api_key_override=api_key_override, timeout=4.0)
     if not snap.get("ok"):
         return False
     for rid in snap.get("ready") or []:
@@ -609,12 +615,24 @@ def _warmup_chat_completion(
     headers = dict(omlx_request_headers(base, api_key_override=api_key_override))
     headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    t0 = time.monotonic()
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
             _ = resp.read(512)
-        return {"ok": True}
+        return {"ok": True, "elapsed_sec": round(time.monotonic() - t0, 2)}
     except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        try:
+            from infrastructure.llm_resilience import classify_error
+
+            retryable = classify_error(exc) in ("transport", "retryable_status")
+        except Exception:
+            retryable = False
+        return {
+            "ok": False,
+            "error": f"{type(exc).__name__}: {exc}",
+            "retryable": retryable,
+            "elapsed_sec": round(time.monotonic() - t0, 2),
+        }
 
 
 def prepare_swap_for_model(
@@ -659,20 +677,45 @@ def prepare_swap_for_model(
     wait = float(wait_ready_sec or 0.0)
     if wait <= 0:
         return result
-    # Trigger load + poll /running so the next agent LLM call does not hit a cold 502/connection drop.
-    warm = _warmup_chat_completion(
-        target,
-        base_url=base_url,
-        api_key_override=api_key_override,
-        timeout=max(30.0, wait),
-    )
+    from infrastructure import llm_resilience as lr
+
+    t0 = time.monotonic()
+    budget = lr.adaptive_swap_wait(target, wait)
+    soft_deadline = t0 + budget
+    hard_deadline = t0 + max(wait, budget)
+    result["wait_budget_sec"] = budget
+    policy = lr.RetryPolicy.from_env()
+    attempt = 0
+    # Warmup blocks until llama-swap finishes loading, so it gets the full hard deadline: never cut a cold load short.
+    while True:
+        warm = _warmup_chat_completion(
+            target,
+            base_url=base_url,
+            api_key_override=api_key_override,
+            timeout=max(30.0, hard_deadline - time.monotonic()),
+        )
+        if warm.get("ok") or not warm.get("retryable") or attempt >= policy.max_retries:
+            break
+        delay = policy.delay(attempt)
+        attempt += 1
+        if time.monotonic() + delay >= soft_deadline:
+            break
+        time.sleep(delay)
     result["warmup"] = warm
-    deadline = time.monotonic() + wait
-    while time.monotonic() < deadline:
-        if model_is_ready(target, base_url=base_url, api_key_override=api_key_override):
+    while True:
+        snap = fetch_running_models(base_url=base_url, api_key_override=api_key_override, timeout=4.0)
+        if any(model_id_matches(str(r), target) for r in snap.get("ready") or []):
+            took = time.monotonic() - t0
+            lr.get_tracker().observe(target, swap_sec=took)
             result["ready_after"] = True
+            result["swap_sec"] = round(took, 2)
             return result
-        time.sleep(1.25)
+        loading = any(model_id_matches(str(i), target) for i in snap.get("ids") or [])
+        deadline = hard_deadline if loading else soft_deadline
+        now = time.monotonic()
+        if now >= deadline:
+            break
+        time.sleep(min(0.5, deadline - now))
     result["ready_after"] = False
     result["ok"] = bool(warm.get("ok"))
     if not result["ok"]:

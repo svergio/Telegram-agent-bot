@@ -343,6 +343,23 @@ def api_base_meta() -> dict[str, str]:
     }
 
 
+def failover_api_base(failed_base: str = "") -> str:
+    """Drop the cached base after a transport failure and pin the other reachable one."""
+    failed = normalize_api_base(failed_base) if failed_base else str(_API_CACHE.get("base") or "")
+    invalidate_api_base_cache()
+    force = env_first("OMLX_API_BASE_FORCE", "LLM_API_BASE_FORCE", default="").lower()
+    if force in ("primary", "fallback"):
+        return api_base()
+    candidates = [b for b in (api_base_primary(), api_base_fallback()) if b and b != failed]
+    for base in candidates:
+        if probe_api_base(base):
+            _API_CACHE["base"] = base
+            _API_CACHE["source"] = "failover"
+            _API_CACHE["ts"] = time.monotonic()
+            return base
+    return failed or api_base_primary()
+
+
 def api_base() -> str:
     return api_base_meta()["active"]
 
