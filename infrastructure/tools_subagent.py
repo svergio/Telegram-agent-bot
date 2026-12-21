@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextvars
+import contextvars
 import json
 import logging
 import re
@@ -19,6 +21,18 @@ from config import (
     subagent_model,
 )
 from config.llm import llm_parallel_slots, llm_slot_context_limit
+from infrastructure.turn_cancel import (
+    TurnCancelledError,
+    is_cancelled,
+    raise_if_cancelled,
+    register_cancel_wake_hook,
+)
+from infrastructure.turn_cancel import (
+    TurnCancelledError,
+    is_cancelled,
+    raise_if_cancelled,
+    register_cancel_wake_hook,
+)
 
 log = logging.getLogger(__name__)
 
@@ -179,14 +193,19 @@ class SubagentGate:
                 "exclusive_waiting": self._exclusive_waiting,
             }
 
+    def wake_waiters(self) -> None:
+        with self._cond:
+            self._cond.notify_all()
+
     def acquire_shared(self, limit: int, timeout: float) -> bool:
         cap = max(1, int(limit))
         with self._cond:
+            def _ready() -> bool:
+                raise_if_cancelled()
+                return not self._exclusive and not self._exclusive_waiting and self._shared < cap
+
             # Waiting code subagents block new readers so a stream of research/write cannot starve them.
-            ok = self._cond.wait_for(
-                lambda: not self._exclusive and not self._exclusive_waiting and self._shared < cap,
-                timeout=max(0.0, timeout),
-            )
+            ok = self._cond.wait_for(_ready, timeout=max(0.0, timeout))
             if ok:
                 self._shared += 1
             return ok
@@ -200,10 +219,11 @@ class SubagentGate:
         with self._cond:
             self._exclusive_waiting += 1
             try:
-                ok = self._cond.wait_for(
-                    lambda: not self._exclusive and self._shared == 0,
-                    timeout=max(0.0, timeout),
-                )
+                def _ready() -> bool:
+                    raise_if_cancelled()
+                    return not self._exclusive and self._shared == 0
+
+                ok = self._cond.wait_for(_ready, timeout=max(0.0, timeout))
                 if ok:
                     self._exclusive = True
                 return ok
@@ -219,6 +239,7 @@ class SubagentGate:
 
 _GATE_LOCK = threading.Lock()
 _GATE = SubagentGate()
+register_cancel_wake_hook(lambda: subagent_gate().wake_waiters())
 
 
 def _emit(on_step: Callable[[dict[str, Any]], None] | None, payload: dict[str, Any]) -> None:
@@ -598,11 +619,14 @@ def run_subagent(
                     log.warning("coder swap to %s while other models still in flight", model)
                 prepare_swap_for_model(model, wait_ready_sec=45.0)
                 swapped = True
+            except TurnCancelledError:
+                raise
             except Exception as exc:  # noqa: BLE001
                 log.warning("coder swap to %s failed: %s", model, exc)
 
+        ctx = contextvars.copy_context()
         with ThreadPoolExecutor(max_workers=1) as pool:
-            fut = pool.submit(_run)
+            fut = pool.submit(ctx.run, _run)
             try:
                 result = fut.result(timeout=timeout_sec)
             except FuturesTimeout:
@@ -614,6 +638,8 @@ def run_subagent(
                     "files": [],
                     "model": model,
                 }
+    except TurnCancelledError:
+        raise
     except Exception as exc:  # noqa: BLE001
         log.exception("subagent failed role=%s", normalized)
         return {
@@ -625,7 +651,7 @@ def run_subagent(
             "model": model,
         }
     finally:
-        if swapped and lead_model:
+        if swapped and lead_model and not is_cancelled(user_id):
             try:
                 from infrastructure.local_llm import prepare_swap_for_model
 

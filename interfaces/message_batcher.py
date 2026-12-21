@@ -61,6 +61,18 @@ class MessageBatcher:
             except Exception:
                 pass
 
+    def reset(self, user_id: int) -> None:
+        uid = int(user_id)
+        self._generating.discard(uid)
+        self._queues.pop(uid, None)
+        r = self._redis()
+        if r is not None:
+            try:
+                r.delete(_gen_key(uid), _followup_key(uid))
+            except Exception:
+                # In-memory state is already cleared; Redis outage must not block /stop.
+                pass
+
     def heartbeat(self, user_id: int) -> None:
         uid = int(user_id)
         if uid not in self._generating and not self.is_generating(uid):

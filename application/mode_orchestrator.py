@@ -830,6 +830,9 @@ def run_agent_turn(
     on_plan_change: Callable[[dict[str, Any]], None] | None = None,
     clarify_block: bool = False,
 ) -> AgentRunOutcome:
+    from infrastructure.turn_cancel import TurnCancelledError, raise_if_cancelled
+
+    raise_if_cancelled(user_id)
     mode = normalize_ui_mode(ui_mode)
     use_max = bool(chat_max) and mode == 4
     tid = (turn_id or "").strip()
@@ -840,8 +843,11 @@ def run_agent_turn(
         triage = jev_pre_turn_triage(task, ui_mode=mode) or {}
         if on_step and not triage.get("disabled"):
             on_step({"phase": "think", "detail": f"jev:{triage.get('task_complexity')}"})
+    except TurnCancelledError:
+        raise
     except Exception:
         triage = {}
+    raise_if_cancelled(user_id)
     tools = build_tools_for_mode(
         mode,
         user_id=user_id,
@@ -1135,3 +1141,40 @@ def clear_mode_context(
     except Exception:
         pass
     return context_id
+
+
+def hard_reset_user_contexts(
+    user_id: int,
+    *,
+    data_dir: Path | None = None,
+) -> list[str]:
+    from infrastructure.session_repo import CONTEXT_MODE_1, CONTEXT_MODE_OBSIDIAN
+
+    contexts = (
+        CONTEXT_MODE_1,
+        CONTEXT_MODE_OBSIDIAN,
+        CONTEXT_MODE_4,
+        CONTEXT_MODE_4_MAX,
+    )
+    for idx, ctx in enumerate(contexts):
+        clear_session(
+            user_id,
+            ctx,
+            data_dir=data_dir,
+            wipe_workspace=(idx == len(contexts) - 1),
+        )
+    try:
+        from infrastructure import agent_planner
+
+        agent_planner.clear_all_for_user(user_id)
+    except Exception:
+        # Best-effort plan cleanup after session files are already removed.
+        pass
+    try:
+        from infrastructure import user_rag
+
+        user_rag.clear_chat_memory(user_id)
+    except Exception:
+        # Optional RAG backend may be offline in personal/local setups.
+        pass
+    return list(contexts)

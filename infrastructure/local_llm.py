@@ -685,7 +685,9 @@ def prepare_swap_for_model(
     if wait <= 0:
         return result
     from infrastructure import llm_resilience as lr
+    from infrastructure.turn_cancel import interruptible_sleep, raise_if_cancelled
 
+    raise_if_cancelled()
     t0 = time.monotonic()
     budget = lr.adaptive_swap_wait(target, wait)
     soft_deadline = t0 + budget
@@ -695,6 +697,7 @@ def prepare_swap_for_model(
     attempt = 0
     # Warmup blocks until llama-swap finishes loading, so it gets the full hard deadline: never cut a cold load short.
     while True:
+        raise_if_cancelled()
         warm = _warmup_chat_completion(
             target,
             base_url=base_url,
@@ -707,9 +710,10 @@ def prepare_swap_for_model(
         attempt += 1
         if time.monotonic() + delay >= soft_deadline:
             break
-        time.sleep(delay)
+        interruptible_sleep(delay)
     result["warmup"] = warm
     while True:
+        raise_if_cancelled()
         snap = fetch_running_models(base_url=base_url, api_key_override=api_key_override, timeout=4.0)
         if any(model_id_matches(str(r), target) for r in snap.get("ready") or []):
             took = time.monotonic() - t0
@@ -722,7 +726,7 @@ def prepare_swap_for_model(
         now = time.monotonic()
         if now >= deadline:
             break
-        time.sleep(min(0.5, deadline - now))
+        interruptible_sleep(min(0.5, deadline - now))
     result["ready_after"] = False
     result["ok"] = bool(warm.get("ok"))
     if not result["ok"]:

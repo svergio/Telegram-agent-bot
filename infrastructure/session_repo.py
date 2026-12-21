@@ -514,6 +514,7 @@ def clear_session(
     context_id: str,
     *,
     data_dir: Path | None = None,
+    wipe_workspace: bool = True,
 ) -> None:
     # Always wipe file + redis. Also wipe Postgres when enabled — data_dir alone
     # must not leave orphan turns if the live path flipped between backends.
@@ -541,12 +542,14 @@ def clear_session(
                 )
     except Exception:
         pass
-    try:
-        from infrastructure.workspace_session_files import clear_workspace_for_context
+    if wipe_workspace:
+        try:
+            from infrastructure.workspace_session_files import clear_workspace_for_context
 
-        clear_workspace_for_context(user_id, context_id, data_dir=data_dir)
-    except Exception:
-        pass
+            clear_workspace_for_context(user_id, context_id, data_dir=data_dir)
+        except Exception:
+            # Workspace/PG cleanup is best-effort once session history is removed.
+            pass
     try:
         # Lazy import: avoid import cycle with agent_planner at module load.
         from infrastructure import agent_planner
