@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import sys
 from pathlib import Path
@@ -91,10 +92,14 @@ def main():
             await application.bot.set_my_commands(commands, scope=BotCommandScopeAllPrivateChats())
         except (TimedOut, NetworkError) as e:
             logger.warning("bot commands sync skipped: %s", e)
-        try:
-            await telegram_handlers.recover_pending_turns_after_restart(application)
-        except Exception:
-            logger.exception("pending turn recovery failed")
+        async def _recover() -> None:
+            try:
+                await telegram_handlers.recover_pending_turns_after_restart(application)
+            except Exception:
+                logger.exception("pending turn recovery failed")
+
+        # Awaiting recovery here would block polling, so /stop could not reach a recovered turn.
+        application.bot_data["_recovery_task"] = asyncio.create_task(_recover())
 
     def _tg_http() -> HTTPXRequest:
         # PTB uses media_write_timeout (default 20s) for sendPhoto/sendDocument.
