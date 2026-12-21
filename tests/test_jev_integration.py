@@ -15,7 +15,8 @@ from infrastructure.jev_gates import (
 from interfaces.thinking_ui import ThinkingAnimator
 
 
-def test_ask_many_keeps_identical_state_prefix():
+def test_ask_many_chat_mode_keeps_identical_state_prefix(monkeypatch):
+    monkeypatch.setenv("JEV_MODE", "chat")
     seen_states: list[str] = []
 
     def fake_one(*, state: str, qid: str, q: dict[str, Any], model: str, timeout: int):
@@ -25,7 +26,7 @@ def test_ask_many_keeps_identical_state_prefix():
     with (
         patch.object(jev_client, "jev_enabled", return_value=True),
         patch.object(jev_client, "_ask_one_chat", side_effect=fake_one),
-        patch.object(jev_client, "jev_model", return_value="openjev-2"),
+        patch.object(jev_client, "jev_model", return_value="nemotron-decision"),
     ):
         resp = jev_client.ask_many(
             "STATE BODY",
@@ -57,7 +58,7 @@ def test_run_jev_phase_no_thrash_when_already_ready():
 
     with (
         patch.object(jev_client, "jev_enabled", return_value=True),
-        patch.object(jev_client, "jev_model", return_value="openjev-2"),
+        patch.object(jev_client, "jev_model", return_value="nemotron-decision"),
         patch.object(jev_client, "jev_can_run_without_thrash", return_value=True),
         patch("infrastructure.local_llm.prepare_swap_for_model", side_effect=fake_prepare),
     ):
@@ -77,14 +78,82 @@ def test_run_jev_phase_force_rotates_in():
 
     with (
         patch.object(jev_client, "jev_enabled", return_value=True),
-        patch.object(jev_client, "jev_model", return_value="openjev-2"),
+        patch.object(jev_client, "jev_model", return_value="nemotron-decision"),
         patch.object(jev_client, "jev_can_run_without_thrash", return_value=False),
         patch("infrastructure.local_llm.prepare_swap_for_model", side_effect=fake_prepare),
     ):
         with jev_client.run_jev_phase(return_model="qwen4-35b-iq2", force=True) as meta:
             assert meta.get("rotated_in") is True
-    assert calls[0] == "openjev-2"
+    assert calls[0] == "nemotron-decision"
     assert calls[-1] == "qwen4-35b-iq2"
+
+
+def test_no_thrash_false_while_other_model_streams():
+    from infrastructure import local_llm
+
+    snap = {"ok": True, "ready": ["nemotron-decision"], "ids": ["nemotron-decision"]}
+    with (
+        patch.object(jev_client, "jev_enabled", return_value=True),
+        patch.object(jev_client, "jev_model", return_value="nemotron-decision"),
+        patch.object(local_llm, "fetch_running_models", return_value=snap),
+    ):
+        assert jev_client.jev_can_run_without_thrash(allow_if_unloaded=True) is True
+        with local_llm.track_inflight("qwen4-35b-iq2"):
+            assert jev_client.jev_can_run_without_thrash(allow_if_unloaded=True) is False
+        with local_llm.track_inflight("nemotron-decision"):
+            assert jev_client.jev_can_run_without_thrash(allow_if_unloaded=True) is True
+
+
+def test_run_jev_phase_defers_while_other_model_inflight():
+    from infrastructure import local_llm
+
+    calls: list[str] = []
+    with (
+        patch.object(jev_client, "jev_enabled", return_value=True),
+        patch.object(jev_client, "jev_model", return_value="nemotron-decision"),
+        patch.object(jev_client, "jev_can_run_without_thrash", return_value=False),
+        patch(
+            "infrastructure.local_llm.prepare_swap_for_model",
+            side_effect=lambda m, **k: calls.append(m) or {"ok": True},
+        ),
+    ):
+        with local_llm.track_inflight("qwen4-35b-iq2"):
+            with jev_client.run_jev_phase(return_model="qwen4-35b-iq2", force=False) as meta:
+                assert meta["deferred"] == "inflight"
+                assert meta["disabled"] is True
+                assert meta["rotated_in"] is False
+    assert calls == []
+
+
+def test_run_jev_phase_force_waits_for_inflight_then_swaps():
+    import threading
+
+    from infrastructure import local_llm
+
+    calls: list[str] = []
+    release = threading.Event()
+
+    def stream() -> None:
+        with local_llm.track_inflight("qwen4-35b-iq2"):
+            release.wait(2)
+
+    t = threading.Thread(target=stream)
+    t.start()
+    threading.Timer(0.2, release.set).start()
+    with (
+        patch.object(jev_client, "jev_enabled", return_value=True),
+        patch.object(jev_client, "jev_model", return_value="nemotron-decision"),
+        patch.object(jev_client, "jev_can_run_without_thrash", return_value=False),
+        patch(
+            "infrastructure.local_llm.prepare_swap_for_model",
+            side_effect=lambda m, **k: calls.append(m) or {"ok": True},
+        ),
+    ):
+        with jev_client.run_jev_phase(return_model="qwen4-35b-iq2", force=True) as meta:
+            assert meta["rotated_in"] is True
+            assert not meta.get("deferred")
+    t.join(2)
+    assert calls == ["nemotron-decision", "qwen4-35b-iq2"]
 
 
 def test_filter_search_drops_junk_when_jev_answers():

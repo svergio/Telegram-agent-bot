@@ -6,11 +6,13 @@ import json
 import logging
 import re
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any
+from contextlib import contextmanager
+from typing import Any, Iterator
 
 log = logging.getLogger(__name__)
 
@@ -36,6 +38,149 @@ def _ssl_context() -> ssl.SSLContext:
 
 THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 THINK_CAPTURE_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
+_THINK_UNCLOSED_RE = re.compile(r"<think>.*\Z", re.DOTALL | re.IGNORECASE)
+_THINK_ORPHAN_CLOSE_RE = re.compile(r"\A.*?</think>", re.DOTALL | re.IGNORECASE)
+
+# Chat-template effort vocabularies on MainW (a value outside the set raises a Jinja 500).
+_QWEN4_EFFORTS = {
+    "off": "off",
+    "none": "off",
+    "minimal": "off",
+    "low": "low",
+    "medium": "low",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "xhigh",
+}
+_INKLING_EFFORTS = {
+    "off": "none",
+    "none": "none",
+    "minimal": "minimal",
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "max",
+    "max": "max",
+}
+_INKLING_TEMPERATURE = 1.0
+_QWEN4_UNCENSORED_TEMPERATURE = 1.0
+
+
+def strip_think(text: str) -> str:
+    raw = THINK_TAG_RE.sub("", text or "")
+    if "</think>" in raw.lower():
+        raw = _THINK_ORPHAN_CLOSE_RE.sub("", raw)
+    return _THINK_UNCLOSED_RE.sub("", raw).strip()
+
+
+def model_family(model: str) -> str:
+    mid = (model or "").strip().casefold()
+    if not mid:
+        return ""
+    if mid.startswith(("qwen4-coder", "qwen4-iq4")):
+        return "coder"
+    if "inkling" in mid or mid == "agent-tools":
+        return "inkling"
+    if mid.startswith("qwen4"):
+        return "qwen4"
+    return ""
+
+
+def effort_enables_thinking(effort: str | None) -> bool:
+    return (effort or "").strip().casefold() not in {"", "off", "none"}
+
+
+def normalize_reasoning_effort(model: str, effort: str | None) -> str | None:
+    key = (effort or "").strip().casefold()
+    if not key:
+        return None
+    family = model_family(model)
+    if family in {"coder", "qwen4"}:
+        return _QWEN4_EFFORTS.get(key)
+    if family == "inkling":
+        return _INKLING_EFFORTS.get(key)
+    return None
+
+
+def resolve_model_profile(
+    model: str,
+    *,
+    role: str = "",
+    coding: bool = False,
+    utility: bool = False,
+) -> dict[str, Any]:
+    from config.llm import (
+        chat_reasoning_effort,
+        chat_thinking_enabled,
+        coder_reasoning_effort,
+        inkling_reasoning_effort,
+    )
+
+    family = model_family(model)
+    temperature: float | None = None
+    if utility:
+        effort = "off"
+    elif coding or (role or "").strip().casefold() == "code" or family == "coder":
+        effort = coder_reasoning_effort()
+    elif family == "inkling":
+        effort = inkling_reasoning_effort()
+        temperature = _INKLING_TEMPERATURE
+    elif family == "qwen4":
+        effort = chat_reasoning_effort() if chat_thinking_enabled() else "off"
+        if "unc" in (model or "").casefold() and effort_enables_thinking(effort):
+            temperature = _QWEN4_UNCENSORED_TEMPERATURE
+    else:
+        effort = "off"
+    wire = normalize_reasoning_effort(model, effort)
+    profile: dict[str, Any] = {
+        "thinking": effort_enables_thinking(wire if wire is not None else effort),
+        "reasoning_effort": wire,
+        "effort": effort,
+    }
+    if temperature is not None:
+        profile["temperature"] = temperature
+    return profile
+
+
+_INFLIGHT_LOCK = threading.Lock()
+_INFLIGHT: dict[str, int] = {}
+
+
+@contextmanager
+def track_inflight(model: str) -> Iterator[None]:
+    key = (model or "").strip()
+    if not key:
+        yield
+        return
+    with _INFLIGHT_LOCK:
+        _INFLIGHT[key] = _INFLIGHT.get(key, 0) + 1
+    try:
+        yield
+    finally:
+        with _INFLIGHT_LOCK:
+            left = _INFLIGHT.get(key, 0) - 1
+            if left > 0:
+                _INFLIGHT[key] = left
+            else:
+                _INFLIGHT.pop(key, None)
+
+
+def inflight_models() -> dict[str, int]:
+    with _INFLIGHT_LOCK:
+        return dict(_INFLIGHT)
+
+
+def other_models_inflight(model: str) -> bool:
+    return any(n > 0 and not model_id_matches(mid, model) for mid, n in inflight_models().items())
+
+
+def wait_other_models_idle(model: str, *, timeout: float = 30.0, poll: float = 0.25) -> bool:
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while other_models_inflight(model):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(poll)
+    return True
 
 
 def build_prompt_cache_key(
@@ -111,6 +256,7 @@ def openai_client_kwargs(
     base_url: str = "",
     api_key_override: str = "",
     thinking: bool = False,
+    reasoning_effort: str | None = None,
     prompt_cache_key: str = "",
     enable_prompt_cache: bool | None = None,
     **extra: Any,
@@ -146,7 +292,14 @@ def openai_client_kwargs(
         tpl = {}
     else:
         tpl = dict(tpl)
-    tpl.setdefault("enable_thinking", bool(thinking))
+    effort = (reasoning_effort or "").strip()
+    if effort:
+        # Template raises on enable_thinking=False with a non-off effort; keep the pair consistent.
+        tpl["enable_thinking"] = bool(thinking)
+        tpl["reasoning_effort"] = effort
+        body["reasoning_effort"] = effort
+    else:
+        tpl.setdefault("enable_thinking", bool(thinking))
     body["chat_template_kwargs"] = tpl
     if cache_on:
         body.setdefault("cache_prompt", True)
@@ -171,12 +324,16 @@ def make_chat_openai(
     model: str,
     *,
     thinking: bool = False,
+    reasoning_effort: str | None = None,
     prompt_cache_key: str = "",
     enable_prompt_cache: bool | None = None,
     **extra: Any,
 ) -> Any:
     from langchain_openai import ChatOpenAI
 
+    wire_effort = normalize_reasoning_effort(model, reasoning_effort)
+    if reasoning_effort is not None:
+        thinking = effort_enables_thinking(wire_effort or reasoning_effort)
     # Single long attempt: cold-start prefill (~100 tok/s) must not stack 2x180s retries.
     extra.setdefault("max_retries", 0)
     if "timeout" not in extra:
@@ -188,6 +345,7 @@ def make_chat_openai(
         model=model.strip(),
         **openai_client_kwargs(
             thinking=thinking,
+            reasoning_effort=wire_effort,
             prompt_cache_key=prompt_cache_key,
             enable_prompt_cache=enable_prompt_cache,
             **extra,
@@ -240,9 +398,11 @@ def extract_message_text(resp: Any) -> str:
         if isinstance(getattr(resp, "content", None), str)
         else str(getattr(resp, "content", "") or "")
     )
-    raw = THINK_TAG_RE.sub("", raw).strip()
-    if raw:
-        return raw
+    cleaned = strip_think(raw)
+    if cleaned:
+        return cleaned
+    if "<think>" in raw.lower() or "</think>" in raw.lower():
+        return ""
     ak = getattr(resp, "additional_kwargs", None) or {}
     for key in ("reasoning_content", "reasoning"):
         v = ak.get(key)
@@ -254,8 +414,8 @@ def extract_message_text(resp: Any) -> str:
     for key in ("content", "reasoning_content", "reasoning"):
         v = msg.get(key)
         if v and str(v).strip():
-            return THINK_TAG_RE.sub("", str(v)).strip()
-    return raw
+            return strip_think(str(v))
+    return cleaned
 
 
 def _api_root(base_url: str = "") -> str:
@@ -424,16 +584,28 @@ def _warmup_chat_completion(
     base = normalize_api_base(base_url or api_base()).rstrip("/")
     if not base:
         return {"ok": False, "error": "empty base_url"}
-    url = f"{base}/chat/completions"
-    body = json.dumps(
-        {
+    if _is_jev_model(model_id):
+        url = f"{base}/systemone"
+        payload: dict[str, Any] = {
+            "model": model_id,
+            "state": "warmup",
+            "questions": {
+                "ping": {
+                    "type": "choice",
+                    "instructions": "Ready?",
+                    "criteria": {"yes": "ready", "no": "not ready"},
+                }
+            },
+        }
+    else:
+        url = f"{base}/chat/completions"
+        payload = {
             "model": model_id,
             "messages": [{"role": "user", "content": "."}],
             "max_tokens": 1,
             "chat_template_kwargs": {"enable_thinking": False},
-        },
-        ensure_ascii=False,
-    ).encode("utf-8")
+        }
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = dict(omlx_request_headers(base, api_key_override=api_key_override))
     headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
@@ -517,12 +689,21 @@ def prepare_decision_swap(**kwargs: Any) -> dict[str, Any]:
     return prepare_swap_for_model(decision_model(), **kwargs)
 
 
-def prepare_jev_swap(**kwargs: Any) -> dict[str, Any]:
+def _jev_model_id() -> str:
     try:
-        from config import jev_model
+        from infrastructure.jev_client import jev_model
+
+        return (jev_model() or "").strip() or "nemotron-decision"
     except Exception:
-        return prepare_swap_for_model("openjev-2", **kwargs)
-    return prepare_swap_for_model(jev_model(), **kwargs)
+        return "nemotron-decision"
+
+
+def _is_jev_model(model_id: str) -> bool:
+    return model_id_matches(model_id, _jev_model_id())
+
+
+def prepare_jev_swap(**kwargs: Any) -> dict[str, Any]:
+    return prepare_swap_for_model(_jev_model_id(), **kwargs)
 
 
 def _notification_prompt(
