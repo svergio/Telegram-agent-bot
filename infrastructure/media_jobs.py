@@ -79,7 +79,7 @@ def _http(method: str, url: str, *, body: dict | None = None, timeout: float = 3
             return resp.read()
 
     # Connection errors and 502/503/504 only; a read timeout may mean the job is already queued.
-    return RetryPolicy.from_env(timeout_retries=0).run(_call, sleep=lambda s: time.sleep(s))
+    return RetryPolicy.from_env(timeout_retries=0).run(_call, sleep=time.sleep)
 
 
 def _error_body(exc: urllib.error.HTTPError) -> str:

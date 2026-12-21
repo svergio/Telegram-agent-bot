@@ -347,7 +347,7 @@ def make_chat_openai(
 
             extra["http_client"], extra["http_async_client"] = shared_http_clients()
         except Exception:
-            pass
+            log.debug("resilient http clients unavailable; using SDK defaults", exc_info=True)
     return ChatOpenAI(
         model=model.strip(),
         **openai_client_kwargs(

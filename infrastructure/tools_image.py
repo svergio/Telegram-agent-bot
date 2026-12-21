@@ -279,7 +279,7 @@ def _attach_vision(
             if isinstance(qa, dict) and qa.get("action") == "retry_adjusted_prompt":
                 out["jev_retry_suggested"] = True
         except Exception:
-            pass
+            log.debug("jev image qa skipped", exc_info=True)
     elif seen.get("error"):
         out["vision_error"] = seen.get("error")
     return out
@@ -332,7 +332,7 @@ def generate_image_via_swap(
 
     try:
         # A read timeout may mean generation is still running server-side; do not stack another one.
-        payload = RetryPolicy.from_env(timeout_retries=0).run(_post_image, sleep=lambda s: time.sleep(s))
+        payload = RetryPolicy.from_env(timeout_retries=0).run(_post_image, sleep=time.sleep)
     except urllib.error.HTTPError as exc:
         err_body = ""
         try:
