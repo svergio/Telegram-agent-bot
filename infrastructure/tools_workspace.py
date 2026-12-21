@@ -731,7 +731,7 @@ def wipe_user_workspace(
                 "        if not proc.name.isdigit():\n"
                 "            continue\n"
                 "        pid = int(proc.name)\n"
-                "        if pid <= 1:\n"
+                "        if pid <= 1 or pid == os.getpid():\n"
                 "            continue\n"
                 "        try:\n"
                 "            cwd = (proc / 'cwd').resolve()\n"
