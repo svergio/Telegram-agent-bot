@@ -1168,11 +1168,13 @@ def hard_reset_user_contexts(
 
         agent_planner.clear_all_for_user(user_id)
     except Exception:
+        # Best-effort plan cleanup after session files are already removed.
         pass
     try:
         from infrastructure import user_rag
 
         user_rag.clear_chat_memory(user_id)
     except Exception:
+        # Optional RAG backend may be offline in personal/local setups.
         pass
     return list(contexts)
