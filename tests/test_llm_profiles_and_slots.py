@@ -412,7 +412,7 @@ def test_code_role_prompt_mentions_slot_budget() -> None:
     assert "64k" in code
     assert "200k" not in code
     assert "generate_gif" in code
-    assert "never generate_image_qwen for GIF" in code
+    assert "NEVER generate_image_qwen (static png/webp only, not GIF)" in code
     doc = build_subagent_tools(user_id=1)[0].description
     assert "200k" not in doc
     assert "3 parallel slots" in doc

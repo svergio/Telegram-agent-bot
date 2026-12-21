@@ -170,7 +170,7 @@ def test_parse_qwen_xml_tool_calls() -> None:
     assert anime[0]["args"]["negative_prompt"] == "bad quality, scissors"
 
 
-def test_collect_media_attachments() -> None:
+def test_collect_media_attachments(tmp_path: Path) -> None:
     from infrastructure.agent_harness import (
         collect_media_attachments,
         collect_media_attachments_current_turn,
@@ -220,6 +220,17 @@ def test_collect_media_attachments() -> None:
     assert collect_media_attachments(
         [ToolMessage(content=compacted, tool_call_id="img")]
     ) == ["/tmp/keep_me.png"]
+
+    broken = '{"ok": true, "media_attachments": ["/tmp/clip.mp4", "/tmp/voice.ogg", "/tmp/song.m4a"], "x": "'
+    assert collect_media_attachments([ToolMessage(content=broken, tool_call_id="vid")]) == [
+        "/tmp/clip.mp4",
+        "/tmp/voice.ogg",
+        "/tmp/song.m4a",
+    ]
+    video_file = tmp_path / "clip.webm"
+    video_file.write_bytes(b"\x1a\x45\xdf\xa3")
+    payload = json.dumps({"ok": True, "path": str(video_file)})
+    assert collect_media_attachments([ToolMessage(content=payload, tool_call_id="p")]) == [str(video_file)]
 
 
 def test_run_bot_agent_loop_on_step_and_context(

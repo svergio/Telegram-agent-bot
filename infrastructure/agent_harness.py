@@ -1784,7 +1784,7 @@ _MEDIA_ATTACH_RE = re.compile(
 )
 _MEDIA_PATH_QUOTED_RE = re.compile(
     r'"(pg://media/[^"]+|[^"]+\.(?:png|jpg|jpeg|webp|gif|pdf|txt|md|csv|docx|xlsx|zip|'
-    r'py|sql|json|yaml|yml|html|toml|xml))"'
+    r'py|sql|json|yaml|yml|html|toml|xml|mp4|webm|mov|ogg|oga|opus|mp3|wav|m4a))"'
 )
 _MEDIA_SUFFIXES = {
     ".png",
@@ -1807,6 +1807,15 @@ _MEDIA_SUFFIXES = {
     ".zip",
     ".toml",
     ".xml",
+    ".mp4",
+    ".webm",
+    ".mov",
+    ".ogg",
+    ".oga",
+    ".opus",
+    ".mp3",
+    ".wav",
+    ".m4a",
 }
 
 
