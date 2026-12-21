@@ -20,6 +20,7 @@ from config import (
     omlx_request_headers,
 )
 from config.media import tts_model, tts_voice
+from infrastructure.llm_resilience import RetryPolicy
 from infrastructure.local_llm import prepare_swap_for_model
 from infrastructure.media_jobs import run_media_job
 from infrastructure.tools_external import _save_b64_image
@@ -324,10 +325,14 @@ def generate_image_via_swap(
     headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     timeout = float(image_timeout_sec())
-    try:
+
+    def _post_image() -> Any:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
-            payload = json.loads(raw.decode("utf-8", errors="replace"))
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    try:
+        # A read timeout may mean generation is still running server-side; do not stack another one.
+        payload = RetryPolicy.from_env(timeout_retries=0).run(_post_image, sleep=lambda s: time.sleep(s))
     except urllib.error.HTTPError as exc:
         err_body = ""
         try:

@@ -334,13 +334,20 @@ def make_chat_openai(
     wire_effort = normalize_reasoning_effort(model, reasoning_effort)
     if reasoning_effort is not None:
         thinking = effort_enables_thinking(wire_effort or reasoning_effort)
-    # Single long attempt: cold-start prefill (~100 tok/s) must not stack 2x180s retries.
+    # SDK retries every 5xx (incl. llama-server 500 tool-parse errors); ResilientTransport retries selectively.
     extra.setdefault("max_retries", 0)
     if "timeout" not in extra:
         try:
             extra["timeout"] = max(120, int(provider_timeout_sec()))
         except Exception:
             extra["timeout"] = 300
+    if "http_client" not in extra:
+        try:
+            from infrastructure.llm_resilience import shared_http_clients
+
+            extra["http_client"], extra["http_async_client"] = shared_http_clients()
+        except Exception:
+            pass
     return ChatOpenAI(
         model=model.strip(),
         **openai_client_kwargs(

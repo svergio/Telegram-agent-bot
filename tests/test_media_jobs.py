@@ -193,7 +193,8 @@ def test_network_error_falls_back_to_comfy(media_env):
     assert models == ["comfy-qwen-image", "comfy-sdxl-anime"]
     assert all(c.kwargs["audit"] is False for c in direct.call_args_list)
     assert direct.call_args_list[1].kwargs["negative_prompt"]
-    assert calls == [PRIMARY, FALLBACK, PRIMARY, FALLBACK]
+    per_base = 1 + media_jobs.RetryPolicy.from_env().max_retries
+    assert calls == ([PRIMARY] * per_base + [FALLBACK] * per_base) * 2
 
 
 def test_disabled_falls_back_without_network(media_env, monkeypatch):
@@ -226,6 +227,89 @@ def test_client_error_does_not_fall_back(media_env):
     assert out["ok"] is False
     assert "422" in out["error"]
     direct.assert_not_called()
+    assert len([c for c in server.calls if c[0] == "POST"]) == 1
+
+
+def test_submit_retries_503_on_same_base(media_env):
+    flaky = {"left": 1}
+    inner = FakeServer(jobs=[{"id": "job1", "status": "done", "result": {"files": {"image": "i.png"}}}],
+                       files={"i.png": b"\x89PNG" + b"\x00" * 200})
+
+    def server(req, timeout=None):
+        if req.get_method() == "POST" and flaky["left"]:
+            flaky["left"] -= 1
+            raise _http_error(req.full_url, 503)
+        return inner(req, timeout)
+
+    with patch("infrastructure.media_jobs.urllib.request.urlopen", server):
+        out = media_jobs.run_media_job("image", "general", "a cat")
+    assert out["ok"] is True
+    assert media_jobs._ACTIVE["base"] == PRIMARY
+
+
+def test_submit_read_timeout_is_not_retried_or_failed_over(media_env):
+    calls: list[str] = []
+
+    def server(req, timeout=None):
+        calls.append(req.full_url)
+        raise TimeoutError("timed out")
+
+    with patch("infrastructure.media_jobs.urllib.request.urlopen", server):
+        out = media_jobs.run_media_job("video", "anime", "mature female, waving")
+    assert out["ok"] is False
+    assert "timed out" in out["error"]
+    assert calls == [PRIMARY]
+
+
+def test_poll_and_download_retry_transient_errors(media_env):
+    inner = FakeServer(jobs=[_done_video_job()], files={"video_voice.mp4": b"\x00" * 64})
+    failures = {"poll": 1, "file": 1}
+
+    def server(req, timeout=None):
+        url = req.full_url
+        if req.get_method() == "GET":
+            key = "file" if "/files/" in url else "poll"
+            if failures[key]:
+                failures[key] -= 1
+                raise _http_error(url, 502) if key == "file" else urllib.error.URLError("reset")
+        return inner(req, timeout)
+
+    with patch("infrastructure.media_jobs.urllib.request.urlopen", server):
+        out = media_jobs.run_media_job("video", "anime", "mature female, waving")
+    assert out["ok"] is True
+    assert failures == {"poll": 0, "file": 0}
+
+
+def test_image_post_retries_502_but_not_timeout(media_env, monkeypatch):
+    from infrastructure import tools_image
+
+    monkeypatch.setattr(tools_image, "_jev_prefilter", lambda text, **_k: (text, None, None))
+    monkeypatch.setattr(tools_image, "prepare_swap_for_model", lambda *_a, **_k: {"ok": True})
+    b64 = "iVBORw0KGgo" + "A" * 64
+    seq: list = [_http_error("x", 502), _Resp(json.dumps({"data": [{"b64_json": b64}]}).encode())]
+    posts: list[str] = []
+
+    def server(req, timeout=None):
+        posts.append(req.full_url)
+        item = seq.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    with patch("infrastructure.tools_image.urllib.request.urlopen", server):
+        tools_image.generate_image_via_swap(model="comfy-qwen-image", prompt="a lamp", size="512x512")
+    assert len(posts) == 2
+
+    posts.clear()
+
+    def slow(req, timeout=None):
+        posts.append(req.full_url)
+        raise TimeoutError("timed out")
+
+    with patch("infrastructure.tools_image.urllib.request.urlopen", slow):
+        out = tools_image.generate_image_via_swap(model="comfy-qwen-image", prompt="a lamp", size="512x512")
+    assert out["ok"] is False
+    assert len(posts) == 1
 
 
 def test_video_tool_payload_voice_and_clamp(media_env, monkeypatch):

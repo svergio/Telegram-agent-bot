@@ -18,6 +18,7 @@ from config.media import (
     media_jobs_url,
     media_jobs_url_fallback,
 )
+from infrastructure.llm_resilience import RetryPolicy
 from infrastructure.local_llm import prepare_swap_for_model
 from infrastructure.tools_external import _save_media_bytes
 
@@ -72,8 +73,13 @@ def _http(method: str, url: str, *, body: dict | None = None, timeout: float = 3
     req = urllib.request.Request(
         url, data=data, headers=_headers(json_body=body is not None), method=method
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+
+    def _call() -> bytes:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read()
+
+    # Connection errors and 502/503/504 only; a read timeout may mean the job is already queued.
+    return RetryPolicy.from_env(timeout_retries=0).run(_call, sleep=lambda s: time.sleep(s))
 
 
 def _error_body(exc: urllib.error.HTTPError) -> str:
@@ -93,7 +99,13 @@ def submit_job(payload: dict[str, Any]) -> tuple[str, str]:
                 errors.append(f"{base}: HTTP {exc.code}")
                 continue
             raise MediaJobError(f"HTTP {exc.code}: {_error_body(exc)[:300]}") from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except urllib.error.URLError as exc:
+            errors.append(f"{base}: {type(exc).__name__}: {exc}")
+            continue
+        except TimeoutError as exc:
+            # urllib wraps connect-phase failures in URLError; a bare timeout means the body was sent.
+            raise MediaJobError(f"submit timed out (job may be queued): {exc}") from exc
+        except OSError as exc:
             errors.append(f"{base}: {type(exc).__name__}: {exc}")
             continue
         try:
