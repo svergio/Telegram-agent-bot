@@ -412,6 +412,7 @@ def _mode4_tools(
     data_dir: Path | None = None,
 ) -> list:
     from infrastructure.tools_clarify import build_clarify_tools
+    from infrastructure.tools_tts import build_tts_tools
 
     external = build_external_tools()
     internal = {t.name: t for t in build_internal_tools(int_ctx)}
@@ -420,6 +421,7 @@ def _mode4_tools(
         if name in internal:
             extra.append(internal[name])
     images = build_image_tools(chat_max=chat_max, user_id=int_ctx.user_id)
+    tts = build_tts_tools(chat_max=bool(chat_max), user_id=int_ctx.user_id)
     skills = build_skill_tools(chat_max=chat_max, user_id=int_ctx.user_id)
     workspace = build_workspace_tools(
         int_ctx.user_id,
@@ -450,6 +452,7 @@ def _mode4_tools(
         external
         + extra
         + images
+        + tts
         + skills
         + workspace
         + list(serena)
@@ -933,8 +936,8 @@ def run_agent_turn(
                         "если gh pr create упал). Субагент сам plan_write_, "
                         "commit с Co-authored-by Adamant Agent, fork/PR.\n"
                         "4) Финал юзеру (после coder): 2–4 предложения RU + URL PR "
-                        "(не дамп .patch). Демо GIF для send_animation — готовый "
-                        ".gif из сети/jupyter/downloads/, НЕ generate_image_qwen.\n"
+                        "(не дамп .patch). Демо GIF — generate_gif (~2 мин, "
+                        "предупреди юзера), НЕ generate_image_qwen.\n"
                         "Не правь код до clone. Не выводи токен. Clarify — только lead."
                     )
                 else:
@@ -963,7 +966,9 @@ def run_agent_turn(
                 "\n[MEDIA TASK] Это реклама/медиа: plan_write_ → generate_image_qwen "
                 "(+ skill) → inspect/what_i_see → черновик в scripts/content.md "
                 "(только текст объявления; office-файл только если явно просили); "
-                "не болтай вместо доставки."
+                "не болтай вместо доставки. Видео/GIF (MAX): generate_video / "
+                "generate_gif, ~2 мин — сначала предупреди юзера. Озвучка: speak_text. "
+                "blocked=true → нейтрально «запрос отклонён», без деталей."
             )
         if on_step:
             on_step(
