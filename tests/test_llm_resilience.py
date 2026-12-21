@@ -370,6 +370,42 @@ def test_transport_failover_rewrites_base_after_exhausted_retries():
     assert hosts == ["primary.test", "primary.test", "fallback.test", "fallback.test"]
 
 
+def test_transport_failover_expires_with_probe_ttl(monkeypatch):
+    hosts = []
+    primary_up = {"v": False}
+
+    def handler(request):
+        hosts.append(request.url.host)
+        if request.url.host == "primary.test" and not primary_up["v"]:
+            raise httpx.ConnectError("down", request=request)
+        return httpx.Response(200, json={})
+
+    monkeypatch.setenv("OMLX_API_PROBE_TTL_SEC", "1")
+    transport = _transport(handler, policy=_policy(0), failover=lambda failed: FALLBACK)
+    with httpx.Client(transport=transport) as client:
+        client.send(_chat_request())
+        primary_up["v"] = True
+        transport._core._rewrite = (BASE, FALLBACK, time.monotonic() - 5)
+        client.send(_chat_request())
+    assert hosts == ["primary.test", "fallback.test", "primary.test"]
+
+
+def test_policy_from_env_overrides(monkeypatch):
+    monkeypatch.setenv("LLM_RETRY_MAX", "4")
+    pol = lr.RetryPolicy.from_env(timeout_retries=0)
+    assert pol.max_retries == 4
+    assert pol.should_retry("timeout", 0, 0) is False
+    assert pol.should_retry("transport", 0, 0) is True
+
+
+def test_shared_http_clients_is_singleton(monkeypatch):
+    monkeypatch.setattr(lr, "_SHARED_CLIENTS", None)
+    a = lr.shared_http_clients()
+    assert lr.shared_http_clients() is a
+    a[0].close()
+    monkeypatch.setattr(lr, "_SHARED_CLIENTS", None)
+
+
 def test_transport_records_server_timings(_isolated):
     def handler(request):
         return httpx.Response(

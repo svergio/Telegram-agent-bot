@@ -373,12 +373,14 @@ class RetryPolicy:
     rng: random.Random = field(default_factory=random.Random)
 
     @classmethod
-    def from_env(cls) -> RetryPolicy:
-        return cls(
-            max_retries=rcfg.retry_max(),
-            backoff_base=rcfg.retry_backoff_base_sec(),
-            backoff_max=rcfg.retry_backoff_max_sec(),
-        )
+    def from_env(cls, **overrides: Any) -> RetryPolicy:
+        kw: dict[str, Any] = {
+            "max_retries": rcfg.retry_max(),
+            "backoff_base": rcfg.retry_backoff_base_sec(),
+            "backoff_max": rcfg.retry_backoff_max_sec(),
+        }
+        kw.update(overrides)
+        return cls(**kw)
 
     def delay(self, attempt: int, retry_after: float | None = None) -> float:
         if retry_after is not None and retry_after >= 0:
@@ -500,18 +502,35 @@ class _TransportCore:
         self._tracker = tracker
         self._cold_probe = cold_probe or (lambda model, base: is_cold(model, base_url=base))
         self._failover = failover or failover_api_base
-        self._rewrite: tuple[str, str] | None = None
+        self._rewrite: tuple[str, str, float] | None = None
 
     @property
     def tracker(self) -> LatencyTracker:
         return self._tracker or get_tracker()
 
+    def _active_rewrite(self) -> tuple[str, str, float] | None:
+        rw = self._rewrite
+        if rw is None:
+            return None
+        try:
+            from config import api_base_probe_ttl_sec
+
+            ttl = float(api_base_probe_ttl_sec())
+        except Exception:
+            ttl = 300.0
+        # Expire with the api-base probe cache so a recovered primary is used again.
+        if ttl > 0 and time.monotonic() - rw[2] > ttl:
+            self._rewrite = None
+            return None
+        return rw
+
     def prepare(self, request: Any, info: _ChatRequestInfo, *, escalate: bool) -> tuple[Any, bool]:
         import httpx
 
         url = str(request.url)
-        if self._rewrite and url.startswith(self._rewrite[0]):
-            url = self._rewrite[1] + url[len(self._rewrite[0]) :]
+        rw = self._active_rewrite()
+        if rw and url.startswith(rw[0]):
+            url = rw[1] + url[len(rw[0]) :]
         extensions = dict(request.extensions)
         cold = False
         if info.is_chat and info.model and rcfg.adaptive_timeouts_enabled():
@@ -540,7 +559,7 @@ class _TransportCore:
         if not new or new == old:
             return False
         log.warning("llm transport failover %s -> %s", old, new)
-        self._rewrite = (old, new)
+        self._rewrite = (old, new, time.monotonic())
         return True
 
     def observe(self, info: _ChatRequestInfo, body: bytes, wall_sec: float, cold: bool) -> None:
@@ -698,3 +717,15 @@ def build_http_clients(timeout_sec: float | None = None) -> tuple[Any, Any]:
         httpx.Client(transport=ResilientTransport(), timeout=to),
         httpx.AsyncClient(transport=AsyncResilientTransport(), timeout=to),
     )
+
+
+_SHARED_CLIENTS: tuple[Any, Any] | None = None
+
+
+def shared_http_clients() -> tuple[Any, Any]:
+    """Process-wide clients: one connection pool and one failover state for every ChatOpenAI."""
+    global _SHARED_CLIENTS
+    with _TRACKER_LOCK:
+        if _SHARED_CLIENTS is None:
+            _SHARED_CLIENTS = build_http_clients()
+        return _SHARED_CLIENTS
