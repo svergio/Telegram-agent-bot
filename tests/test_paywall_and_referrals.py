@@ -21,6 +21,7 @@ def paywall_env(monkeypatch, enable_paywall_edition):
     monkeypatch.setenv("PAYWALL_LIMIT_SMART", "5")
     monkeypatch.setenv("PAYWALL_LIMIT_MAX", "3")
     monkeypatch.setenv("PAYWALL_LIMIT_IMAGES", "5")
+    monkeypatch.setenv("PAYWALL_LIMIT_VIDEOS", "2")
     monkeypatch.setenv("PAYWALL_LIMIT_REMINDERS", "10")
     monkeypatch.setenv("PAYWALL_REF_BONUS_SMART", "2")
     monkeypatch.setenv("PAYWALL_REF_BONUS_MAX", "1")
@@ -68,6 +69,7 @@ def test_effective_limits_base_no_daily_referral_bonus(tmp_profiles):
         "smart_chat": 5,
         "max_chat": 3,
         "images": 5,
+        "videos": 2,
         "reminders": 10,
     }
     user_profile.apply_referral(200, 100)
@@ -164,7 +166,7 @@ def test_image_tool_quota(tmp_profiles, monkeypatch):
     from domain.user_profile import _empty_window_5h
 
     with patch(
-        "infrastructure.tools_image.generate_image_via_swap",
+        "infrastructure.tools_image.generate_image",
         return_value=fake,
     ):
         for i in range(5):
@@ -180,6 +182,30 @@ def test_image_tool_quota(tmp_profiles, monkeypatch):
     assert blocked.get("ok") is False
     assert "лимит" in (blocked.get("error") or "").lower()
 
+
+def test_video_tool_quota(tmp_profiles):
+    tools = {t.name: t for t in build_image_tools(chat_max=True, user_id=14)}
+    gen = tools["generate_video"]
+    fake = {"ok": True, "media_attachments": ["/tmp/x.mp4"], "status": "done"}
+    from domain.user_profile import _empty_window_5h
+
+    with patch("infrastructure.tools_image.run_media_job", return_value=fake) as job:
+        for i in range(2):
+            prof = user_profile.get_or_create_profile(14)
+            prof["quota_state"]["window_5h"] = _empty_window_5h()
+            user_profile.get_profile_store().put(prof)
+            out = json.loads(gen.invoke({"prompt": f"mature female, 1girl, dancing {i}"}))
+            assert out.get("ok") is True
+        prof = user_profile.get_or_create_profile(14)
+        prof["quota_state"]["window_5h"] = _empty_window_5h()
+        user_profile.get_profile_store().put(prof)
+        blocked = json.loads(gen.invoke({"prompt": "mature female, 1girl, waving"}))
+    assert blocked.get("ok") is False
+    assert "лимит" in (blocked.get("error") or "").lower()
+    assert job.call_count == 2
+    prof = user_profile.get_or_create_profile(14)
+    assert user_profile.remaining_quotas(prof)["images"]["used"] == 0
+    assert user_profile.remaining_quotas(prof)["videos"]["used"] == 2
 
 def test_reminder_tool_quota(tmp_profiles, tmp_path):
     rem_dir = tmp_path / "reminders"

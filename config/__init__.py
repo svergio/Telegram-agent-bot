@@ -53,8 +53,8 @@ PROMPT_MAX_CHARS = int(os.getenv("PROMPT_MAX_CHARS", "800") or 800)
 DEFAULT_DECISION_MODEL = "qwen4-35b-iq2"
 DEFAULT_CHAT_MODEL_MAX = "qwen4-35b-uncensored"
 DEFAULT_CODER_MODEL_MAX = "qwen4-coder"
-DEFAULT_IMAGE_QWEN = "qwen-image-turbo"
-DEFAULT_IMAGE_ANIME = "sdxl-anime"
+DEFAULT_IMAGE_QWEN = "comfy-qwen-image"
+DEFAULT_IMAGE_ANIME = "comfy-sdxl-anime"
 DEFAULT_VISION_MODEL = "qwen25-vl-7b"
 DEFAULT_STT_MODEL = "whisper-1"
 VLM_MAX_EDGE = int(os.getenv("VLM_MAX_EDGE", "1280") or 1280)
@@ -697,6 +697,10 @@ def paywall_limit_max() -> int:
 
 def paywall_limit_images() -> int:
     return _paywall_int("PAYWALL_LIMIT_IMAGES", 8)
+
+
+def paywall_limit_videos() -> int:
+    return _paywall_int("PAYWALL_LIMIT_VIDEOS", 2)
 
 
 def paywall_limit_reminders() -> int:

@@ -26,6 +26,9 @@ def test_mode4_tools_gating():
     assert "generate_image_qwen" in mx and "generate_image_anime" in mx
     assert "inspect_image" in mx
     assert "search_danbooru_tags" in mx
+    assert "speak_text" in normal and "speak_text" in mx
+    assert "generate_gif" in mx and "generate_video" in mx
+    assert "generate_gif" not in normal and "generate_video" not in normal
 
 
 def test_search_danbooru_tags_scissors_pose():
@@ -234,3 +237,49 @@ def test_generate_image_mock(tmp_path, monkeypatch):
     paths = out.get("media_attachments") or []
     assert paths and paths[0].endswith(".png")
     assert out.get("what_i_see") == "a cat on a mat"
+
+    sent: list[dict] = []
+
+    def _capture(req, timeout=None):
+        sent.append(json.loads(req.data.decode("utf-8")))
+        return _Resp()
+
+    with (
+        patch("infrastructure.tools_image.prepare_swap_for_model", return_value={"ok": True}),
+        patch("infrastructure.tools_image.urllib.request.urlopen", _capture),
+        patch("infrastructure.tools_image.api_base", return_value="http://example.test/v1"),
+        patch("infrastructure.tools_image.api_key", return_value="x"),
+        patch(
+            "infrastructure.tools_image._describe_saved_image",
+            return_value={"ok": True, "description": "anime girl", "path": "x"},
+        ),
+    ):
+        out = generate_image_via_swap(
+            model="comfy-sdxl-anime",
+            prompt="mature female, 1girl",
+            size="832x1216",
+            chat_max=True,
+            negative_prompt="bad hands",
+        )
+    assert out.get("ok") is True
+    assert sent[0]["model"] == "comfy-sdxl-anime"
+    assert sent[0]["negative_prompt"] == "bad hands"
+    assert "sd_cpp_extra_args" not in sent[0]["prompt"]
+
+
+def test_default_image_models_are_comfy(monkeypatch):
+    from config import image_model_anime, image_model_qwen
+
+    monkeypatch.delenv("BOT_IMAGE_QWEN", raising=False)
+    monkeypatch.delenv("BOT_IMAGE_ANIME", raising=False)
+    assert image_model_qwen() == "comfy-qwen-image"
+    assert image_model_anime() == "comfy-sdxl-anime"
+
+
+def test_skills_mention_media_jobs():
+    anime = bot_skills.load_skill("sdcpp-anime-wai", chat_max=True, max_chars=8000)
+    qwen = bot_skills.load_skill("sdcpp-qwen-image", chat_max=False, max_chars=8000)
+    for body in (anime, qwen):
+        assert "media-jobs" in body
+        assert "generate_video" in body and "generate_gif" in body
+        assert "blocked" in body
