@@ -952,8 +952,10 @@ def run_agent_turn(
                 agent_task += (
                     "\n[COMPLEX CODING -> QWEN4-CODER] Сложная задача кодинга в MAX: "
                     "делегируй реализацию через delegate_subagent(role=\"code\", "
-                    "task=...) — крутится на qwen4-coder (200k контекст, pstack "
-                    "скиллы, полный sandbox). Сам субагент пишет свой plan_write_ "
+                    "task=...) — крутится на qwen4-coder (без reasoning, слот ~64k "
+                    "контекста на сервере с 3 параллельными слотами — бриф сжатый: "
+                    "пути, файлы, ТЗ; pstack скиллы, полный sandbox). "
+                    "Сам субагент пишет свой plan_write_ "
                     "для разработки. Простые проверочные расчёты — jupyter_exec."
                 )
         if coding_hits < 2 and coding_tier != "complex_coder" and (
@@ -1050,6 +1052,7 @@ def run_agent_turn(
         data_dir=data_dir,
         chat_max=use_max,
         turn_id=tid,
+        coding=coding_turn,
     )
     if not result.get("ok"):
         return AgentRunOutcome(

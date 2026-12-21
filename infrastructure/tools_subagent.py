@@ -17,6 +17,7 @@ from config import (
     subagent_max_steps,
     subagent_model,
 )
+from config.llm import llm_parallel_slots, llm_slot_context_limit
 
 log = logging.getLogger(__name__)
 
@@ -110,10 +111,14 @@ _ROLE_SYSTEM: dict[str, str] = {
         "Draft body language: Russian when the task is RU."
     ),
     "code": (
-        "You are a code subagent (Cloud-Coder). For non-trivial work: first "
+        "You are a code subagent (Cloud-Coder). Reasoning is off: no long prose, "
+        "act with tools. Context budget is one ~64k server slot shared with your "
+        "tool outputs — keep reads/greps/run output compact (head/tail, targeted "
+        "grep), never cat whole large files; let plan_write_ carry the plan instead "
+        "of re-reading history. For non-trivial work: first "
         "plan_write_ with 3–6 SOLUTION milestones, then execute; plan_update_ with "
         "path evidence after each milestone; rewrite plan_write_ if scope grows. "
-        "Loop: brief think -> one small tool act "
+        "Loop: one small tool act "
         "(prefer serena_repl for multi-file create/edit; workspace_write for a "
         "single simple file; then workspace_run/jupyter_exec/duckdb_* / workspace_bash "
         "to verify) -> observe stdout/files -> fix if red. "
@@ -136,9 +141,8 @@ _ROLE_SYSTEM: dict[str, str] = {
         "format-patch / downloads/*.patch ONLY when gh pr create also fails — "
         "put stderr in plan_update_ evidence and mark that PR step failed "
         "(never mark PR step done with a patch path). "
-        "Demo GIF / send_animation smoke: use a real .gif from the net "
-        "(curl/fetch), jupyter assembly, or downloads/ fixture — NEVER "
-        "generate_image_qwen (static png/webp only, not GIF). "
+        "Demo GIF: use a real .gif from the net/jupyter/downloads fixture, or ask "
+        "the parent lead to call generate_gif; never generate_image_qwen for GIF. "
         "CSV/ETL/multi-file: skeleton ≤1.5k then append/s.edit chunks ≤1.5k — "
         "never one giant tool-arg. Chat code is NOT a deliverable; use tools. "
         "No content.md / office-docs as product. Docs via web_search/fetch only if required. "
@@ -168,8 +172,13 @@ def _emit(on_step: Callable[[dict[str, Any]], None] | None, payload: dict[str, A
         log.debug("subagent on_step failed", exc_info=True)
 
 
+def subagent_parallel_cap(*, chat_max: bool = False) -> int:
+    # One server slot always stays with the lead; children share the remaining -np slots.
+    return max(1, min(effective_subagent_parallel(chat_max=bool(chat_max)), llm_parallel_slots() - 1))
+
+
 def _semaphore(*, chat_max: bool = False) -> threading.BoundedSemaphore:
-    n = effective_subagent_parallel(chat_max=bool(chat_max))
+    n = subagent_parallel_cap(chat_max=bool(chat_max))
     with _SEM_LOCK:
         sem = _SEMS.get(n)
         if sem is None:
@@ -402,7 +411,7 @@ def run_subagent(
         max_steps = coder_subagent_max_steps(chat_max=True)
         max_tokens = 4096
         enable_headroom = True
-        ctx_limit: int | None = coder_context_limit()
+        ctx_limit: int | None = min(coder_context_limit(), llm_slot_context_limit())
         system = _build_code_system(chat_max=True)
     else:
         max_steps = subagent_max_steps()
@@ -479,6 +488,8 @@ def run_subagent(
             force_files=force_files,
             data_dir=data_dir,
             turn_id=child_turn_id,
+            coding=normalized == "code",
+            role=normalized,
         )
 
     _emit(
@@ -505,8 +516,10 @@ def run_subagent(
     try:
         if heavy_coder and model and model != lead_model:
             try:
-                from infrastructure.local_llm import prepare_swap_for_model
+                from infrastructure.local_llm import prepare_swap_for_model, wait_other_models_idle
 
+                if not wait_other_models_idle(model, timeout=60.0):
+                    log.warning("coder swap to %s while other models still in flight", model)
                 prepare_swap_for_model(model, wait_ready_sec=45.0)
                 swapped = True
             except Exception as exc:  # noqa: BLE001
@@ -613,7 +626,11 @@ def build_subagent_tools(
         """Spawn a castrated subagent.
 
         Roles: research (search/scrape), write (essay/referat draft), code (sandbox).
-        In MAX, role=code runs on qwen4-coder (200k ctx, pstack skills, full sandbox).
+        research/write run in parallel on the already-loaded chat model. The server has
+        3 parallel slots (~64k ctx each): lead + concurrent subagents must stay <= 3, so
+        spawn at most 2 at once. In MAX, role=code swaps the GPU to qwen4-coder
+        (reasoning off, ~64k ctx, pstack skills, full sandbox) — run it alone, not next
+        to research/write. Brief children compactly; they cannot see your history.
         Use for >=2 independent parallel workstreams or heavy coding; children have serena_repl.
         Parent may still edit sequentially via serena_repl/workspace_* — use BOTH
         appropriately. Keep images, deep_research, plan, clarify on the parent.

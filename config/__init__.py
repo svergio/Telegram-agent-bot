@@ -539,11 +539,11 @@ def coder_model(*, chat_max: bool = False) -> str:
 
 
 def coder_context_limit() -> int:
-    raw = env("BOT_CODER_CONTEXT_LIMIT", "200000")
+    raw = env("BOT_CODER_CONTEXT_LIMIT", "64000")
     try:
-        return max(32_768, min(512_000, int(raw)))
+        return max(16_384, min(512_000, int(raw)))
     except ValueError:
-        return 200_000
+        return 64_000
 
 
 def coder_subagent_max_steps(*, chat_max: bool = False) -> int:
@@ -568,7 +568,7 @@ def jev_model() -> str:
         "JEV_MODEL",
         "LOCAL_JEV_MODEL",
         "LOCAL_OPENJEV_MODEL",
-        default="openjev-2",
+        default="nemotron-decision",
     )
 
 

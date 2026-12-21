@@ -19,6 +19,8 @@ def test_coder_config_helpers(monkeypatch) -> None:
     assert coder_model(chat_max=False) == "qwen4-35b-iq2"
     assert coder_context_limit() == 200_000
     assert coder_subagent_max_steps(chat_max=True) == 20
+    monkeypatch.delenv("BOT_CODER_CONTEXT_LIMIT")
+    assert coder_context_limit() == 64_000
 
 
 def test_coding_tier_heuristics() -> None:
@@ -67,6 +69,7 @@ def test_git_repo_steering_text_in_max_path(monkeypatch) -> None:
     def fake_loop(**kwargs):
         captured["task"] = kwargs.get("task") or ""
         captured["system_prompt"] = kwargs.get("system_prompt") or ""
+        captured["coding"] = kwargs.get("coding")
         return {
             "ok": True,
             "answer": "ok",
@@ -99,6 +102,36 @@ def test_git_repo_steering_text_in_max_path(monkeypatch) -> None:
     assert 'delegate_subagent(role="code"' in task
     assert "qwen4-coder" in task
     assert "sandbox-github" in task
+    assert captured["coding"] is True
+
+
+def test_complex_coding_max_prompt_uses_slot_budget(monkeypatch) -> None:
+    from application import mode_orchestrator as mo
+
+    captured: dict = {}
+
+    def fake_loop(**kwargs):
+        captured.update(kwargs)
+        return {"ok": True, "answer": "ok", "steps": [], "media_paths": [], "session_reset": False}
+
+    monkeypatch.setattr(mo, "run_bot_agent_loop", fake_loop)
+    monkeypatch.setattr(mo, "build_tools_for_mode", lambda *a, **k: [])
+
+    class _Backend:
+        pass
+
+    mo.run_agent_turn(
+        user_id=1,
+        ui_mode=4,
+        task="сделай ETL pipeline transform.py + pytest + plotly dashboard csv",
+        chat_id=1,
+        backend=_Backend(),
+        chat_max=True,
+    )
+    assert "[COMPLEX CODING -> QWEN4-CODER]" in captured["task"]
+    assert "200k" not in captured["task"]
+    assert "~64k" in captured["task"]
+    assert captured["coding"] is True
 
 
 def test_workspace_run_timeouts_and_args() -> None:
