@@ -5,7 +5,7 @@ import io
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from telegram import Update
 from telegram.error import BadRequest
@@ -1641,6 +1641,25 @@ async def _handle_correction_text(update: Update, context: ContextTypes.DEFAULT_
 
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 _ANIMATION_SUFFIXES = {".gif"}
+_VIDEO_SUFFIXES = {".mp4", ".webm", ".mov"}
+_VOICE_SUFFIXES = {".ogg", ".oga", ".opus"}
+_AUDIO_SUFFIXES = {".mp3", ".wav", ".m4a"}
+
+
+def _media_kind(name: str, mime: str = "") -> str:
+    suffix = Path(name).suffix.lower()
+    mt = (mime or "").lower()
+    if suffix in _ANIMATION_SUFFIXES or mt == "image/gif":
+        return "animation"
+    if suffix in _IMAGE_SUFFIXES or mt.startswith("image/"):
+        return "photo"
+    if suffix in _VIDEO_SUFFIXES or mt.startswith("video/"):
+        return "video"
+    if suffix in _VOICE_SUFFIXES or mt in {"audio/ogg", "audio/opus"}:
+        return "voice"
+    if suffix in _AUDIO_SUFFIXES or mt.startswith("audio/"):
+        return "audio"
+    return "document"
 
 
 def _path_inside(root: Path, candidate: Path) -> bool:
@@ -1785,6 +1804,58 @@ _TG_MEDIA_TIMEOUTS = {
     "pool_timeout": 30.0,
 }
 
+_TG_SEND_METHODS: dict[str, tuple[str, str, dict[str, Any]]] = {
+    "animation": ("send_animation", "animation", {}),
+    "photo": ("send_photo", "photo", {}),
+    "video": ("send_video", "video", {"supports_streaming": True}),
+    "voice": ("send_voice", "voice", {}),
+    "audio": ("send_audio", "audio", {}),
+}
+
+
+def _named_bytesio(data: bytes, name: str) -> io.BytesIO:
+    bio = io.BytesIO(data)
+    bio.name = name
+    bio.seek(0)
+    return bio
+
+
+async def _deliver_media_item(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    *,
+    name: str,
+    kind: str,
+    open_fh: Callable[[], Any],
+    label_prefix: str = "",
+) -> None:
+    spec = _TG_SEND_METHODS.get(kind)
+    if spec:
+        method, field, extra = spec
+
+        async def _typed():
+            with open_fh() as fh:
+                return await getattr(context.bot, method)(
+                    chat_id=chat_id, **{field: fh}, **extra, **_TG_MEDIA_TIMEOUTS
+                )
+
+        try:
+            await _tg_send_with_retry(_typed, label=f"{label_prefix}{kind}:{name}")
+            return
+        except Exception:
+            logger.exception("%s failed %s — trying document", method, name)
+
+    async def _doc():
+        with open_fh() as fh:
+            return await context.bot.send_document(
+                chat_id=chat_id,
+                document=fh,
+                filename=name,
+                **_TG_MEDIA_TIMEOUTS,
+            )
+
+    await _tg_send_with_retry(_doc, label=f"{label_prefix}doc:{name}")
+
 
 async def _send_media(
     chat_id: int,
@@ -1819,82 +1890,28 @@ async def _send_media(
             data = item.get("data") or b""
             name = str(item.get("filename") or "media.bin")
             mime = str(item.get("mime_type") or "")
-            as_image = mime.startswith("image/") or Path(name).suffix.lower() in _IMAGE_SUFFIXES
             try:
-
-                async def _pg_photo(_data=data, _name=name):
-                    bio = io.BytesIO(_data)
-                    bio.name = _name
-                    bio.seek(0)
-                    return await context.bot.send_photo(
-                        chat_id=chat_id, photo=bio, **_TG_MEDIA_TIMEOUTS
-                    )
-
-                async def _pg_doc(_data=data, _name=name):
-                    bio = io.BytesIO(_data)
-                    bio.name = _name
-                    bio.seek(0)
-                    return await context.bot.send_document(
-                        chat_id=chat_id,
-                        document=bio,
-                        filename=_name,
-                        **_TG_MEDIA_TIMEOUTS,
-                    )
-
-                if as_image:
-                    try:
-                        if Path(name).suffix.lower() in _ANIMATION_SUFFIXES or mime == "image/gif":
-                            async def _pg_anim(_data=data, _name=name):
-                                bio = io.BytesIO(_data)
-                                bio.name = _name
-                                bio.seek(0)
-                                return await context.bot.send_animation(
-                                    chat_id=chat_id, animation=bio, **_TG_MEDIA_TIMEOUTS
-                                )
-                            await _tg_send_with_retry(_pg_anim, label=f"pg-anim:{name}")
-                        else:
-                            await _tg_send_with_retry(_pg_photo, label=f"pg-photo:{name}")
-                    except Exception:
-                        await _tg_send_with_retry(_pg_doc, label=f"pg-doc:{name}")
-                else:
-                    await _tg_send_with_retry(_pg_doc, label=f"pg-doc:{name}")
+                await _deliver_media_item(
+                    context,
+                    chat_id,
+                    name=name,
+                    kind=_media_kind(name, mime),
+                    open_fh=lambda _data=data, _name=name: _named_bytesio(_data, _name),
+                    label_prefix="pg-",
+                )
                 sent += 1
             except Exception:
                 logger.exception("send pg media failed %s", name)
             continue
         path = item
-        if path.suffix.lower() in _IMAGE_SUFFIXES:
-            try:
-                if path.suffix.lower() in _ANIMATION_SUFFIXES:
-                    async def _file_anim(_path=path):
-                        with _path.open("rb") as fh:
-                            return await context.bot.send_animation(
-                                chat_id=chat_id, animation=fh, **_TG_MEDIA_TIMEOUTS
-                            )
-                    await _tg_send_with_retry(_file_anim, label=f"anim:{path.name}")
-                else:
-                    async def _file_photo(_path=path):
-                        with _path.open("rb") as fh:
-                            return await context.bot.send_photo(
-                                chat_id=chat_id, photo=fh, **_TG_MEDIA_TIMEOUTS
-                            )
-                    await _tg_send_with_retry(_file_photo, label=f"photo:{path.name}")
-                sent += 1
-                continue
-            except Exception:
-                logger.exception("send_animation/photo failed %s — trying document", path)
         try:
-
-            async def _file_doc(_path=path):
-                with _path.open("rb") as fh:
-                    return await context.bot.send_document(
-                        chat_id=chat_id,
-                        document=fh,
-                        filename=_path.name,
-                        **_TG_MEDIA_TIMEOUTS,
-                    )
-
-            await _tg_send_with_retry(_file_doc, label=f"doc:{path.name}")
+            await _deliver_media_item(
+                context,
+                chat_id,
+                name=path.name,
+                kind=_media_kind(path.name),
+                open_fh=lambda _path=path: _path.open("rb"),
+            )
             sent += 1
         except Exception:
             logger.exception("send_document failed %s", path)
