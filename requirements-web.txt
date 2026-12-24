@@ -1,5 +1,5 @@
 # Admin web UI — no torch / STT / embedding stacks.
-python-telegram-bot>=21.0
+python-telegram-bot>=22.8
 python-dotenv>=1.0.0
 httpx>=0.25.0
 redis>=8.2.0
